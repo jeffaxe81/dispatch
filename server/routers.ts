@@ -1,4 +1,5 @@
 import { incidentListInputSchema } from "./incidentListValidation";
+import type { User } from "../drizzle/schema";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { COOKIE_NAME } from "@shared/const";
@@ -144,10 +145,31 @@ function requireIncident(result: Awaited<ReturnType<typeof getIncidentById>>) {
   return result.incident;
 }
 
+// Explicit allowlist at the API boundary. A new column in users must not
+// automatically become a client-visible field. Credential material remains
+// available only to the internal authentication/persistence implementation.
+function publicUser(user: User) {
+  return {
+    id: user.id,
+    openId: user.openId,
+    username: user.username,
+    name: user.name,
+    email: user.email,
+    loginMethod: user.loginMethod,
+    role: user.role,
+    operationalRole: user.operationalRole,
+    teamId: user.teamId,
+    active: user.active,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+    lastSignedIn: user.lastSignedIn,
+  };
+}
+
 export const appRouter = router({
   system: systemRouter,
   auth: router({
-    me: publicProcedure.query(opts => opts.ctx.user),
+    me: publicProcedure.query(({ ctx }) => ctx.user ? publicUser(ctx.user) : null),
     login: publicProcedure.input(z.object({ username: z.string().trim().min(3).max(64), password: z.string().min(12).max(256) })).mutation(async ({ ctx, input }) => {
       const user = await loginWithLocalCredentials(input);
       const token = await createLocalSessionToken(user.id, user.passwordHash!);
@@ -640,7 +662,8 @@ export const appRouter = router({
   administration: router({
     users: operationalProcedure.query(async ({ ctx }) => {
       await assertPermission(ctx.user, "users.view");
-      return listUsersForAdministration();
+      const rows = await listUsersForAdministration();
+      return rows.map(row => ({ ...row, user: publicUser(row.user) }));
     }),
     updateUser: operationalProcedure
       .input(z.object({ userId: z.number().int().positive(), operationalRole: roleEnum, teamId: z.number().int().positive().nullable().optional(), active: z.boolean().optional() }))
@@ -718,7 +741,8 @@ export const appRouter = router({
       .input(paginationInput.extend({ search: z.string().trim().max(120).optional(), active: z.boolean().optional() }))
       .query(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "users.view");
-        return listUsersWithAccess(input);
+        const result = await listUsersWithAccess(input);
+        return { ...result, rows: result.rows.map(row => ({ ...row, user: publicUser(row.user) })) };
       }),
     myProfilePhoto: operationalProcedure.query(({ ctx }) => getOwnProfilePhoto(ctx.user.id)),
     createUser: operationalProcedure
