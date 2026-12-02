@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createConnection, type Connection } from "mysql2/promise";
-import type { RowDataPacket } from "mysql2";
+import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { and, eq } from "drizzle-orm";
@@ -105,7 +105,150 @@ async function auditCount(actorUserId: number) {
   return rows.length;
 }
 
+// Test-only synchronization: every query still reaches a real MySQL connection.
+// Pause after the first user-row lock has actually been acquired.
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function isUserLock(query: string) {
+  const normalized = query.toLowerCase();
+  return normalized.includes("from `users`") && normalized.includes("for update");
+}
+
+function pauseAtUserLock(client: Connection) {
+  const locked = deferred();
+  const release = deferred();
+  let paused = false;
+  const observed = new Proxy(client, {
+    get(target, property) {
+      if (property === "query") {
+        return async (query: string | QueryOptions, values?: unknown[]) => {
+          const result = await target.query(query as QueryOptions, values);
+          if (!paused && isUserLock(typeof query === "string" ? query : query.sql)) {
+            paused = true;
+            locked.resolve();
+            await release.promise;
+          }
+          return result;
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { database: drizzle({ client: observed }), locked, release };
+}
+
+async function deadline(promise: Promise<unknown>, stage: string) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("R004 barrier timeout: " + stage)), 6_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function observeWaitingUserLock(threadId: number) {
+  const until = Date.now() + 6_000;
+  while (Date.now() < until) {
+    // Own connections are visible without a global PROCESS grant.
+    const [rows] = await connection!.query<RowDataPacket[]>("SHOW FULL PROCESSLIST");
+    if (rows.some(row =>
+      Number(row.Id) === threadId &&
+      row.Command === "Query" &&
+      isUserLock(String(row.Info ?? "")) &&
+      Number(row.Time) >= 1
+    )) return;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw new Error("R004 contender was not observed waiting at the user lock.");
+}
+
+async function concurrencyCase(firstOperation: "login" | "replace") {
+  const f = await fixture();
+  const fresh = identity(f.target.id);
+  const clients: Connection[] = [];
+  let firstDone: Promise<PromiseSettledResult<unknown>[]> | undefined;
+  let secondDone: Promise<PromiseSettledResult<unknown>[]> | undefined;
+  let gate: ReturnType<typeof pauseAtUserLock> | undefined;
+  try {
+    for (let i = 0; i < 2; i++) {
+      const client = await createConnection(settings());
+      clients.push(client);
+      await client.query("SET SESSION time_zone = '+00:00'");
+      await client.query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+      await client.query("SET SESSION innodb_lock_wait_timeout = 12");
+    }
+    const thread = async (client: Connection) => {
+      const [rows] = await client.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      return Number(rows[0].id);
+    };
+    const ids = await Promise.all([thread(connection!), thread(clients[0]), thread(clients[1])]);
+    expect(new Set(ids).size).toBe(3);
+
+    const login = () => registerLocalAuthSession(fresh, syntheticHash);
+    const replace = () => assignUserRole({
+      userId: f.target.id, roleId: f.newRole.id, actorUserId: f.other.id,
+    });
+    gate = pauseAtUserLock(clients[0]);
+    // Both production functions capture their database before opening their
+    // transaction. Switch the test injection only after the first is locked.
+    setDbForTesting(gate.database);
+    firstDone = Promise.allSettled([firstOperation === "login" ? login() : replace()]);
+    await deadline(gate.locked.promise, "first transaction holds users row");
+
+    setDbForTesting(drizzle({ client: clients[1] }));
+    secondDone = Promise.allSettled([firstOperation === "login" ? replace() : login()]);
+    await observeWaitingUserLock(ids[2]);
+    gate.release.resolve();
+
+    const results = [...await firstDone, ...await secondDone];
+    expect(results.map(result => result.status)).toEqual(["fulfilled", "fulfilled"]);
+
+    setDbForTesting(db);
+    const rows = await assignments(f.target.id);
+    expect(rows.filter(row => row.active).map(row => row.roleId)).toEqual([f.newRole.id]);
+    expect(await isLocalAuthSessionActive(f.oldSession)).toBe(false);
+    expect(await isLocalAuthSessionActive(f.secondSession)).toBe(false);
+    expect(await isLocalAuthSessionActive(f.otherSession)).toBe(true);
+    const persisted = await db.select().from(localAuthSessions)
+      .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(fresh.jti)));
+    expect(persisted).toHaveLength(1);
+    if (firstOperation === "login") {
+      expect(persisted[0].revokedAt).toBeInstanceOf(Date);
+      expect(await isLocalAuthSessionActive(fresh)).toBe(false);
+    } else {
+      expect(persisted[0].revokedAt).toBeNull();
+      expect(await isLocalAuthSessionActive(fresh)).toBe(true);
+    }
+  } finally {
+    gate?.release.resolve();
+    await Promise.all([firstDone, secondDone].filter(Boolean));
+    setDbForTesting(db);
+    for (const client of clients) {
+      await client.rollback().catch(() => {});
+      await client.end().catch(() => {});
+    }
+  }
+}
+
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("revokes a concurrent login that commits before profile replacement", async () => {
+    await concurrencyCase("login");
+  }, 35_000);
+
+  it("keeps a new session registered after the profile replacement commits", async () => {
+    await concurrencyCase("replace");
+  }, 35_000);
+
   it("replaces the profile, revokes all previous target sessions and preserves other users", async () => {
     const f = await fixture();
     const beforeAudit = await auditCount(f.other.id);
