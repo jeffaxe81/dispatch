@@ -44,6 +44,7 @@ import { workShiftEvents, workShiftSessions } from "../drizzle/workShiftSchema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
+import { EVIDENCE_RESERVATION_STALE_MINUTES, evidenceRecoveryReason } from "./evidenceReconciliation";
 import { assertOperationalSessionAtWriteBoundary, hashLocalSessionId, type LocalSessionIdentity } from "./localAuthSessions";
 import { requirePriorityChangeJustification } from "./priorityChangeJustification";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
@@ -3058,3 +3059,92 @@ export async function simulateOpenapiOperationTest(input: { operationId: number;
     return { status: 202, durationMs: 0, response };
   });
 }
+
+
+/**
+ * Administrative read-only queue: this never returns storage keys and never
+ * requests signed URLs or deletes objects. The caller must enforce Super Admin.
+ * Query committed rows without a matching evidence reference as well, since
+ * crashes or pre-ledger deletion may leave drift.
+ */
+export async function listEvidenceReconciliationCandidates(input: {
+  page: number;
+  pageSize: number;
+  state?: "all" | "cleanup_required" | "stale_reserved" | "missing_reference";
+  now?: Date;
+}) {
+  if (!Number.isSafeInteger(input.page) || input.page < 1 || input.page > 10000 ||
+      !Number.isSafeInteger(input.pageSize) || input.pageSize < 1 || input.pageSize > 100)
+    throw new Error("Paginação de conciliação inválida.");
+  if (input.state !== undefined && !["all", "cleanup_required", "stale_reserved", "missing_reference"].includes(input.state))
+    throw new Error("Filtro de conciliação inválido.");
+  const now = input.now ?? new Date();
+  if (!Number.isFinite(now.getTime())) throw new Error("Data de conciliação inválida.");
+  const cutoff = new Date(now.getTime() - EVIDENCE_RESERVATION_STALE_MINUTES * 60_000);
+  const db = await requireDb();
+  // Correlated EXISTS avoids duplicate pagination rows if a legacy object
+  // accidentally has multiple evidence references with the same storage key.
+  // Fully qualify the OUTER columns. An unqualified storage_key inside
+  // EXISTS resolves to the inner table and silently makes every row "linked".
+  const referenceExists = sql<number>`CASE WHEN EXISTS (SELECT 1 FROM incident_evidence AS ie WHERE ie.storage_key = incident_evidence_upload_attempts.storage_key) THEN 1 ELSE 0 END`;
+  const incidentExists = sql<number>`CASE WHEN EXISTS (SELECT 1 FROM incidents AS i WHERE i.id = incident_evidence_upload_attempts.incident_id) THEN 1 ELSE 0 END`;
+  const byReason = {
+    cleanup_required: eq(incidentEvidenceUploadAttempts.state, "cleanup_required"),
+    stale_reserved: and(
+      eq(incidentEvidenceUploadAttempts.state, "reserved"),
+      lt(incidentEvidenceUploadAttempts.updatedAt, cutoff),
+    )!,
+    missing_reference: and(
+      eq(incidentEvidenceUploadAttempts.state, "committed"),
+      sql`NOT (${referenceExists})`,
+    )!,
+  };
+  const pending = input.state && input.state !== "all"
+    ? byReason[input.state]
+    : or(byReason.cleanup_required, byReason.stale_reserved, byReason.missing_reference);
+  const [rows, countRows] = await db.transaction(async tx => {
+    const rows = await tx.select({
+      attemptId: incidentEvidenceUploadAttempts.attemptId,
+      incidentId: incidentEvidenceUploadAttempts.incidentId,
+      actorUserId: incidentEvidenceUploadAttempts.actorUserId,
+      teamId: incidentEvidenceUploadAttempts.teamId,
+      state: incidentEvidenceUploadAttempts.state,
+      createdAt: incidentEvidenceUploadAttempts.createdAt,
+      updatedAt: incidentEvidenceUploadAttempts.updatedAt,
+      hasEvidenceReference: referenceExists,
+      incidentExists,
+    }).from(incidentEvidenceUploadAttempts)
+      .where(pending)
+      .orderBy(incidentEvidenceUploadAttempts.updatedAt, incidentEvidenceUploadAttempts.attemptId)
+      .limit(input.pageSize).offset((input.page - 1) * input.pageSize);
+    const countRows = await tx.select({ total: count() })
+      .from(incidentEvidenceUploadAttempts)
+      .where(pending);
+    return [rows, countRows] as const;
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+  return {
+    page: input.page, pageSize: input.pageSize,
+    state: input.state ?? "all",
+    total: Number(countRows[0]?.total ?? 0),
+    staleAfterMinutes: EVIDENCE_RESERVATION_STALE_MINUTES,
+    rows: rows.map(row => ({
+      attemptId: row.attemptId,
+      incidentId: row.incidentId,
+      actorUserId: row.actorUserId,
+      teamId: row.teamId,
+      state: row.state,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      // MySQL drivers may return computed 0/1 as strings; Boolean("0")
+      // would incorrectly label an orphaned object as still referenced.
+      hasEvidenceReference: Number(row.hasEvidenceReference) === 1,
+      incidentExists: Number(row.incidentExists) === 1,
+      reason: evidenceRecoveryReason({
+        state: row.state, updatedAt: row.updatedAt,
+        hasEvidenceReference: Number(row.hasEvidenceReference) === 1, now,
+      }),
+      // No storageKey or signed URL: the queue is for manual review ONLY.
+    })),
+  };
+}
+
