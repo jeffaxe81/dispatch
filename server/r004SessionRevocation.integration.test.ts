@@ -11,9 +11,11 @@ import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { and, eq } from "drizzle-orm";
-import { accessPermissions, accessRoles, auditLogs, organizations, rolePermissions, teamLocations, teams, userRoleAssignments, users } from "../drizzle/schema";
+import { accessPermissions, accessRoles, auditLogs, incidents, incidentEvents, organizations, rolePermissions, teamLocations, teams, userRoleAssignments, users } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
-import { assignUserRole, setDbForTesting } from "./dbLegacy";
+import { incidentTenantScopes } from "../drizzle/tenantScopeSchema";
+import { createIncidentForTenant } from "./tenantOperational";
+import { assignUserRole, createIncident, updateIncident, permanentlyDeleteIncident, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -611,6 +613,56 @@ async function pwaCase() {
 }
 
 describe("R004 — real MySQL role replacement and session revocation", () => {
+
+  it("S02: guards incident writes, checks tenant ownership and rolls back a failed scope insert", async () => {
+    const f = await fixture();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 20);
+    const [orgA] = await db.insert(organizations).values({ code: "s02-a-" + suffix, name: "Synthetic A" }).$returningId();
+    const [orgB] = await db.insert(organizations).values({ code: "s02-b-" + suffix, name: "Synthetic B" }).$returningId();
+    const base = {
+      actorUserId: f.target.id, session: f.oldSession,
+      category: "Synthetic S02", priority: "media" as const, origin: "central" as const,
+      description: "Synthetic incident", address: "Synthetic address",
+      latitude: -27, longitude: -48,
+    };
+    const snapshot = async () => ({
+      incidents: await db.select().from(incidents).where(eq(incidents.createdByUserId, f.target.id)),
+      events: await db.select().from(incidentEvents).where(eq(incidentEvents.actorUserId, f.target.id)),
+      audits: await db.select().from(auditLogs).where(and(eq(auditLogs.actorUserId, f.target.id), eq(auditLogs.resourceType, "incident"))),
+    });
+    const before = await snapshot();
+    const nonexistent = 2147483647;
+    expect(await db.select().from(organizations).where(eq(organizations.id, nonexistent))).toHaveLength(0);
+    await expect(createIncidentForTenant(nonexistent, base)).rejects.toThrow();
+    expect(await snapshot()).toEqual(before);
+    const created = await createIncidentForTenant(orgA.id, base);
+    expect(await db.select().from(incidentTenantScopes).where(eq(incidentTenantScopes.incidentId, created.id)))
+      .toEqual([expect.objectContaining({ organizationId: orgA.id })]);
+    const edit = { incidentId: created.id, actorUserId: f.target.id, session: f.oldSession, description: "Edited synthetic incident" };
+    const remove = { incidentId: created.id, actorUserId: f.target.id, session: f.oldSession, reason: "Synthetic test only" };
+    const afterCreate = await snapshot();
+    await expect(updateIncident({ ...edit, expectedTenantId: orgB.id })).rejects.toThrow("fora da empresa");
+    await expect(permanentlyDeleteIncident({ ...remove, expectedTenantId: orgB.id })).rejects.toThrow("fora da empresa");
+    expect(await snapshot()).toEqual(afterCreate);
+    expect((await updateIncident({ ...edit, expectedTenantId: orgA.id })).description).toBe(edit.description);
+    await assignUserRole({ userId: f.target.id, roleId: f.newRole.id, actorUserId: f.other.id });
+    const afterRevocation = await snapshot();
+    await expect(createIncident({ ...base, organizationId: orgA.id })).rejects.toThrow("revogada");
+    await expect(updateIncident({ ...edit, expectedTenantId: orgA.id })).rejects.toThrow("revogada");
+    await expect(permanentlyDeleteIncident({ ...remove, expectedTenantId: orgA.id })).rejects.toThrow("revogada");
+    expect(await snapshot()).toEqual(afterRevocation);
+    expect(await isLocalAuthSessionActive(f.otherSession)).toBe(true);
+    const fresh = identity(f.target.id);
+    await registerLocalAuthSession(fresh, syntheticHash);
+    expect(await permanentlyDeleteIncident({ ...remove, session: fresh, expectedTenantId: orgA.id }))
+      .toMatchObject({ incidentCode: created.code, auditPreserved: true });
+    expect(await db.select().from(incidentTenantScopes).where(eq(incidentTenantScopes.incidentId, created.id))).toHaveLength(0);
+    expect(await db.select().from(incidents).where(eq(incidents.id, created.id))).toHaveLength(0);
+    const audits = await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType, "incident"), eq(auditLogs.resourceId, created.id)));
+    expect(audits.map(row => row.action).sort()).toEqual(["create", "permanent_delete", "update"]);
+  }, 30_000);
+
+
   it("checks PWA real rootRouter login, tenant scope, revoked reconnect and GPS denial", async () => {
     await pwaCase();
   }, 90_000);
