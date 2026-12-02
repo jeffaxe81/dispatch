@@ -2284,8 +2284,8 @@ export async function setUserRoleAssignmentActive(input: { assignmentId: number;
         teamOrganizationId:team?.organizationId ?? null,expiresAt:before.expiresAt,
         userIsBaseAdmin:lockedUser.role === "admin" || lockedUser.openId === ENV.ownerOpenId,
         stage:process.env.AXE_DEPLOYMENT_STAGE,qaEnabled:process.env.AXE_HOMOLOGATION_ENABLED,
-        await assertAssignmentRelationships(tx, { ...before, defaultScope: role.defaultScope });
-    });
+      });
+      await assertAssignmentRelationships(tx, { ...before, defaultScope: role.defaultScope });
     }
     const replaced = input.active ? await tx.select({ id: userRoleAssignments.id }).from(userRoleAssignments).where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId))) : [];
     if (replaced.length) await tx.update(userRoleAssignments).set({ active: false, activeUserId: null }).where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId)));
