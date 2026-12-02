@@ -1,5 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { randomBytes, randomUUID } from "node:crypto";
+import { fork, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { COOKIE_NAME } from "../shared/const";
+import { createLocalSessionToken } from "./localAuth";
 import { createConnection, type Connection } from "mysql2/promise";
 import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
@@ -240,7 +244,167 @@ async function concurrencyCase(firstOperation: "login" | "replace") {
   }
 }
 
+type Probe = { child: ChildProcess; port: number; pid: number };
+
+async function stopProbe(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolve, reject) => {
+    let hardTimeout: ReturnType<typeof setTimeout> | undefined;
+    const exited = () => {
+      clearTimeout(force);
+      clearTimeout(hardTimeout);
+      resolve();
+    };
+    const force = setTimeout(() => {
+      child.kill("SIGKILL");
+      hardTimeout = setTimeout(() => {
+        child.removeListener("exit", exited);
+        reject(new Error("R004 probe did not exit"));
+      }, 2_000);
+    }, 3_000);
+    child.once("exit", exited);
+    child.kill("SIGTERM");
+  });
+}
+
+async function startProbe(): Promise<Probe> {
+  // Explicitly pass only the isolated test configuration. Never inherit the
+  // application database, production credentials, or external integrations.
+  settings();
+  const child = fork(fileURLToPath(new URL("./test/r004HttpProbe.ts", import.meta.url)), [], {
+    execArgv: ["--import", "tsx"],
+    stdio: ["ignore", "ignore", "inherit", "ipc"],
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      NODE_ENV: "test",
+      AXE_RUNTIME_ENV: "homologation",
+      AXE_R004_MYSQL_TESTS: "true",
+      AXE_R004_MYSQL_TEST_DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
+      DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
+      JWT_SECRET: process.env.JWT_SECRET,
+    },
+  });
+  try {
+    return await new Promise<Probe>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timeout);
+        child.removeListener("message", ready);
+        child.removeListener("exit", exited);
+        child.removeListener("error", failed);
+      };
+      const failed = () => {
+        cleanup();
+        reject(new Error("R004 probe startup failed"));
+      };
+      const exited = () => failed();
+      const ready = (message: unknown) => {
+        if (!message || typeof message !== "object") return;
+        const info = message as { type?: string; port?: number; pid?: number };
+        if (info.type !== "ready" || !Number.isInteger(info.port) ||
+            info.port! < 1 || info.port! > 65535 || info.pid !== child.pid) return;
+        cleanup();
+        resolve({ child, port: info.port!, pid: info.pid! });
+      };
+      const timeout = setTimeout(failed, 10_000);
+      child.on("message", ready);
+      child.once("exit", exited);
+      child.once("error", failed);
+    });
+  } catch (error) {
+    if (child.pid) await stopProbe(child);
+    throw error;
+  }
+}
+
+async function probeRequest(probe: Probe, procedure: "identity" | "guarded" | "logout",
+  token?: string) {
+  const headers: Record<string, string> = {};
+  if (token) headers.cookie = COOKIE_NAME + "=" + token;
+  const write = procedure !== "identity";
+  if (write) headers["content-type"] = "application/json";
+  const response = await fetch("http://127.0.0.1:" + probe.port + "/trpc/" + procedure, {
+    method: write ? "POST" : "GET",
+    headers,
+    ...(write ? { body: JSON.stringify({ json: null }) } : {}),
+    redirect: "error",
+    signal: AbortSignal.timeout(5_000),
+  });
+  const body = await response.json() as { result?: { data?: { json?: unknown } } };
+  return { status: response.status, data: body.result?.data?.json };
+}
+
+async function crossProcessCase() {
+  const f = await fixture();
+  const token = await createLocalSessionToken(f.target.id, syntheticHash);
+  const otherToken = await createLocalSessionToken(f.other.id, syntheticHash);
+  const children = new Set<ChildProcess>();
+  const start = async () => {
+    const probe = await startProbe();
+    children.add(probe.child);
+    return probe;
+  };
+  try {
+    let a = await start();
+    const b = await start();
+    expect(new Set([process.pid, a.pid, b.pid]).size).toBe(3);
+    for (const node of [a, b]) {
+      expect(await probeRequest(node, "identity", token)).toEqual({
+        status: 200, data: { userId: f.target.id },
+      });
+      expect(await probeRequest(node, "guarded", token)).toEqual({
+        status: 200, data: { allowed: true },
+      });
+      expect((await probeRequest(node, "identity")).status).toBe(401);
+      const [header, payload, signature] = token.split(".");
+      const invalid = [header, payload, (signature[0] === "A" ? "B" : "A") + signature.slice(1)].join(".");
+      expect((await probeRequest(node, "identity", invalid)).status).toBe(401);
+    }
+
+    await assignUserRole({
+      userId: f.target.id, roleId: f.newRole.id, actorUserId: f.other.id,
+    });
+    for (const node of [a, b]) {
+      expect((await probeRequest(node, "identity", token)).status).toBe(401);
+      expect((await probeRequest(node, "guarded", token)).status).toBe(401);
+      expect(await probeRequest(node, "identity", otherToken)).toEqual({
+        status: 200, data: { userId: f.other.id },
+      });
+    }
+
+    await stopProbe(a.child);
+    children.delete(a.child);
+    a = await start();
+    expect((await probeRequest(a, "identity", token)).status).toBe(401);
+    expect((await probeRequest(a, "guarded", token)).status).toBe(401);
+    const fresh = await createLocalSessionToken(f.target.id, syntheticHash);
+    for (const node of [a, b]) {
+      expect(await probeRequest(node, "identity", fresh)).toEqual({
+        status: 200, data: { userId: f.target.id },
+      });
+      expect((await probeRequest(node, "guarded", fresh)).status).toBe(200);
+    }
+
+    // Logout through B must also invalidate replay against A.
+    expect(await probeRequest(b, "logout", fresh)).toEqual({
+      status: 200, data: { revoked: true },
+    });
+    for (const node of [a, b]) {
+      expect((await probeRequest(node, "identity", fresh)).status).toBe(401);
+      expect((await probeRequest(node, "guarded", fresh)).status).toBe(401);
+      expect((await probeRequest(node, "identity", otherToken)).status).toBe(200);
+    }
+  } finally {
+    const stopped = await Promise.allSettled([...children].map(stopProbe));
+    expect(stopped.every(result => result.status === "fulfilled")).toBe(true);
+  }
+}
+
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("rejects revoked signed JWTs across independent HTTP processes, restart and logout", async () => {
+    await crossProcessCase();
+  }, 90_000);
+
   it("revokes a concurrent login that commits before profile replacement", async () => {
     await concurrencyCase("login");
   }, 35_000);
