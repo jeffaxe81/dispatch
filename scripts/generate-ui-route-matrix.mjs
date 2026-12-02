@@ -32,6 +32,7 @@ const routes = [
   ["/administracao/perfis", "RolesPermissionsPage.tsx", "HTTP 200 + fonte preservada", []],
   ["/administracao/escopos", "AccessScopesPage.tsx", "HTTP 200 + fonte preservada", []],
   ["/administracao/configuracoes", "GeneralSettingsPage.tsx", "desktop+mobile", ["client/src/pages/GeneralSettingsPage.test.tsx"]],
+  ["/administracao/conciliacao-evidencias", "EvidenceRecoveryPage.tsx", "teste de componente; navegador pendente", ["client/src/pages/EvidenceRecoveryPage.test.tsx"]],
   ["/administracao/log-operacoes", "OperationsLogPage.tsx", "HTTP 200 + fonte preservada", ["client/src/pages/OperationsLogPage.test.ts"]],
   ["/404", "NotFound.tsx", "HTTP 200 + fallback global", []],
 ];
@@ -62,7 +63,7 @@ const rows = routes.map(([route, page, visual, tests]) => {
   };
 });
 
-if (rows.length !== 28) throw new Error(`Matriz incompleta: ${rows.length} rotas; eram esperadas 28.`);
+if (rows.length !== 29) throw new Error(`Matriz incompleta: ${rows.length} rotas; eram esperadas 29.`);
 if (!appSource.includes("<Route component={NotFound} />")) throw new Error("Fallback global 404 ausente.");
 if (!appSource.includes("<ErrorBoundary>")) throw new Error("ErrorBoundary global ausente.");
 
