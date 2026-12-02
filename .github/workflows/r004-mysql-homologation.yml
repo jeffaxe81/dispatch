@@ -38,8 +38,6 @@ jobs:
       NODE_ENV: test
       AXE_RUNTIME_ENV: homologation
       AXE_R004_MYSQL_TESTS: 'true'
-      AXE_R004_MYSQL_TEST_DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
-      DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
       JWT_SECRET: r004-ci-disposable-session-secret-only
       LOCAL_AUTH_BOOTSTRAP_USERNAME: r004_ci_not_used
       LOCAL_AUTH_BOOTSTRAP_PASSWORD: r004-ci-disposable-bootstrap-only
@@ -56,4 +54,7 @@ jobs:
         env:
           NODE_ENV: development
       - name: R004 integration against disposable MySQL
+        env:
+          AXE_R004_MYSQL_TEST_DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
+          DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
         run: corepack pnpm exec vitest run --config vitest.integration.config.ts server/r004SessionRevocation.integration.test.ts
