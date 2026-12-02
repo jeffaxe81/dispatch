@@ -16,6 +16,7 @@ import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
 import { evidenceRecoveryReason } from "./evidenceReconciliation";
+import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { createIncidentForTenant } from "./tenantOperational";
 import { assignUserRole, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
@@ -615,6 +616,45 @@ async function pwaCase() {
 }
 
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("S03a: inventories historical role relationships without mutating grants or sessions", async () => {
+    const baseline = await readRoleScopeInventory(db);
+    expect(baseline.complete).toBe(true);
+    const f = await fixture();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
+    const [orgA] = await db.insert(organizations).values({ code: "s03-a-" + suffix, name: "Synthetic A" }).$returningId();
+    const [orgB] = await db.insert(organizations).values({ code: "s03-b-" + suffix, name: "Synthetic B" }).$returningId();
+    const [team] = await db.insert(teams).values({
+      code: "s03-" + suffix, name: "Synthetic team", agency: "CI", organizationId: orgA.id,
+    }).$returningId();
+    const [role] = await db.insert(accessRoles).values({
+      code: "s03-scope-" + suffix, name: "Synthetic team role", defaultScope: "equipe",
+    }).$returningId();
+    // Direct synthetic fixtures model data predating the S02.4b write guard.
+    await db.insert(userRoleAssignments).values([
+      { userId: f.target.id, roleId: role.id, organizationId: orgA.id, teamId: team.id, active: false, activeUserId: null },
+      { userId: f.target.id, roleId: role.id, organizationId: orgB.id, teamId: team.id, active: false, activeUserId: null },
+      { userId: f.other.id, roleId: role.id, organizationId: orgB.id, teamId: team.id, active: true, activeUserId: f.other.id },
+    ]);
+    const beforeTarget = await assignments(f.target.id);
+    const beforeOther = await assignments(f.other.id);
+    const report = await readRoleScopeInventory(db);
+    expect(report.complete).toBe(true);
+    expect(report.scanned).toBe(baseline.scanned + 4);
+    expect(report.active.consistent).toBe(baseline.active.consistent + 1);
+    expect(report.active.team_organization_mismatch).toBe(baseline.active.team_organization_mismatch + 1);
+    expect(report.inactive.consistent).toBe(baseline.inactive.consistent + 1);
+    expect(report.inactive.team_organization_mismatch).toBe(baseline.inactive.team_organization_mismatch + 1);
+    expect(Object.keys(report).sort()).toEqual(["active", "complete", "inactive", "scanned"]);
+    expect((await readRoleScopeInventory(db, 1))).toMatchObject({ scanned: 1, complete: false });
+    expect((await readRoleScopeInventory(db, report.scanned))).toMatchObject({ scanned: report.scanned, complete: true });
+    await expect(readRoleScopeInventory(db, 10001)).rejects.toThrow("Limite");
+    expect(await assignments(f.target.id)).toEqual(beforeTarget);
+    expect(await assignments(f.other.id)).toEqual(beforeOther);
+    expect(await isLocalAuthSessionActive(f.oldSession)).toBe(true);
+    expect(await isLocalAuthSessionActive(f.otherSession)).toBe(true);
+  }, 30000);
+
+
 
   it("S02.4b: rejects inconsistent scope grants and reactivation without revoking the valid session", async () => {
     const f = await fixture();
