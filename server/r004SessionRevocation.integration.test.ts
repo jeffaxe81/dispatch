@@ -11,13 +11,13 @@ import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { and, eq } from "drizzle-orm";
-import { accessPermissions, accessRoles, auditLogs, incidents, incidentEvents, organizations, rolePermissions, teamLocations, teams, userRoleAssignments, users } from "../drizzle/schema";
+import { accessPermissions, accessRoles, auditLogs, incidents, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, users } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
 import { evidenceRecoveryReason } from "./evidenceReconciliation";
 import { createIncidentForTenant } from "./tenantOperational";
-import { assignUserRole, createIncident, updateIncident, permanentlyDeleteIncident, setDbForTesting } from "./dbLegacy";
+import { assignUserRole, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -615,6 +615,49 @@ async function pwaCase() {
 }
 
 describe("R004 — real MySQL role replacement and session revocation", () => {
+
+  it("S02.4b: rejects inconsistent scope grants and reactivation without revoking the valid session", async () => {
+    const f = await fixture();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
+    const [a] = await db.insert(organizations).values({ code: "rbac-a-" + suffix, name: "Synthetic A" }).$returningId();
+    const [b] = await db.insert(organizations).values({ code: "rbac-b-" + suffix, name: "Synthetic B" }).$returningId();
+    const [unit] = await db.insert(organizationalUnits).values({
+      organizationId: a.id, type: "unidade", code: "unit-" + suffix, name: "Synthetic unit",
+    }).$returningId();
+    const [team] = await db.insert(teams).values({
+      organizationId: a.id, organizationalUnitId: unit.id, code: "rbac-" + suffix,
+      name: "Synthetic team", agency: "CI",
+    }).$returningId();
+    const [role] = await db.insert(accessRoles).values({
+      code: "scope-" + suffix, name: "Synthetic scoped role", defaultScope: "equipe",
+    }).$returningId();
+    const input = { userId: f.target.id, roleId: role.id, actorUserId: f.other.id, teamId: team.id };
+    const before = await assignments(f.target.id);
+    const audits = await auditCount(f.other.id);
+    await expect(assignUserRole({ ...input, organizationId: b.id, organizationalUnitId: unit.id })).rejects.toThrow("unidade do perfil");
+    await expect(assignUserRole({ ...input, organizationId: b.id })).rejects.toThrow("equipe do perfil");
+    expect(await assignments(f.target.id)).toEqual(before);
+    expect(await auditCount(f.other.id)).toBe(audits);
+    expect(await isLocalAuthSessionActive(f.oldSession)).toBe(true);
+    // Direct fixture insertion simulates a malformed inactive historical grant.
+    const [historical] = await db.insert(userRoleAssignments).values({
+      userId: f.target.id, roleId: role.id, organizationId: b.id, teamId: team.id,
+      active: false, activeUserId: null, assignedByUserId: f.other.id,
+    }).$returningId();
+    const beforeToggle = await assignments(f.target.id);
+    await expect(setUserRoleAssignmentActive({ assignmentId: historical.id, active: true, actorUserId: f.other.id }))
+      .rejects.toThrow("equipe do perfil");
+    expect(await assignments(f.target.id)).toEqual(beforeToggle);
+    expect(await isLocalAuthSessionActive(f.secondSession)).toBe(true);
+    const valid = await assignUserRole({ ...input, organizationId: a.id, organizationalUnitId: unit.id });
+    expect((await assignments(f.target.id)).filter(row => row.active)).toMatchObject([
+      { id: valid.id, organizationId: a.id, organizationalUnitId: unit.id, teamId: team.id },
+    ]);
+    expect(await isLocalAuthSessionActive(f.oldSession)).toBe(false);
+    expect(await isLocalAuthSessionActive(f.otherSession)).toBe(true);
+  }, 30000);
+
+
 
   it("S02.3a: migration 0026 preserves upload reservation history and unique storage keys", async () => {
     const f = await fixture();
