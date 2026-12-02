@@ -1,4 +1,7 @@
 import { TRPCError } from "@trpc/server";
+import { SignJWT } from "jose";
+import { randomBytes } from "node:crypto";
+import { COOKIE_NAME } from "../shared/const";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { TrpcContext } from "./_core/context";
 
@@ -49,7 +52,7 @@ vi.mock("./db", async importOriginal => ({
 
 import { appRouter } from "./routers";
 
-function context(active = true): TrpcContext {
+function context(active = true, cookie?: string): TrpcContext {
   return {
     user: {
       id: 901,
@@ -65,10 +68,33 @@ function context(active = true): TrpcContext {
       updatedAt: new Date("2026-08-21T00:00:00.000Z"),
       lastSignedIn: new Date("2026-08-21T00:00:00.000Z"),
     },
-    req: { headers: {}, protocol: "https" } as TrpcContext["req"],
+    req: { headers: cookie ? { cookie } : {}, protocol: "https" } as TrpcContext["req"],
     res: {} as TrpcContext["res"],
   };
 }
+
+// Unit-only fixture: sign a real JWT using the dedicated unit-test secret.
+// The persistence layer is mocked; durable registry checks are covered in MySQL CI.
+async function signedFixture(userId = 901) {
+  const key = "unit-test-only-session-secret-2026";
+  if (process.env.NODE_ENV !== "test" || process.env.JWT_SECRET !== key)
+    throw new Error("Dedicated unit-test secret required.");
+  const now = Math.floor(Date.now() / 1000);
+  const jti = randomBytes(32).toString("hex");
+  const exp = now + 300;
+  const jwt = await new SignJWT({ userId, kind: "local" })
+    .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+    .setIssuer("axe-dispatch-local").setAudience("axe-dispatch")
+    .setJti(jti).setIssuedAt(now).setExpirationTime(exp)
+    .sign(new TextEncoder().encode(key));
+  return { cookie: COOKIE_NAME + "=" + jwt, identity: { userId, jti, expiresAt: new Date(exp * 1000) } };
+}
+
+const incidentInput = {
+  category: "Teste controlado", priority: "alta" as const, origin: "central" as const,
+  description: "Ocorrência sintética para homologação.", address: "Endereço sintético",
+  latitude: -27.1, longitude: -48.9,
+};
 
 describe("matriz controlada de homologação", () => {
   beforeEach(() => {
@@ -93,10 +119,11 @@ describe("matriz controlada de homologação", () => {
   });
 
   it("simula a cadeia administrativa de painel, ocorrência, equipe, viatura, auditoria e exportação sem persistência", async () => {
-    const caller = appRouter.createCaller(context());
+    const fixture = await signedFixture();
+    const caller = appRouter.createCaller(context(true, fixture.cookie));
 
     await caller.dashboard.summary();
-    const incident = await caller.incidents.create({ category: "Teste controlado", priority: "alta", origin: "central", description: "Ocorrência sintética para homologação.", address: "Endereço sintético", latitude: -27.1, longitude: -48.9 });
+    const incident = await caller.incidents.create(incidentInput);
     await caller.teams.create({ code: "EQ-H", name: "Equipe de Homologação", agency: "AXE Sistemas" });
     await caller.vehicles.create({ prefix: "VTR-H", licensePlate: "HOM0L01", type: "Viatura" });
     await caller.audit.operations({ page: 1, pageSize: 25 });
@@ -105,9 +132,18 @@ describe("matriz controlada de homologação", () => {
     expect(incident).toEqual({ id: 41, code: "HOMOLOG-41" });
     expect(exported).toEqual([{ codigo: "HOMOLOG-41", situacao: "triagem", prioridade: "alta", tipificacao: "Teste controlado", endereco: "Endereço sintético", equipe: "EQ-H", criadoEm: "2026-08-21T00:00:00.000Z" }]);
     expect(mocks.assertPermission.mock.calls.map(([, permission]) => permission)).toEqual(expect.arrayContaining(["occurrences.view", "occurrences.create", "teams.manage", "vehicles.manage", "audit.view", "reports.export"]));
-    expect(mocks.createIncident).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901 }));
+    expect(mocks.createIncident).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, session: expect.objectContaining(fixture.identity) }));
     expect(mocks.createTeam).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901 }));
     expect(mocks.createVehicle).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901 }));
+  });
+
+  it("recusa criação sem JWT ou com JWT de outro usuário antes do escritor", async () => {
+    const other = await signedFixture(902);
+    for (const cookie of [undefined, other.cookie]) {
+      const caller = appRouter.createCaller(context(true, cookie));
+      await expect(caller.incidents.create(incidentInput)).rejects.toThrow("Sessão de operação inválida");
+    }
+    expect(mocks.createIncident).not.toHaveBeenCalled();
   });
 
   it("simula a administração de usuários, acessos e catálogo local de permissões", async () => {
