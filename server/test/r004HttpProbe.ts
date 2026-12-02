@@ -2,8 +2,7 @@
 import express from "express";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { TRPCError } from "@trpc/server";
-import { createConnection } from "mysql2/promise";
-import type { RowDataPacket } from "mysql2";
+import { createPool, type RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { eq } from "drizzle-orm";
 import { users } from "../../drizzle/schema";
@@ -47,7 +46,10 @@ async function main() {
   if (typeof process.send !== "function") throw new Error("R004 probe requires a test parent.");
   if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32)
     throw new Error("R004 probe requires a dedicated test JWT secret.");
-  const client = await createConnection(settings());
+  // Use the same mysql2 Pool type as the production Drizzle factory.
+  // Each probe has an independent pool, limited to one physical connection.
+  const pool = createPool({ ...settings(), connectionLimit: 1 });
+  const client = pool.promise();
   try {
     await client.query("SET SESSION time_zone = '+00:00'");
     await client.query("SET SESSION innodb_lock_wait_timeout = 5");
@@ -56,7 +58,7 @@ async function main() {
     );
     if (rows[0].db !== "dispatch_r004_homologation" || !/^8\.4\./.test(String(rows[0].version)))
       throw new Error("R004 probe refused non-test database.");
-    const db = drizzle({ client });
+    const db = drizzle({ client: pool });
     setDbForTesting(db);
 
     const probeRouter = router({
