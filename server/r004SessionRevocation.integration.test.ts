@@ -138,9 +138,9 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     const beforeAudit = await auditCount(f.other.id);
     // The dedicated empty-schema guard is required before any fixture or DDL.
     // Fail at the final audit INSERT, after the role and session writes.
-    expect(Number.isSafeInteger(f.other.id) && Number.isSafeInteger(f.original.id)).toBe(true);
+    expect(Number.isSafeInteger(f.original.id)).toBe(true);
     await connection!.query(
-      `ALTER TABLE audit_logs ADD CONSTRAINT r004_fail_audit CHECK (actor_user_id <> ${f.other.id} OR resource_id = ${f.original.id})`
+      `ALTER TABLE audit_logs ADD CONSTRAINT r004_fail_audit CHECK (resource_type <> 'user_role_assignment' OR action <> 'profile_replaced' OR resource_id <= ${f.original.id})`
     );
     try {
       const result = await Promise.allSettled([assignUserRole({
