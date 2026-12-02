@@ -480,8 +480,24 @@ async function pwaCase() {
     const authorized = { cookie, tenant: String(orgA.id) };
     const foreign = { cookie, tenant: String(orgB.id) };
     // auth.me is public and returns null after revocation, not 401.
-    expect((await centralRequest(b, "auth.me", authorized)).status).toBe(200);
-    expect((await centralRequest(b, "auth.me", authorized)).data).toHaveProperty("id", agent.id);
+    const currentUser = await centralRequest(b, "auth.me", authorized);
+    expect(currentUser.status).toBe(200);
+    expect(currentUser.data).toHaveProperty("id", agent.id);
+    expect(Object.keys(currentUser.data as object).sort()).toEqual([
+      "active", "createdAt", "email", "id", "lastSignedIn", "loginMethod", "name",
+      "openId", "operationalRole", "role", "teamId", "updatedAt", "username",
+    ].sort());
+    for (const key of ["passwordHash", "failedLoginAttempts", "lockedUntil"]) {
+      expect(Object.hasOwn(currentUser.data as object, key)).toBe(false);
+      expect(Object.hasOwn(login.data as object, key)).toBe(false);
+    }
+    expect(JSON.stringify(currentUser.data).includes(passwordHash)).toBe(false);
+    expect(JSON.stringify(login.data).includes(passwordHash)).toBe(false);
+    // A PWA account without users.view must not access administration.
+    expect((await centralRequest(b, "administration.users", authorized)).status).toBe(403);
+    expect((await centralRequest(b, "access.users", {
+      ...authorized, input: { page: 1, pageSize: 10 },
+    })).status).toBe(403);
     const selection = await centralRequest(b, "tenant.selection", authorized);
     expect(selection.status).toBe(200);
     expect(selection.data).toMatchObject({
@@ -517,6 +533,51 @@ async function pwaCase() {
     expect((await centralRequest(b, "teams.recordLocation", {
       ...foreign, mutation: true, input: gps,
     })).status).toBe(403);
+    // Grant users.view to a distinct synthetic administrator; never grant it
+    // to the PWA agent. Test both listing endpoints with real MySQL data.
+    const adminName = "r004-admin-" + suffix;
+    const adminPassword = "R004-admin-only-" + randomBytes(18).toString("hex");
+    const adminHash = await hashLocalPassword(adminPassword);
+    const [admin] = await db.insert(users).values({
+      openId: adminName, username: adminName, passwordHash: adminHash,
+      operationalRole: "administrador", role: "admin",
+    }).$returningId();
+    const [adminRole] = await db.insert(accessRoles).values({
+      code: "r004-admin-role-" + suffix, name: "Synthetic administrator", defaultScope: "global",
+    }).$returningId();
+    const [existingUsersView] = await db.select({ id: accessPermissions.id }).from(accessPermissions)
+      .where(eq(accessPermissions.code, "users.view")).limit(1);
+    const usersView = existingUsersView ?? (await db.insert(accessPermissions).values({
+      code: "users.view", resource: "users", action: "view",
+    }).$returningId())[0];
+    await db.insert(rolePermissions).values({ roleId: adminRole.id, permissionId: usersView.id });
+    await assignUserRole({ userId: admin.id, roleId: adminRole.id, actorUserId: admin.id });
+    const adminLogin = await centralRequest(a, "auth.login", {
+      mutation: true, input: { username: adminName, password: adminPassword },
+    });
+    expect(adminLogin.status).toBe(200);
+    const adminCookie = adminLogin.setCookie?.split(";")[0];
+    if (!adminCookie || !adminCookie.startsWith(COOKIE_NAME + "=")) throw new Error("Test admin cookie missing");
+    const allUsers = await centralRequest(b, "administration.users", { cookie: adminCookie });
+    expect(allUsers.status).toBe(200);
+    const pagedUsers = await centralRequest(b, "access.users", {
+      cookie: adminCookie, input: { page: 1, pageSize: 100, search: username },
+    });
+    expect(pagedUsers.status).toBe(200);
+    const lists = [
+      allUsers.data as Array<{ user: Record<string, unknown> }>,
+      (pagedUsers.data as { rows: Array<{ user: Record<string, unknown> }> }).rows,
+    ];
+    for (const rows of lists) {
+      expect(rows.some(row => row.user.id === agent.id)).toBe(true);
+      for (const { user } of rows) {
+        expect(Object.keys(user).sort()).toEqual(Object.keys(currentUser.data as object).sort());
+        for (const key of ["passwordHash", "failedLoginAttempts", "lockedUntil"])
+          expect(Object.hasOwn(user, key)).toBe(false);
+      }
+      expect(JSON.stringify(rows).includes(passwordHash)).toBe(false);
+      expect(JSON.stringify(rows).includes(adminHash)).toBe(false);
+    }
     await assignUserRole({ ...scope, roleId: replacement.id });
     // Simulated reconnect with the previously cached browser cookie.
     for (const node of [a, b]) {
