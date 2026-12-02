@@ -9,6 +9,10 @@ on:
       - 'drizzle/**'
       - 'drizzle.config.ts'
       - 'scripts/security/session-mysql-smoke.ts'
+      - 'scripts/security/storage-http-mysql-smoke.ts'
+      - 'server/storage.ts'
+      - 'server/tenantAwareAppRouter.ts'
+      - 'server/_core/storageProxy.ts'
       - '.github/workflows/local-auth-session-mysql.yml'
   workflow_dispatch: {}
 
@@ -65,3 +69,9 @@ jobs:
         run: corepack pnpm db:migrate
       - name: Exercise real sessions, replay, password reset, race and DB outage
         run: corepack pnpm exec tsx scripts/security/session-mysql-smoke.ts
+
+      - name: Exercise real loopback storage HTTP PUT and recovery with MySQL
+        env:
+          BUILT_IN_FORGE_API_URL: http://127.0.0.1:8765
+          BUILT_IN_FORGE_API_KEY: ci-synthetic-storage-only
+        run: corepack pnpm exec tsx scripts/security/storage-http-mysql-smoke.ts
