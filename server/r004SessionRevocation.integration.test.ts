@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { COOKIE_NAME } from "../shared/const";
 import { createLocalSessionToken, hashLocalPassword } from "./localAuth";
 import superjson from "superjson";
+import { SignJWT } from "jose";
 import { createConnection, type Connection } from "mysql2/promise";
 import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
@@ -489,6 +490,21 @@ async function pwaCase() {
     const access = await centralRequest(b, "access.me", authorized);
     expect(access.status).toBe(200);
     expect(access.data).toHaveProperty("permissions", expect.arrayContaining(["occurrences.view"]));
+    // Expired, correctly signed JWT with a matching persistent record must
+    // still be denied. No production credentials or raw tokens are logged.
+    const expiredAt = Math.floor(Date.now() / 1000) - 60;
+    const expiredJti = randomBytes(32).toString("hex");
+    await registerLocalAuthSession({
+      userId: agent.id, jti: expiredJti, expiresAt: new Date(expiredAt * 1000),
+    }, passwordHash);
+    const expiredJwt = await new SignJWT({ userId: agent.id, kind: "local" })
+      .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .setIssuer("axe-dispatch-local").setAudience("axe-dispatch")
+      .setJti(expiredJti).setIssuedAt(expiredAt - 60).setExpirationTime(expiredAt)
+      .sign(new TextEncoder().encode(process.env.JWT_SECRET));
+    expect((await centralRequest(b, "tenant.selection", {
+      cookie: COOKIE_NAME + "=" + expiredJwt, tenant: String(orgA.id),
+    })).status).toBe(401);
     const list = { page: 1, pageSize: 10 };
     expect((await centralRequest(b, "incidents.list", { ...authorized, input: list })).status).toBe(200);
     expect((await centralRequest(b, "incidents.list", { ...foreign, input: list })).status).toBe(403);
