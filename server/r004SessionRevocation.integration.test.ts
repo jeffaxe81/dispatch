@@ -138,15 +138,29 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     const beforeAudit = await auditCount(f.other.id);
     // The dedicated empty-schema guard is required before any fixture or DDL.
     // Fail at the final audit INSERT, after the role and session writes.
+    expect(Number.isSafeInteger(f.other.id) && Number.isSafeInteger(f.original.id)).toBe(true);
     await connection!.query(
-      "CREATE TRIGGER r004_fail_audit BEFORE INSERT ON audit_logs FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'r004 synthetic audit failure'"
+      `ALTER TABLE audit_logs ADD CONSTRAINT r004_fail_audit CHECK (actor_user_id <> ${f.other.id} OR resource_id = ${f.original.id})`
     );
     try {
-      await expect(assignUserRole({
+      const result = await Promise.allSettled([assignUserRole({
         userId: f.target.id, roleId: f.newRole.id, actorUserId: f.other.id,
-      })).rejects.toThrow();
+      })]);
+      expect(result[0].status).toBe("rejected");
+      if (result[0].status === "rejected") {
+        let error: unknown = result[0].reason;
+        const seen = new Set<object>();
+        const codes: string[] = [];
+        while (error && typeof error === "object" && !seen.has(error)) {
+          seen.add(error);
+          const current = error as { code?: string; cause?: unknown };
+          if (current.code) codes.push(current.code);
+          error = current.cause;
+        }
+        expect(codes).toContain("ER_CHECK_CONSTRAINT_VIOLATED");
+      }
     } finally {
-      await connection!.query("DROP TRIGGER r004_fail_audit");
+      await connection!.query("ALTER TABLE audit_logs DROP CHECK r004_fail_audit");
     }
     const rows = await assignments(f.target.id);
     expect(rows).toHaveLength(1);
