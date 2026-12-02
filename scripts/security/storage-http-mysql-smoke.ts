@@ -39,7 +39,7 @@ async function main() {
   // Module dependencies read the Forge URL when imported; it is a CI-only
   // localhost endpoint. No environment switches after import are supported.
   const [{ hashLocalPassword, createLocalSessionToken, verifyLocalSessionToken },
-    { revokeAllLocalAuthSessions }, { addIncidentEvidence }] = await Promise.all([
+    { revokeAllLocalAuthSessions }, { addIncidentEvidence, listEvidenceReconciliationCandidates }] = await Promise.all([
     import("../../server/localAuth"),
     import("../../server/localAuthSessions"),
     import("../../server/db"),
@@ -380,6 +380,45 @@ async function main() {
 
     const recoveryRows = (await rows()).filter(row => row.state === "cleanup_required");
     assert.equal(recoveryRows.length, 3);
+    // Synthetic rows exercise every filter without contacting the provider.
+    const synthetic = [];
+    for (const [state, minutesAgo] of [["reserved", 16], ["reserved", 1], ["committed", 1]] as const) {
+      const attempt = randomUUID();
+      const key = "incident-evidence/" + incidentId + "/" + userId + "/" + attempt + "-synthetic.pdf";
+      await conn.execute(
+        "INSERT INTO incident_evidence_upload_attempts (attempt_id, storage_key, incident_id, actor_user_id, team_id, state, updated_at) VALUES (?, ?, ?, ?, ?, ?, NOW() - INTERVAL ? MINUTE)",
+        [attempt, key, incidentId, userId, teamId, state, minutesAgo],
+      );
+      synthetic.push({ attempt, key });
+    }
+    const beforeReview = await rows();
+    const providerCounts = [presignRequests, putRequests, readPresignRequests, readObjectRequests, deleteRequests];
+    const report = await listEvidenceReconciliationCandidates({ page: 1, pageSize: 100 });
+    const own = report.rows.filter(row => row.actorUserId === userId);
+    assert.equal(own.length, 5);
+    assert.equal(own.filter(row => row.reason === "cleanup_pending_review").length, 3);
+    assert.ok(own.some(row => row.attemptId === synthetic[0].attempt && row.reason === "stale_upload_reservation"));
+    assert.ok(own.some(row => row.attemptId === synthetic[2].attempt && row.reason === "missing_evidence_reference"));
+    assert.ok(!own.some(row => row.attemptId === synthetic[1].attempt));
+    assert.ok(own.every(row => !Object.hasOwn(row, "storageKey") && !Object.hasOwn(row, "url")));
+    for (const row of beforeReview) assert.ok(!JSON.stringify(report).includes(String(row.storage_key)));
+    const filtered = await listEvidenceReconciliationCandidates({ page: 1, pageSize: 100, state: "stale_reserved" });
+    assert.ok(filtered.rows.some(row => row.attemptId === synthetic[0].attempt));
+    assert.ok(filtered.rows.every(row => row.reason === "stale_upload_reservation"));
+    const missing = await listEvidenceReconciliationCandidates({ page: 1, pageSize: 100, state: "missing_reference" });
+    assert.ok(missing.rows.some(row => row.attemptId === synthetic[2].attempt));
+    assert.ok(missing.rows.every(row => row.reason === "missing_evidence_reference"));
+    const first = await listEvidenceReconciliationCandidates({ page: 1, pageSize: 1 });
+    const second = await listEvidenceReconciliationCandidates({ page: 2, pageSize: 1 });
+    assert.equal(first.total, report.total);
+    assert.equal(second.total, report.total);
+    assert.equal(first.rows.length, 1);
+    assert.equal(second.rows.length, 1);
+    assert.notEqual(first.rows[0].attemptId, second.rows[0].attemptId);
+    assert.deepEqual(await rows(), beforeReview);
+    assert.deepEqual([presignRequests, putRequests, readPresignRequests, readObjectRequests, deleteRequests], providerCounts);
+    console.log("PASS: recovery filters, pagination, redaction and read-only MySQL reconciliation.");
+
     const [events] = await conn.execute<RowDataPacket[]>(
       "SELECT COUNT(*) AS total FROM incident_events WHERE incident_id = ? AND event_type = 'evidence_added'",
       [incidentId],
