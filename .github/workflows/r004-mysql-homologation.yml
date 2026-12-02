@@ -1,0 +1,59 @@
+name: R004 MySQL isolated homologation
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'server/r004SessionRevocation.integration.test.ts'
+      - 'server/dbLegacy.ts'
+      - 'server/localAuthSessions.ts'
+      - 'drizzle/**'
+      - '.github/workflows/r004-mysql-homologation.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  r004:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: r004-ci-disposable-root
+          MYSQL_DATABASE: dispatch_r004_homologation
+          MYSQL_USER: r004_test
+          MYSQL_PASSWORD: r004-ci-disposable-user
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      CI: 'true'
+      NODE_ENV: test
+      AXE_RUNTIME_ENV: homologation
+      AXE_R004_MYSQL_TESTS: 'true'
+      AXE_R004_MYSQL_TEST_DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
+      DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
+      JWT_SECRET: r004-ci-disposable-session-secret-only
+      LOCAL_AUTH_BOOTSTRAP_USERNAME: r004_ci_not_used
+      LOCAL_AUTH_BOOTSTRAP_PASSWORD: r004-ci-disposable-bootstrap-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: corepack enable
+      - run: corepack pnpm install --frozen-lockfile
+        env:
+          NODE_ENV: development
+      - name: R004 integration against disposable MySQL
+        run: corepack pnpm exec vitest run --config vitest.integration.config.ts server/r004SessionRevocation.integration.test.ts
