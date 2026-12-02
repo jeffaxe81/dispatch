@@ -14,6 +14,8 @@ import { and, eq } from "drizzle-orm";
 import { accessPermissions, accessRoles, auditLogs, incidents, incidentEvents, organizations, rolePermissions, teamLocations, teams, userRoleAssignments, users } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes } from "../drizzle/tenantScopeSchema";
+import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
+import { evidenceRecoveryReason } from "./evidenceReconciliation";
 import { createIncidentForTenant } from "./tenantOperational";
 import { assignUserRole, createIncident, updateIncident, permanentlyDeleteIncident, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
@@ -613,6 +615,40 @@ async function pwaCase() {
 }
 
 describe("R004 — real MySQL role replacement and session revocation", () => {
+
+  it("S02.3a: migration 0026 preserves upload reservation history and unique storage keys", async () => {
+    const f = await fixture();
+    const incident = await createIncident({
+      actorUserId: f.target.id, session: f.oldSession,
+      category: "Synthetic recovery", priority: "media", origin: "central",
+      description: "Synthetic migration test", address: "Synthetic address",
+      latitude: -27, longitude: -48,
+    });
+    const attemptId = randomUUID();
+    const key = "incident-evidence/" + incident.id + "/" + f.target.id + "/" + attemptId + "-synthetic.pdf";
+    const reservation = { attemptId, storageKey: key, incidentId: incident.id, actorUserId: f.target.id, teamId: 0 };
+    await db.insert(incidentEvidenceUploadAttempts).values(reservation);
+    const readReservation = async () => (await db.select().from(incidentEvidenceUploadAttempts)
+      .where(eq(incidentEvidenceUploadAttempts.attemptId, attemptId)))[0];
+    expect(await readReservation()).toMatchObject({ state: "reserved", evidenceId: null });
+    await expect(db.insert(incidentEvidenceUploadAttempts).values({ ...reservation, attemptId: randomUUID() })).rejects.toThrow();
+    expect(await db.select().from(incidentEvidenceUploadAttempts)
+      .where(eq(incidentEvidenceUploadAttempts.storageKey, key))).toHaveLength(1);
+    const stale = new Date(Math.floor(Date.now() / 1000) * 1000 - 16 * 60_000);
+    await db.update(incidentEvidenceUploadAttempts).set({ updatedAt: stale })
+      .where(eq(incidentEvidenceUploadAttempts.attemptId, attemptId));
+    const row = await readReservation();
+    expect(evidenceRecoveryReason({ state: row.state, updatedAt: row.updatedAt, hasEvidenceReference: false, now: new Date() }))
+      .toBe("stale_upload_reservation");
+    await permanentlyDeleteIncident({ incidentId: incident.id, actorUserId: f.target.id,
+      session: f.oldSession, reason: "Synthetic migration test" });
+    expect(await db.select().from(incidents).where(eq(incidents.id, incident.id))).toHaveLength(0);
+    // Schema-level persistence only. The operational state transition on deletion
+    // is intentionally not wired until the upload protocol is consolidated.
+    expect(await readReservation()).toMatchObject({ attemptId, incidentId: incident.id, state: "reserved" });
+  }, 30_000);
+
+
 
   it("S02: guards incident writes, checks tenant ownership and rolls back a failed scope insert", async () => {
     const f = await fixture();
