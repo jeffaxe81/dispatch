@@ -3,13 +3,14 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { COOKIE_NAME } from "../shared/const";
-import { createLocalSessionToken } from "./localAuth";
+import { createLocalSessionToken, hashLocalPassword } from "./localAuth";
+import superjson from "superjson";
 import { createConnection, type Connection } from "mysql2/promise";
 import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { and, eq } from "drizzle-orm";
-import { accessRoles, auditLogs, userRoleAssignments, users } from "../drizzle/schema";
+import { accessPermissions, accessRoles, auditLogs, organizations, rolePermissions, teamLocations, teams, userRoleAssignments, users } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { assignUserRole, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
@@ -400,7 +401,143 @@ async function crossProcessCase() {
   }
 }
 
+// PWA consumer contract against the actual central router and MySQL.
+// Cookies and credential material are synthetic and never printed.
+async function centralRequest(probe: Probe, procedure: string, options: {
+  cookie?: string; tenant?: string; mutation?: boolean; input?: unknown; crossSite?: boolean;
+} = {}) {
+  const base = "http://127.0.0.1:" + probe.port;
+  const url = new URL(base + "/api/trpc/" + procedure);
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (options.cookie) headers.cookie = options.cookie;
+  if (options.tenant !== undefined) headers["x-organization-id"] = options.tenant;
+  const input = JSON.stringify(superjson.serialize(options.input ?? null));
+  if (options.mutation) {
+    headers["content-type"] = "application/json";
+    headers.origin = options.crossSite ? "http://untrusted.invalid" : base;
+    headers["sec-fetch-site"] = options.crossSite ? "cross-site" : "same-origin";
+  } else {
+    url.searchParams.set("input", input);
+  }
+  const response = await fetch(url, {
+    method: options.mutation ? "POST" : "GET", headers,
+    ...(options.mutation ? { body: input } : {}),
+    redirect: "error", signal: AbortSignal.timeout(5_000),
+  });
+  const body = await response.json() as { result?: { data?: ReturnType<typeof superjson.serialize> } };
+  return {
+    status: response.status,
+    data: body.result?.data === undefined ? undefined : superjson.deserialize(body.result.data),
+    setCookie: response.headers.get("set-cookie"),
+  };
+}
+
+async function pwaCase() {
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 20);
+  const username = "r004-pwa-" + suffix;
+  const password = "R004-only-" + randomBytes(18).toString("hex");
+  const passwordHash = await hashLocalPassword(password);
+  const [orgA] = await db.insert(organizations).values({
+    code: "r004-a-" + suffix, name: "Synthetic PWA tenant A",
+  }).$returningId();
+  const [orgB] = await db.insert(organizations).values({
+    code: "r004-b-" + suffix, name: "Synthetic PWA tenant B",
+  }).$returningId();
+  const [team] = await db.insert(teams).values({
+    code: "r004-t-" + suffix, name: "Synthetic PWA team",
+    agency: "Test only", organizationId: orgA.id,
+  }).$returningId();
+  const [agent] = await db.insert(users).values({
+    openId: username, username, passwordHash, operationalRole: "agente", teamId: team.id,
+  }).$returningId();
+  const [role] = await db.insert(accessRoles).values({
+    code: "r004-pwa-role-" + suffix, name: "Synthetic PWA role", defaultScope: "equipe",
+  }).$returningId();
+  const [replacement] = await db.insert(accessRoles).values({
+    code: "r004-pwa-new-" + suffix, name: "Synthetic replacement", defaultScope: "equipe",
+  }).$returningId();
+  for (const code of ["occurrences.view", "occurrences.transition"]) {
+    const [existing] = await db.select({ id: accessPermissions.id })
+      .from(accessPermissions).where(eq(accessPermissions.code, code)).limit(1);
+    const permission = existing ?? (await db.insert(accessPermissions).values({
+      code, resource: "occurrences", action: code.split(".")[1],
+    }).$returningId())[0];
+    await db.insert(rolePermissions).values({ roleId: role.id, permissionId: permission.id });
+  }
+  const scope = { userId: agent.id, organizationId: orgA.id, teamId: team.id, actorUserId: agent.id };
+  await assignUserRole({ ...scope, roleId: role.id });
+  const a = await startProbe();
+  let b: Probe | undefined;
+  try {
+    b = await startProbe();
+    const login = await centralRequest(a, "auth.login", { mutation: true, input: { username, password } });
+    expect(login.status).toBe(200);
+    expect(Boolean(login.setCookie?.includes("HttpOnly"))).toBe(true);
+    expect(Boolean(login.setCookie?.includes("SameSite=Lax"))).toBe(true);
+    const cookie = login.setCookie?.split(";")[0];
+    if (!cookie || !cookie.startsWith(COOKIE_NAME + "=")) throw new Error("PWA test cookie missing");
+    const authorized = { cookie, tenant: String(orgA.id) };
+    const foreign = { cookie, tenant: String(orgB.id) };
+    // auth.me is public and returns null after revocation, not 401.
+    expect((await centralRequest(b, "auth.me", authorized)).status).toBe(200);
+    expect((await centralRequest(b, "auth.me", authorized)).data).toHaveProperty("id", agent.id);
+    const selection = await centralRequest(b, "tenant.selection", authorized);
+    expect(selection.status).toBe(200);
+    expect(selection.data).toMatchObject({
+      organizations: [{ id: orgA.id }], activeOrganizationId: orgA.id, requiresSelection: false,
+    });
+    const access = await centralRequest(b, "access.me", authorized);
+    expect(access.status).toBe(200);
+    expect(access.data).toHaveProperty("permissions", expect.arrayContaining(["occurrences.view"]));
+    const list = { page: 1, pageSize: 10 };
+    expect((await centralRequest(b, "incidents.list", { ...authorized, input: list })).status).toBe(200);
+    expect((await centralRequest(b, "incidents.list", { ...foreign, input: list })).status).toBe(403);
+    expect((await centralRequest(b, "tenant.selection", { cookie, tenant: "0" })).status).toBe(400);
+
+    const gps = { teamId: team.id, latitude: -27.0, longitude: -48.0, accuracyMeters: 10, capturedAt: new Date() };
+    expect((await centralRequest(b, "teams.recordLocation", {
+      ...authorized, mutation: true, input: gps, crossSite: true,
+    })).status).toBe(403);
+    expect((await centralRequest(b, "teams.recordLocation", {
+      ...foreign, mutation: true, input: gps,
+    })).status).toBe(403);
+    await assignUserRole({ ...scope, roleId: replacement.id });
+    // Simulated reconnect with the previously cached browser cookie.
+    for (const node of [a, b]) {
+      const me = await centralRequest(node, "auth.me", authorized);
+      expect(me.status).toBe(200);
+      expect(me.data).toBeNull();
+      expect((await centralRequest(node, "tenant.selection", authorized)).status).toBe(401);
+      expect((await centralRequest(node, "access.me", authorized)).status).toBe(401);
+      expect((await centralRequest(node, "incidents.list", { ...authorized, input: list })).status).toBe(401);
+      expect((await centralRequest(node, "teams.recordLocation", {
+        ...authorized, mutation: true, input: gps,
+      })).status).toBe(401);
+    }
+    const locations = await db.select({ id: teamLocations.id }).from(teamLocations)
+      .where(eq(teamLocations.teamId, team.id));
+    expect(locations).toHaveLength(0);
+
+    const again = await centralRequest(a, "auth.login", { mutation: true, input: { username, password } });
+    expect(again.status).toBe(200);
+    const fresh = again.setCookie?.split(";")[0];
+    if (!fresh || !fresh.startsWith(COOKIE_NAME + "=")) throw new Error("PWA re-login cookie missing");
+    expect((await centralRequest(b, "tenant.selection", { cookie: fresh, tenant: String(orgA.id) })).status).toBe(200);
+    expect((await centralRequest(b, "incidents.list", { cookie: fresh, tenant: String(orgA.id), input: list })).status).toBe(403);
+    expect((await centralRequest(b, "auth.logout", { cookie: fresh, mutation: true })).status).toBe(200);
+    expect((await centralRequest(a, "tenant.selection", { cookie: fresh })).status).toBe(401);
+  } finally {
+    const probes = b ? [a, b] : [a];
+    const stopped = await Promise.allSettled(probes.map(probe => stopProbe(probe.child)));
+    expect(stopped.every(result => result.status === "fulfilled")).toBe(true);
+  }
+}
+
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("checks PWA real rootRouter login, tenant scope, revoked reconnect and GPS denial", async () => {
+    await pwaCase();
+  }, 90_000);
+
   it("rejects revoked signed JWTs across independent HTTP processes, restart and logout", async () => {
     await crossProcessCase();
   }, 90_000);
