@@ -643,9 +643,8 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     await permanentlyDeleteIncident({ incidentId: incident.id, actorUserId: f.target.id,
       session: f.oldSession, reason: "Synthetic migration test" });
     expect(await db.select().from(incidents).where(eq(incidents.id, incident.id))).toHaveLength(0);
-    // Schema-level persistence only. The operational state transition on deletion
-    // is intentionally not wired until the upload protocol is consolidated.
-    expect(await readReservation()).toMatchObject({ attemptId, incidentId: incident.id, state: "reserved" });
+    // Operational deletion preserves the ledger and marks it for manual review.
+    expect(await readReservation()).toMatchObject({ attemptId, incidentId: incident.id, state: "cleanup_required" });
   }, 30_000);
 
 
