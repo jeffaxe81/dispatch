@@ -10,6 +10,8 @@ import { users } from "../../drizzle/schema";
 import { localAuthSessions } from "../../drizzle/localAuthSessionsSchema";
 import { setDbForTesting } from "../dbLegacy";
 import { createContext } from "../_core/context";
+import { rootRouter } from "../rootRouter";
+import { requireSameOriginTrpcMutation } from "../_core/trpcCsrf";
 import { protectedProcedure, router } from "../_core/trpc";
 import { requireOperationalSessionIdentity, revokeLocalSessionFromRequest } from "../localAuth";
 import { assertOperationalSessionAtWriteBoundary, hashLocalSessionId } from "../localAuthSessions";
@@ -93,6 +95,11 @@ async function main() {
     app.use("/trpc", createExpressMiddleware({ router: probeRouter, createContext,
       onError() { /* no token, user or database information in logs */ },
     }));
+    // Actual composed router and CSRF guard used by the PWA; no bootstrap, external services or static UI.
+    app.use("/api/trpc", express.json({ limit: "12mb" }), requireSameOriginTrpcMutation,
+      createExpressMiddleware({ router: rootRouter, createContext,
+        onError() { /* do not log credentials or response payloads */ },
+      }));
     const server = app.listen(0, "127.0.0.1", () => {
       const address = server.address();
       if (!address || typeof address === "string") process.exit(1);
