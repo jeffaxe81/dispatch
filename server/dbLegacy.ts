@@ -57,7 +57,7 @@ import { fetchIncidentStageSummary } from "./incidentStageSummary";
 import type { IncidentPriority, IncidentStatus, OperationalRole } from "../shared/operations";
 import type { WorkShiftAction } from "../shared/workShifts";
 import { ENV } from "./_core/env";
-import { canUpdateRoleDefinition, isRoleScopeAssignmentValid } from "./accessPolicies";
+import { assertRoleScopeRelationships, canUpdateRoleDefinition, isRoleScopeAssignmentValid, type RoleScopeAssignment } from "./accessPolicies";
 import { assertRoleReactivationAllowed } from "./roleReactivationGuard";
 import {
   HOMOLOGATION_PROFILES, currentHomologationRuntimeEnabled,
@@ -2199,6 +2199,20 @@ export async function updateAccessRole(input: { roleId: number; name?: string; d
   });
 }
 
+async function assertAssignmentRelationships(
+  tx: Parameters<Parameters<NonNullable<Awaited<ReturnType<typeof getDb>>>["transaction"]>[0]>[0],
+  input: RoleScopeAssignment,
+) {
+  const unit = input.organizationalUnitId == null ? null :
+    (await tx.select({ organizationId: organizationalUnits.organizationId })
+      .from(organizationalUnits).where(eq(organizationalUnits.id, input.organizationalUnitId))
+      .limit(1).for("update"))[0] ?? null;
+  const team = input.teamId == null ? null :
+    (await tx.select({ organizationId: teams.organizationId, organizationalUnitId: teams.organizationalUnitId })
+      .from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update"))[0] ?? null;
+  assertRoleScopeRelationships(input, { unit, team });
+}
+
 export async function assignUserRole(input: { userId: number; roleId: number; organizationId?: number | null; organizationalUnitId?: number | null; teamId?: number | null; expiresAt?: Date | null; actorUserId: number }) {
   const db = await requireDb();
   return db.transaction(async tx => {
@@ -2229,6 +2243,7 @@ export async function assignUserRole(input: { userId: number; roleId: number; or
       }
     }
     if (!isRoleScopeAssignmentValid({ defaultScope: role.defaultScope, organizationId: input.organizationId, organizationalUnitId: input.organizationalUnitId, teamId: input.teamId })) throw new Error("O escopo informado não atende ao nível exigido pelo perfil.");
+    await assertAssignmentRelationships(tx, { ...input, defaultScope: role.defaultScope });
     const previous = await tx.select({ id: userRoleAssignments.id, roleId: userRoleAssignments.roleId }).from(userRoleAssignments).where(and(eq(userRoleAssignments.userId, input.userId), eq(userRoleAssignments.active, true)));
     if (previous.length) await tx.update(userRoleAssignments).set({ active: false, activeUserId: null }).where(and(eq(userRoleAssignments.userId, input.userId), eq(userRoleAssignments.active, true)));
     const [created] = await tx.insert(userRoleAssignments).values({ userId: input.userId, roleId: input.roleId, organizationId: input.organizationId ?? null, organizationalUnitId: input.organizationalUnitId ?? null, teamId: input.teamId ?? null, activeUserId: input.userId, expiresAt: input.expiresAt ?? null, assignedByUserId: input.actorUserId }).$returningId();
@@ -2269,7 +2284,8 @@ export async function setUserRoleAssignmentActive(input: { assignmentId: number;
         teamOrganizationId:team?.organizationId ?? null,expiresAt:before.expiresAt,
         userIsBaseAdmin:lockedUser.role === "admin" || lockedUser.openId === ENV.ownerOpenId,
         stage:process.env.AXE_DEPLOYMENT_STAGE,qaEnabled:process.env.AXE_HOMOLOGATION_ENABLED,
-      });
+        await assertAssignmentRelationships(tx, { ...before, defaultScope: role.defaultScope });
+    });
     }
     const replaced = input.active ? await tx.select({ id: userRoleAssignments.id }).from(userRoleAssignments).where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId))) : [];
     if (replaced.length) await tx.update(userRoleAssignments).set({ active: false, activeUserId: null }).where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId)));
