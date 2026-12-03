@@ -289,6 +289,7 @@ async function delegatedConcurrencyCase(first: "delegation" | "actor_replacement
     const targetSession = identity(f.target.id);
     await registerLocalAuthSession(actorSession, syntheticHash);
     await registerLocalAuthSession(targetSession, syntheticHash);
+    const [independentAdmin] = await db.insert(users).values({ openId: "race-admin-" + suffix }).$returningId();
     const before = await assignments(f.target.id);
     const beforeAudit = await auditCount(f.other.id);
     for (let i = 0; i < 2; i++) {
@@ -308,7 +309,7 @@ async function delegatedConcurrencyCase(first: "delegation" | "actor_replacement
       userId: f.target.id, roleId: operatorRole.id, organizationId: org.id, actorUserId: f.other.id,
     }, actorSession);
     const replaceActor = () => assignUserRole({
-      userId: f.other.id, roleId: f.newRole.id, actorUserId: f.target.id,
+      userId: f.other.id, roleId: f.newRole.id, actorUserId: independentAdmin.id,
     });
     gate = pauseAtUserLock(clients[0]);
     setDbForTesting(gate.database);
