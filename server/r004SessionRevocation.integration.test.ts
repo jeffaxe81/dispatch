@@ -17,6 +17,7 @@ import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScop
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
 import { evidenceRecoveryReason } from "./evidenceReconciliation";
 import { readRoleScopeInventory } from "./operations/roleScopeInventory";
+import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant } from "./tenantOperational";
 import { assignUserRole, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setDbForTesting } from "./dbLegacy";
@@ -617,6 +618,73 @@ async function pwaCase() {
 }
 
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("S03c.2b.2a: reviews authoritative delegation scopes and session state without writes", async () => {
+    const f = await fixture();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
+    const [orgA] = await db.insert(organizations).values({ code: "del-a-" + suffix, name: "Synthetic A" }).$returningId();
+    const [orgB] = await db.insert(organizations).values({ code: "del-b-" + suffix, name: "Synthetic B" }).$returningId();
+    const [existingAdmin] = await db.select().from(accessRoles).where(eq(accessRoles.code, "administrador")).limit(1);
+    // No role catalogue is provisioned by the empty-schema migrations.
+    expect(existingAdmin).toBeUndefined();
+    const [adminRole] = await db.insert(accessRoles).values({
+      code: "administrador", name: "Synthetic organization administrator", defaultScope: "organizacao",
+    }).$returningId();
+    const [operatorRole] = await db.insert(accessRoles).values({
+      code: "del-operator-" + suffix, name: "Synthetic operator", defaultScope: "organizacao",
+    }).$returningId();
+    try {
+      for (const code of ["roles.assign", "occurrences.view"]) {
+        const [existing] = await db.select({ id: accessPermissions.id })
+          .from(accessPermissions).where(eq(accessPermissions.code, code)).limit(1);
+        const permission = existing ?? (await db.insert(accessPermissions).values({
+          code, resource: code.split(".")[0], action: code.split(".")[1],
+        }).$returningId())[0];
+        await db.insert(rolePermissions).values({ roleId: adminRole.id, permissionId: permission.id });
+        if (code === "occurrences.view")
+          await db.insert(rolePermissions).values({ roleId: operatorRole.id, permissionId: permission.id });
+      }
+      const actorGrant = await assignUserRole({ userId: f.other.id, roleId: adminRole.id,
+        organizationId: orgA.id, actorUserId: f.target.id });
+      const targetGrant = await assignUserRole({ userId: f.target.id, roleId: operatorRole.id,
+        organizationId: orgA.id, actorUserId: f.other.id });
+      const actorSession = identity(f.other.id);
+      const targetSession = identity(f.target.id);
+      await registerLocalAuthSession(actorSession, syntheticHash);
+      await registerLocalAuthSession(targetSession, syntheticHash);
+      const [historical] = await db.insert(userRoleAssignments).values({
+        userId: f.target.id, roleId: operatorRole.id, organizationId: orgA.id,
+        active: false, activeUserId: null,
+      }).$returningId();
+      const request = { identity: actorSession, targetUserId: f.target.id, operation: "assign" as const,
+        roleId: operatorRole.id, scope: { organizationId: orgA.id } };
+      const before = await assignments(f.target.id);
+      const actorBefore = await assignments(f.other.id);
+      const logsBefore = await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, f.other.id));
+      expect(await reviewAdministrativeDelegation(db, request)).toBe("allow_organization_review");
+      expect(await reviewAdministrativeDelegation(db, { ...request, scope: { organizationId: orgB.id } })).toBe("deny_scope");
+      expect(await reviewAdministrativeDelegation(db, { ...request, scope: { organizationId: 0 } })).toBe("deny_scope");
+      expect(await reviewAdministrativeDelegation(db, { ...request, roleId: adminRole.id })).toBe("deny_permission");
+      expect(await reviewAdministrativeDelegation(db, { ...request, operation: "reactivate", assignmentId: historical.id })).toBe("allow_organization_review");
+      expect(await reviewAdministrativeDelegation(db, { ...request, operation: "deactivate", assignmentId: targetGrant.id })).toBe("allow_organization_review");
+      expect(await reviewAdministrativeDelegation(db, { ...request, operation: "deactivate", assignmentId: actorGrant.id })).toBe("deny_target");
+      expect(await reviewAdministrativeDelegation(db, { ...request, operation: "reactivate", assignmentId: targetGrant.id })).toBe("deny_scope");
+      expect(await assignments(f.target.id)).toEqual(before);
+      expect(await assignments(f.other.id)).toEqual(actorBefore);
+      expect(await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, f.other.id))).toEqual(logsBefore);
+      expect(await isLocalAuthSessionActive(actorSession)).toBe(true);
+      expect(await isLocalAuthSessionActive(targetSession)).toBe(true);
+      await db.update(localAuthSessions).set({ revokedAt: new Date() })
+        .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(actorSession.jti)));
+      expect(await reviewAdministrativeDelegation(db, request)).toBe("deny_actor");
+      expect(await isLocalAuthSessionActive(targetSession)).toBe(true);
+      expect(await assignments(f.target.id)).toEqual(before);
+    } finally {
+      // Remove the synthetic fixed-code role so other cases cannot inherit it.
+      await db.delete(accessRoles).where(eq(accessRoles.id, adminRole.id));
+    }
+  }, 30000);
+
+
   it("S03c.2a: shared role catalog requires super administrator and existing permission", async () => {
     const { rootRouter } = await import("./rootRouter");
     const f = await fixture();
