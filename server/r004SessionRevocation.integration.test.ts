@@ -432,7 +432,7 @@ async function stopProbe(child: ChildProcess) {
   });
 }
 
-async function startProbe(delegation = false): Promise<Probe> {
+async function startProbe(delegation: boolean | "blocked" = false): Promise<Probe> {
   // Explicitly pass only the isolated test configuration. Never inherit the
   // application database, production credentials, or external integrations.
   settings();
@@ -445,7 +445,7 @@ async function startProbe(delegation = false): Promise<Probe> {
       NODE_ENV: "test",
       AXE_RUNTIME_ENV: "homologation",
       AXE_R004_MYSQL_TESTS: "true",
-      ...(delegation ? { AXE_DEPLOYMENT_STAGE: "homologation", AXE_DELEGATION_HOMOLOGATION_ENABLED: "true" } : {}),
+      ...(delegation ? { AXE_DEPLOYMENT_STAGE: delegation === "blocked" ? "production" : "homologation", AXE_DELEGATION_HOMOLOGATION_ENABLED: "true" } : {}),
       AXE_R004_MYSQL_TEST_DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
       DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
       JWT_SECRET: process.env.JWT_SECRET,
@@ -867,6 +867,19 @@ async function delegatedHttpCase() {
     expect(await auditCount(f.other.id)).toBe(beforeAudit);
     expect((await centralRequest(b, "auth.me", { cookie: targetCookie })).data).toHaveProperty("id", f.target.id);
 
+    // An invalid opt-in must reject both mutations, without silently
+    // falling back to the legacy path. Runtime and DB remain isolated.
+    const blocked = await startProbe("blocked");
+    try {
+      expect((await send(blocked, "access.assignRole", command, actorCookie)).status).toBe(403);
+      expect((await send(blocked, "access.setAssignmentActive", { assignmentId: original.id, active: false }, actorCookie)).status).toBe(403);
+      expect(await assignments(f.target.id)).toEqual(before);
+      expect(await auditCount(f.other.id)).toBe(beforeAudit);
+      expect((await centralRequest(b, "auth.me", { cookie: targetCookie })).data).toHaveProperty("id", f.target.id);
+    } finally {
+      await stopProbe(blocked.child);
+    }
+
     // Force an actual InnoDB lock timeout, not a mocked error. Only the
     // disposable DB is touched; the HTTP process has a five-second DB wait.
     const blocker = await createConnection(settings());
@@ -933,6 +946,24 @@ async function delegatedHttpCase() {
     expect(await auditCount(f.other.id)).toBe(beforeAudit + 1);
     expect((await centralRequest(a, "auth.logout", { cookie: actorCookie, mutation: true })).status).toBe(200);
     expect((await send(b, "access.assignRole", command, actorCookie)).status).toBe(401);
+
+    // An ordinary, non-opted-in instance retains the existing API input
+    // and success shapes for explicitly authorized global administration.
+    const legacy = await startProbe();
+    try {
+      const legacyAssignment = await send(legacy, "access.assignRole", command, globalCookie);
+      expect(legacyAssignment.status).toBe(200);
+      expect(legacyAssignment.data).toHaveProperty("id", expect.any(Number));
+      const legacyRows = (await assignments(f.target.id)).filter(row => row.active);
+      expect(legacyRows).toHaveLength(1);
+      expect(legacyRows[0].roleId).toBe(operatorRole.id);
+      const toggled = await send(legacy, "access.setAssignmentActive", { assignmentId: original.id, active: true }, globalCookie);
+      expect(toggled.status).toBe(200);
+      expect(toggled.data).toEqual({ success: true });
+      expect((await assignments(f.target.id)).filter(row => row.active).map(row => row.id)).toEqual([original.id]);
+    } finally {
+      await stopProbe(legacy.child);
+    }
   } finally {
     const probes = [a, b].filter((probe): probe is Probe => probe !== undefined);
     const stopped = await Promise.allSettled(probes.map(probe => stopProbe(probe.child)));
