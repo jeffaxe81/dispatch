@@ -2288,10 +2288,41 @@ async function assignUserRoleInternal(input: AssignUserRoleInput, session?: Loca
   });
 }
 
-export async function setUserRoleAssignmentActive(input: { assignmentId: number; active: boolean; actorUserId: number }) {
+type SetRoleAssignmentActiveInput = { assignmentId: number; active: boolean; actorUserId: number };
+
+export async function setUserRoleAssignmentActive(input: SetRoleAssignmentActiveInput) {
+  return setUserRoleAssignmentActiveInternal(input);
+}
+
+/** Internal candidate: require an authenticated identity and explicit target.
+ * The historical assignment must belong to that target in the same transaction.
+ * Not connected to operational routes. */
+export async function setUserRoleAssignmentActiveWithDelegation(
+  input: SetRoleAssignmentActiveInput & { targetUserId: number },
+  session: LocalSessionIdentity,
+) {
+  if (!session || session.userId !== input.actorUserId)
+    throw new Error("Delegação administrativa não autorizada.");
+  return setUserRoleAssignmentActiveInternal(input, { session, targetUserId: input.targetUserId });
+}
+
+async function setUserRoleAssignmentActiveInternal(
+  input: SetRoleAssignmentActiveInput,
+  delegation?: { session: LocalSessionIdentity; targetUserId: number },
+) {
   const db = await requireDb();
   await db.transaction(async tx => {
+    if (delegation) {
+      const decision = await reviewDelegationForAssignmentWrite(tx, {
+        identity: delegation.session, targetUserId: delegation.targetUserId,
+        operation: input.active ? "reactivate" : "deactivate", assignmentId: input.assignmentId,
+      });
+      if (decision !== "allow_global_review" && decision !== "allow_organization_review")
+        throw new Error("Delegação administrativa não autorizada.");
+    }
     const before = (await tx.select().from(userRoleAssignments).where(eq(userRoleAssignments.id, input.assignmentId)).limit(1))[0];
+    if (delegation && before?.userId !== delegation.targetUserId)
+      throw new Error("Delegação administrativa não autorizada.");
     if (!before) throw new Error("Vínculo de perfil não encontrado.");
     // Prevent issuance from crossing a role reassignment without observing
     // its revocation; use the same users-row lock as JWT registration.
