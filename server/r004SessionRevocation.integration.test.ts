@@ -20,7 +20,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant } from "./tenantOperational";
-import { assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, setDbForTesting } from "./dbLegacy";
+import { assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -131,7 +131,7 @@ function isUserLock(query: string) {
   return normalized.includes("from `users`") && normalized.includes("for update");
 }
 
-function pauseAtUserLock(client: Connection) {
+function pauseAtUserLock(client: Connection, matches = isUserLock) {
   const locked = deferred();
   const release = deferred();
   let paused = false;
@@ -140,7 +140,7 @@ function pauseAtUserLock(client: Connection) {
       if (property === "query") {
         return async (query: string | QueryOptions, values?: unknown[]) => {
           const result = await target.query(query as QueryOptions, values);
-          if (!paused && isUserLock(typeof query === "string" ? query : query.sql)) {
+          if (!paused && matches(typeof query === "string" ? query : query.sql)) {
             paused = true;
             locked.resolve();
             await release.promise;
@@ -169,7 +169,7 @@ async function deadline(promise: Promise<unknown>, stage: string) {
   }
 }
 
-async function observeWaitingUserLock(threadId: number) {
+async function observeWaitingUserLock(threadId: number, matches = isUserLock) {
   const until = Date.now() + 6_000;
   while (Date.now() < until) {
     // Own connections are visible without a global PROCESS grant.
@@ -177,7 +177,7 @@ async function observeWaitingUserLock(threadId: number) {
     if (rows.some(row =>
       Number(row.Id) === threadId &&
       row.Command === "Query" &&
-      isUserLock(String(row.Info ?? "")) &&
+      matches(String(row.Info ?? "")) &&
       Number(row.Time) >= 1
     )) return;
     await new Promise(resolve => setTimeout(resolve, 25));
@@ -255,7 +255,7 @@ async function concurrencyCase(firstOperation: "login" | "replace") {
 
 // Two real MySQL connections serialize a candidate delegation against
 // replacement of the acting administrator's own profile.
-async function delegatedConcurrencyCase(first: "delegation" | "actor_replacement") {
+async function delegatedConcurrencyCase(first: "delegation" | "actor_replacement", change: "actor_replacement" | "catalog" | "team" = "actor_replacement") {
   const f = await fixture();
   const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
   const [org] = await db.insert(organizations).values({
@@ -283,6 +283,16 @@ async function delegatedConcurrencyCase(first: "delegation" | "actor_replacement
       if (code === "occurrences.view")
         await db.insert(rolePermissions).values({ roleId: operatorRole.id, permissionId: permission.id });
     }
+    // The scope race targets a new team grant, not an existing invalid grant.
+    const [team] = await db.insert(teams).values({
+      code: "race-" + suffix, name: "Synthetic race team", agency: "CI", organizationId: org.id,
+    }).$returningId();
+    const [teamRole] = await db.insert(accessRoles).values({
+      code: "race-team-" + suffix, name: "Synthetic team role", defaultScope: "equipe",
+    }).$returningId();
+    const [viewPermission] = await db.select({ id: accessPermissions.id })
+      .from(accessPermissions).where(eq(accessPermissions.code, "occurrences.view")).limit(1);
+    await db.insert(rolePermissions).values({ roleId: teamRole.id, permissionId: viewPermission.id });
     await assignUserRole({ userId: f.other.id, roleId: adminRole.id, organizationId: org.id, actorUserId: f.target.id });
     const original = await assignUserRole({ userId: f.target.id, roleId: operatorRole.id, organizationId: org.id, actorUserId: f.other.id });
     const actorSession = identity(f.other.id);
@@ -306,25 +316,54 @@ async function delegatedConcurrencyCase(first: "delegation" | "actor_replacement
     const ids = await Promise.all([thread(connection!), thread(clients[0]), thread(clients[1])]);
     expect(new Set(ids).size).toBe(3);
     const delegate = () => assignUserRoleWithDelegation({
-      userId: f.target.id, roleId: operatorRole.id, organizationId: org.id, actorUserId: f.other.id,
+      userId: f.target.id, roleId: change === "team" ? teamRole.id : operatorRole.id,
+      organizationId: org.id, teamId: change === "team" ? team.id : undefined, actorUserId: f.other.id,
     }, actorSession);
-    const replaceActor = () => assignUserRole({
-      userId: f.other.id, roleId: f.newRole.id, actorUserId: independentAdmin.id,
-    });
-    gate = pauseAtUserLock(clients[0]);
+    const isTeamLock = (query: string) => {
+      const normalized = query.toLowerCase();
+      return normalized.includes("from `teams`") && normalized.includes("for update");
+    };
+    // For the team case use a synthetic direct row mutation, not a claim
+    // about a production team-management API. It holds the same DB lock.
+    const replaceActor = async () => {
+      if (change === "catalog") return updateAccessRole({
+        roleId: adminRole.id, permissionIds: [viewPermission.id], actorUserId: independentAdmin.id,
+      });
+      if (change === "team") {
+        const { getDb } = await import("./dbLegacy");
+        const currentDb = await getDb();
+        if (!currentDb) throw new Error("Missing test DB");
+        return currentDb.transaction(async tx => {
+          await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, team.id)).for("update");
+          await tx.update(teams).set({ active: false }).where(eq(teams.id, team.id));
+        });
+      }
+      return assignUserRole({
+        userId: f.other.id, roleId: f.newRole.id, actorUserId: independentAdmin.id,
+      });
+    };
+    gate = pauseAtUserLock(clients[0], change === "team" ? isTeamLock : isUserLock);
     setDbForTesting(gate.database);
     firstDone = Promise.allSettled([first === "delegation" ? delegate() : replaceActor()]);
     await deadline(gate.locked.promise, "first administrative transaction holds user lock");
     setDbForTesting(drizzle({ client: clients[1] }));
     secondDone = Promise.allSettled([first === "delegation" ? replaceActor() : delegate()]);
-    await observeWaitingUserLock(ids[2]);
+    await observeWaitingUserLock(ids[2], change === "team" ? isTeamLock : isUserLock);
     gate.release.resolve();
     const [initial] = await firstDone;
     const [contender] = await secondDone;
     expect(initial.status).toBe("fulfilled");
     setDbForTesting(db);
-    expect(await isLocalAuthSessionActive(actorSession)).toBe(false);
-    expect((await assignments(f.other.id)).filter(row => row.active).map(row => row.roleId)).toEqual([f.newRole.id]);
+    expect(await isLocalAuthSessionActive(actorSession)).toBe(change === "team");
+    expect((await assignments(f.other.id)).filter(row => row.active).map(row => row.roleId))
+      .toEqual([change === "actor_replacement" ? f.newRole.id : adminRole.id]);
+    if (change === "catalog") {
+      expect(await db.select({ permissionId: rolePermissions.permissionId }).from(rolePermissions)
+        .where(eq(rolePermissions.roleId, adminRole.id))).toEqual([{ permissionId: viewPermission.id }]);
+    }
+    if (change === "team") {
+      expect(await db.select({ active: teams.active }).from(teams).where(eq(teams.id, team.id))).toEqual([{ active: false }]);
+    }
     if (first === "actor_replacement") {
       expect(contender.status).toBe("rejected");
       if (contender.status === "rejected")
@@ -757,6 +796,18 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     await delegatedConcurrencyCase("delegation");
   }, 35000);
 
+
+  it("S03c.2b.2b.3b.2: denies delegation after concurrent removal of actor catalog permission", async () => {
+    await delegatedConcurrencyCase("actor_replacement", "catalog");
+  }, 35000);
+
+  it("S03c.2b.2b.3b.2: serializes delegation before actor catalog permission removal", async () => {
+    await delegatedConcurrencyCase("delegation", "catalog");
+  }, 35000);
+
+  it("S03c.2b.2b.3b.2: rejects requested team grant after concurrent team deactivation", async () => {
+    await delegatedConcurrencyCase("actor_replacement", "team");
+  }, 35000);
 
   it("S03c.2b.2a: reviews authoritative delegation scopes and session state without writes", async () => {
     const f = await fixture();
