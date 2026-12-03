@@ -60,6 +60,7 @@ import { ENV } from "./_core/env";
 import { assertRoleScopeRelationships, canUpdateRoleDefinition, isRoleScopeAssignmentValid, type RoleScopeAssignment } from "./accessPolicies";
 import { assertRoleReactivationAllowed } from "./roleReactivationGuard";
 import { reviewDelegationForAssignmentWrite } from "./administrativeDelegationReview";
+import { managedProfileUnavailable } from "./managedProfilePolicy";
 import {
   HOMOLOGATION_PROFILES, currentHomologationRuntimeEnabled,
   isReservedHomologationCode, validateHomologationRoleAssignment,
@@ -1752,6 +1753,11 @@ export async function reconcileOperationalRoleWithAssignments(user: User): Promi
   }
   if (qaHistory && activeAssignments.length === 0) {
     throw new Error("Conta de homologação sem perfil válido; acesso negado.");
+  }
+  if (managedProfileUnavailable({ role: user.role, openId: user.openId,
+    ownerOpenId: ENV.ownerOpenId, hasAssignmentHistory: allAssignments.length > 0,
+    validAssignmentCount: activeAssignments.length })) {
+    throw new Error("Conta sem perfil operacional válido; acesso negado.");
   }
   if (!currentHomologationRuntimeEnabled() &&
       activeAssignments.some(assignment => isReservedHomologationCode(assignment.roleCode))) {
