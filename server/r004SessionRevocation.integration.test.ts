@@ -11,7 +11,7 @@ import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { and, eq } from "drizzle-orm";
-import { accessPermissions, accessRoles, auditLogs, incidents, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, users, vehicles } from "../drizzle/schema";
+import { accessPermissions, accessRoles, auditLogs, incidents, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
@@ -19,7 +19,7 @@ import { evidenceRecoveryReason } from "./evidenceReconciliation";
 import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant } from "./tenantOperational";
-import { assignUserRole, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setDbForTesting } from "./dbLegacy";
+import { assignUserRole, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -617,6 +617,57 @@ async function pwaCase() {
 }
 
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("S03c.1: validates initial role scope before provisioning user, profile or audit", async () => {
+    const f = await fixture();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
+    const [orgA] = await db.insert(organizations).values({ code: "pro-a-" + suffix, name: "Synthetic A" }).$returningId();
+    const [orgB] = await db.insert(organizations).values({ code: "pro-b-" + suffix, name: "Synthetic B" }).$returningId();
+    const [unit] = await db.insert(organizationalUnits).values({
+      organizationId: orgA.id, type: "unidade", code: "pro-unit-" + suffix, name: "Synthetic unit",
+    }).$returningId();
+    const [team] = await db.insert(teams).values({
+      code: "pro-" + suffix, name: "Synthetic team", agency: "CI",
+      organizationId: orgA.id, organizationalUnitId: unit.id,
+    }).$returningId();
+    const [role] = await db.insert(accessRoles).values({
+      code: "pro-role-" + suffix, name: "Synthetic profile", defaultScope: "equipe",
+    }).$returningId();
+    const email = "s03c-" + suffix + "@example.invalid";
+    const input = {
+      displayName: "Synthetic pre-registration", email, operationalRole: "agente" as const,
+      active: true, teamId: team.id, roleTeamId: team.id,
+      roleId: role.id, actorUserId: f.other.id,
+    };
+    const counts = async () => {
+      const [u, p, a, logs] = await Promise.all([
+        db.select().from(users).where(eq(users.email, email)),
+        db.select().from(userProfiles).where(eq(userProfiles.displayName, input.displayName)),
+        db.select().from(userRoleAssignments).where(eq(userRoleAssignments.roleId, role.id)),
+        db.select().from(auditLogs).where(eq(auditLogs.actorUserId, f.other.id)),
+      ]);
+      return [u.length, p.length, a.length, logs.length];
+    };
+    const before = await counts();
+    await expect(createManualUser({ ...input, organizationId: orgB.id, organizationalUnitId: unit.id }))
+      .rejects.toThrow("unidade do perfil");
+    await expect(createManualUser({ ...input, organizationId: orgB.id }))
+      .rejects.toThrow("equipe do perfil");
+    expect(await counts()).toEqual(before);
+    const created = await createManualUser({ ...input, organizationId: orgA.id, organizationalUnitId: unit.id });
+    const [savedUser] = await db.select().from(users).where(eq(users.id, created.id));
+    expect(savedUser).toMatchObject({ email, teamId: team.id, role: "user", loginMethod: "preprovisioned" });
+    const [savedProfile] = await db.select().from(userProfiles).where(eq(userProfiles.userId, created.id));
+    expect(savedProfile).toMatchObject({ displayName: input.displayName });
+    const [assignment] = await assignments(created.id);
+    expect(assignment).toMatchObject({
+      roleId: role.id, organizationId: orgA.id, organizationalUnitId: unit.id,
+      teamId: team.id, active: true, activeUserId: created.id,
+    });
+    expect(await counts()).toEqual([before[0] + 1, before[1] + 1, before[2] + 1, before[3] + 2]);
+    expect(await isLocalAuthSessionActive(f.otherSession)).toBe(true);
+  }, 30000);
+
+
   it("S03b: classifies current incident and vehicle relationships in a read-only snapshot", async () => {
     const before = await readOperationalScopeInventory(db);
     expect(before.complete).toBe(true);
