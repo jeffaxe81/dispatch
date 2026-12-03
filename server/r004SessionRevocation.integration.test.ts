@@ -432,7 +432,7 @@ async function stopProbe(child: ChildProcess) {
   });
 }
 
-async function startProbe(): Promise<Probe> {
+async function startProbe(delegation = false): Promise<Probe> {
   // Explicitly pass only the isolated test configuration. Never inherit the
   // application database, production credentials, or external integrations.
   settings();
@@ -445,6 +445,7 @@ async function startProbe(): Promise<Probe> {
       NODE_ENV: "test",
       AXE_RUNTIME_ENV: "homologation",
       AXE_R004_MYSQL_TESTS: "true",
+      ...(delegation ? { AXE_DEPLOYMENT_STAGE: "homologation", AXE_DELEGATION_HOMOLOGATION_ENABLED: "true" } : {}),
       AXE_R004_MYSQL_TEST_DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
       DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
       JWT_SECRET: process.env.JWT_SECRET,
@@ -804,7 +805,102 @@ async function pwaCase() {
   }
 }
 
+async function delegatedHttpCase() {
+  const f = await fixture();
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
+  const [orgA] = await db.insert(organizations).values({ code: "http-a-" + suffix, name: "Synthetic A" }).$returningId();
+  const [orgB] = await db.insert(organizations).values({ code: "http-b-" + suffix, name: "Synthetic B" }).$returningId();
+  expect(await db.select().from(accessRoles).where(eq(accessRoles.code, "administrador"))).toHaveLength(0);
+  const [adminRole] = await db.insert(accessRoles).values({
+    code: "administrador", name: "Synthetic HTTP administrator", defaultScope: "organizacao",
+  }).$returningId();
+  let a: Probe | undefined;
+  let b: Probe | undefined;
+  try {
+    const [operatorRole] = await db.insert(accessRoles).values({
+      code: "http-op-" + suffix, name: "Synthetic HTTP operator", defaultScope: "organizacao",
+    }).$returningId();
+    for (const code of ["roles.assign", "occurrences.view"]) {
+      const [existing] = await db.select({ id: accessPermissions.id })
+        .from(accessPermissions).where(eq(accessPermissions.code, code)).limit(1);
+      const permission = existing ?? (await db.insert(accessPermissions).values({
+        code, resource: code.split(".")[0], action: code.split(".")[1],
+      }).$returningId())[0];
+      await db.insert(rolePermissions).values({ roleId: adminRole.id, permissionId: permission.id });
+      if (code === "occurrences.view")
+        await db.insert(rolePermissions).values({ roleId: operatorRole.id, permissionId: permission.id });
+      if (code === "roles.assign")
+        await db.insert(rolePermissions).values({ roleId: f.newRole.id, permissionId: permission.id });
+    }
+    const [global] = await db.insert(users).values({
+      openId: "http-global-" + suffix, passwordHash: syntheticHash, role: "admin", operationalRole: "administrador",
+    }).$returningId();
+    const [foreign] = await db.insert(users).values({
+      openId: "http-foreign-" + suffix, passwordHash: syntheticHash,
+    }).$returningId();
+    await assignUserRole({ userId: global.id, roleId: f.newRole.id, actorUserId: global.id });
+    await assignUserRole({ userId: f.other.id, roleId: adminRole.id, organizationId: orgA.id, actorUserId: global.id });
+    const original = await assignUserRole({ userId: f.target.id, roleId: operatorRole.id, organizationId: orgA.id, actorUserId: global.id });
+    const foreignGrant = await assignUserRole({ userId: foreign.id, roleId: operatorRole.id, organizationId: orgB.id, actorUserId: global.id });
+    const cookie = async (id: number) => COOKIE_NAME + "=" + await createLocalSessionToken(id, syntheticHash);
+    const actorCookie = await cookie(f.other.id);
+    const targetCookie = await cookie(f.target.id);
+    const foreignCookie = await cookie(foreign.id);
+    const globalCookie = await cookie(global.id);
+    a = await startProbe(true);
+    b = await startProbe(true);
+    const command = { userId: f.target.id, roleId: operatorRole.id, organizationId: orgA.id };
+    const before = await assignments(f.target.id);
+    const foreignBefore = await assignments(foreign.id);
+    const beforeAudit = await auditCount(f.other.id);
+    const send = (probe: Probe, procedure: string, input: unknown, session?: string) =>
+      centralRequest(probe, procedure, { mutation: true, input, cookie: session });
+    expect((await send(a, "access.assignRole", command)).status).toBe(401);
+    expect((await send(a, "access.assignRole", command, targetCookie)).status).toBe(403);
+    expect((await send(a, "access.assignRole", { ...command, organizationId: orgB.id }, actorCookie)).status).toBe(403);
+    expect((await send(a, "access.assignRole", { ...command, userId: foreign.id }, actorCookie)).status).toBe(403);
+    expect((await send(a, "access.setAssignmentActive", { assignmentId: foreignGrant.id, active: false }, actorCookie)).status).toBe(403);
+    expect((await centralRequest(a, "access.assignRole", { mutation: true, input: command, cookie: actorCookie, crossSite: true })).status).toBe(403);
+    expect(await assignments(f.target.id)).toEqual(before);
+    expect(await assignments(foreign.id)).toEqual(foreignBefore);
+    expect(await auditCount(f.other.id)).toBe(beforeAudit);
+    expect((await centralRequest(b, "auth.me", { cookie: targetCookie })).data).toHaveProperty("id", f.target.id);
+
+    const granted = await send(a, "access.assignRole", command, actorCookie);
+    expect(granted.status).toBe(200);
+    expect((await assignments(f.target.id)).filter(row => row.active)).toMatchObject([{ roleId: operatorRole.id, organizationId: orgA.id }]);
+    expect((await centralRequest(b, "auth.me", { cookie: targetCookie })).data).toBeNull();
+    const freshTarget = await cookie(f.target.id);
+    expect((await send(b, "access.setAssignmentActive", { assignmentId: original.id, active: true }, actorCookie)).status).toBe(200);
+    expect((await assignments(f.target.id)).filter(row => row.active).map(row => row.id)).toEqual([original.id]);
+    expect((await centralRequest(a, "auth.me", { cookie: freshTarget })).data).toBeNull();
+    const beforeDisable = await cookie(f.target.id);
+    expect((await send(a, "access.setAssignmentActive", { assignmentId: original.id, active: false }, actorCookie)).status).toBe(200);
+    expect((await assignments(f.target.id)).filter(row => row.active)).toHaveLength(0);
+    expect((await centralRequest(b, "auth.me", { cookie: beforeDisable })).data).toBeNull();
+    expect((await send(a, "access.setAssignmentActive", { assignmentId: original.id, active: true }, actorCookie)).status).toBe(403);
+    // Explicit global grant, not a fallback to the legacy write path.
+    expect((await send(b, "access.setAssignmentActive", { assignmentId: original.id, active: true }, globalCookie)).status).toBe(200);
+    const recovered = await cookie(f.target.id);
+    expect((await centralRequest(a, "auth.me", { cookie: recovered })).data).toHaveProperty("id", f.target.id);
+    expect((await centralRequest(b, "auth.me", { cookie: foreignCookie })).data).toHaveProperty("id", foreign.id);
+    expect(await assignments(foreign.id)).toEqual(foreignBefore);
+    expect(await auditCount(f.other.id)).toBe(beforeAudit + 1);
+    expect((await centralRequest(a, "auth.logout", { cookie: actorCookie, mutation: true })).status).toBe(200);
+    expect((await send(b, "access.assignRole", command, actorCookie)).status).toBe(401);
+  } finally {
+    const probes = [a, b].filter((probe): probe is Probe => probe !== undefined);
+    const stopped = await Promise.allSettled(probes.map(probe => stopProbe(probe.child)));
+    await db.delete(accessRoles).where(eq(accessRoles.id, adminRole.id));
+    expect(stopped.every(result => result.status === "fulfilled")).toBe(true);
+  }
+}
+
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("S03c.2b.2b.3c: enforces opt-in delegation on real HTTP mutations across processes", async () => {
+    await delegatedHttpCase();
+  }, 90000);
+
   it("S03c.2b.2b.3a: denies candidate delegation after concurrent actor profile replacement commits", async () => {
     await delegatedConcurrencyCase("actor_replacement");
   }, 35000);
