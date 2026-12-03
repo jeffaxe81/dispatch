@@ -886,6 +886,26 @@ async function delegatedHttpCase() {
     expect((await centralRequest(b, "auth.me", { cookie: foreignCookie })).data).toHaveProperty("id", foreign.id);
     expect(await assignments(foreign.id)).toEqual(foreignBefore);
     expect(await auditCount(f.other.id)).toBe(beforeAudit + 1);
+    // Concurrent HTTP assignments through independent processes must leave
+    // exactly one active profile, even if one transaction reports conflict.
+    const beforeRace = await assignments(f.target.id);
+    const raceAudit = await auditCount(f.other.id);
+    const race = await Promise.all([
+      send(a, "access.assignRole", command, actorCookie),
+      send(b, "access.assignRole", command, actorCookie),
+    ]);
+    expect(race.every(result => [200, 409].includes(result.status))).toBe(true);
+    const committed = race.filter(result => result.status === 200).length;
+    expect(committed).toBeGreaterThanOrEqual(1);
+    const afterRace = await assignments(f.target.id);
+    expect(afterRace.filter(row => row.active)).toMatchObject([
+      { roleId: operatorRole.id, organizationId: orgA.id, activeUserId: f.target.id },
+    ]);
+    expect(afterRace).toHaveLength(beforeRace.length + committed);
+    expect(await auditCount(f.other.id)).toBe(raceAudit + committed);
+    expect((await centralRequest(b, "auth.me", { cookie: recovered })).data).toBeNull();
+    expect((await centralRequest(a, "auth.me", { cookie: foreignCookie })).data).toHaveProperty("id", foreign.id);
+    expect(await assignments(foreign.id)).toEqual(foreignBefore);
     expect((await centralRequest(a, "auth.logout", { cookie: actorCookie, mutation: true })).status).toBe(200);
     expect((await send(b, "access.assignRole", command, actorCookie)).status).toBe(401);
   } finally {
