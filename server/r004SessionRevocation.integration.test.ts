@@ -908,6 +908,43 @@ async function delegatedHttpCase() {
     expect(await assignments(foreign.id)).toEqual(foreignBefore);
     expect((await centralRequest(a, "auth.logout", { cookie: actorCookie, mutation: true })).status).toBe(200);
     expect((await send(b, "access.assignRole", command, actorCookie)).status).toBe(401);
+
+    // Race a fresh delegated session against explicit global removal of its
+    // administrative profile. The winner may commit, but a revoked actor
+    // must never create further assignments on either HTTP process.
+    const renewedActorCookie = await cookie(f.other.id);
+    const beforeRevocationRace = await assignments(f.target.id);
+    const beforeRevocationAudit = await auditCount(f.other.id);
+    const demote = { userId: f.other.id, roleId: operatorRole.id, organizationId: orgA.id };
+    const [delegated, demotion] = await Promise.all([
+      send(a, "access.assignRole", command, renewedActorCookie),
+      send(b, "access.assignRole", demote, globalCookie),
+    ]);
+    expect([200, 401, 403, 409]).toContain(delegated.status);
+    expect([200, 409]).toContain(demotion.status);
+    if (demotion.status === 409) {
+      // Explicit new test request after the race, not a production retry.
+      expect((await send(b, "access.assignRole", demote, globalCookie)).status).toBe(200);
+    }
+    const delegatedCommits = delegated.status === 200 ? 1 : 0;
+    const afterRevocationRace = await assignments(f.target.id);
+    expect(afterRevocationRace).toHaveLength(beforeRevocationRace.length + delegatedCommits);
+    expect(afterRevocationRace.filter(row => row.active)).toMatchObject([
+      { roleId: operatorRole.id, organizationId: orgA.id, activeUserId: f.target.id },
+    ]);
+    expect(await auditCount(f.other.id)).toBe(beforeRevocationAudit + delegatedCommits);
+    expect((await assignments(f.other.id)).filter(row => row.active)).toMatchObject([
+      { roleId: operatorRole.id, organizationId: orgA.id, activeUserId: f.other.id },
+    ]);
+    const demotedCookie = await cookie(f.other.id);
+    for (const probe of [a, b]) {
+      expect((await send(probe, "access.assignRole", command, renewedActorCookie)).status).toBe(401);
+      expect((await send(probe, "access.assignRole", command, demotedCookie)).status).toBe(403);
+    }
+    expect(await assignments(f.target.id)).toEqual(afterRevocationRace);
+    expect(await auditCount(f.other.id)).toBe(beforeRevocationAudit + delegatedCommits);
+    expect(await assignments(foreign.id)).toEqual(foreignBefore);
+    expect((await centralRequest(b, "auth.me", { cookie: foreignCookie })).data).toHaveProperty("id", foreign.id);
   } finally {
     const probes = [a, b].filter((probe): probe is Probe => probe !== undefined);
     const stopped = await Promise.allSettled(probes.map(probe => stopProbe(probe.child)));
