@@ -710,6 +710,37 @@ async function pwaCase() {
     expect((await centralRequest(b, "incidents.list", { cookie: fresh, tenant: String(orgA.id), input: list })).status).toBe(403);
     expect((await centralRequest(b, "auth.logout", { cookie: fresh, mutation: true })).status).toBe(200);
     expect((await centralRequest(a, "tenant.selection", { cookie: fresh })).status).toBe(401);
+
+    // Managed ordinary accounts must not recover legacy privileges or a
+    // team-derived tenant after the last grant is removed.
+    const activeRows = (await assignments(agent.id)).filter(row => row.active);
+    expect(activeRows).toHaveLength(1);
+    await setUserRoleAssignmentActive({ assignmentId: activeRows[0].id, active: false, actorUserId: admin.id });
+    const [managedUser] = await db.select().from(users).where(eq(users.id, agent.id));
+    const { getEffectiveAccess, hasPermission } = await import("./accessControl");
+    const { listAuthorizedTenants } = await import("./tenantOperational");
+    expect(await getEffectiveAccess(managedUser)).toMatchObject({ usesDynamicRoles: true, permissions: [], assignments: [] });
+    expect(await hasPermission(managedUser, "occurrences.transition")).toBe(false);
+    expect(await listAuthorizedTenants(managedUser)).toEqual([]);
+    // Credential verification may still issue a cookie; the protected context
+    // must reject that fresh session, including on a second HTTP process.
+    const unassignedLogin = await centralRequest(a, "auth.login", { mutation: true, input: { username, password } });
+    expect(unassignedLogin.status).toBe(200);
+    const unassignedCookie = unassignedLogin.setCookie?.split(";")[0];
+    if (!unassignedCookie) throw new Error("Managed-profile test cookie missing");
+    for (const node of [a, b]) {
+      expect((await centralRequest(node, "auth.me", { cookie: unassignedCookie })).data).toBeNull();
+      expect((await centralRequest(node, "tenant.selection", { cookie: unassignedCookie })).status).toBe(401);
+      expect((await centralRequest(node, "incidents.list", { cookie: unassignedCookie, tenant: String(orgA.id), input: list })).status).toBe(401);
+    }
+    // The existing administrative recovery path restores a valid grant.
+    await assignUserRole({ ...scope, actorUserId: admin.id, roleId: role.id });
+    expect((await centralRequest(b, "tenant.selection", { cookie: unassignedCookie })).status).toBe(401);
+    const restoredLogin = await centralRequest(a, "auth.login", { mutation: true, input: { username, password } });
+    expect(restoredLogin.status).toBe(200);
+    const restoredCookie = restoredLogin.setCookie?.split(";")[0];
+    if (!restoredCookie) throw new Error("Recovered-profile test cookie missing");
+    expect((await centralRequest(b, "incidents.list", { cookie: restoredCookie, tenant: String(orgA.id), input: list })).status).toBe(200);
   } finally {
     const probes = b ? [a, b] : [a];
     const stopped = await Promise.allSettled(probes.map(probe => stopProbe(probe.child)));
