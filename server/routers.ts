@@ -707,6 +707,7 @@ export const appRouter = router({
     createPermission: operationalProcedure
       .input(z.object({ code: z.string().trim().regex(/^[a-z0-9_]+\.[a-z0-9_]+$/).min(3).max(120), resource: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(80), action: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(80), description: z.string().trim().min(3).max(1000).optional() }))
       .mutation(async ({ ctx, input }) => {
+        await assertSuperAdministrator(ctx.user);
         await assertPermission(ctx.user, "roles.create");
         return createAccessPermission({ ...input, actorUserId: ctx.user.id });
       }),
@@ -762,12 +763,14 @@ export const appRouter = router({
     createRole: operationalProcedure
       .input(z.object({ code: z.string().trim().regex(/^[a-z0-9_]+$/).min(3).max(80), name: z.string().trim().min(3).max(160), description: z.string().trim().max(1000).optional(), defaultScope: accessScopeEnum, permissionIds: z.array(z.number().int().positive()).max(100) }))
       .mutation(async ({ ctx, input }) => {
+        await assertSuperAdministrator(ctx.user);
         await assertPermission(ctx.user, "roles.create");
         return createAccessRole({ ...input, actorUserId: ctx.user.id });
       }),
     updateRole: operationalProcedure
       .input(z.object({ roleId: z.number().int().positive(), name: z.string().trim().min(3).max(160).optional(), description: z.string().trim().max(1000).nullable().optional(), defaultScope: accessScopeEnum.optional(), permissionIds: z.array(z.number().int().positive()).max(100).optional(), active: z.boolean().optional() }))
       .mutation(async ({ ctx, input }) => {
+        await assertSuperAdministrator(ctx.user);
         await assertPermission(ctx.user, "roles.edit");
         await updateAccessRole({ ...input, actorUserId: ctx.user.id });
         return { success: true };
