@@ -253,6 +253,105 @@ async function concurrencyCase(firstOperation: "login" | "replace") {
   }
 }
 
+// Two real MySQL connections serialize a candidate delegation against
+// replacement of the acting administrator's own profile.
+async function delegatedConcurrencyCase(first: "delegation" | "actor_replacement") {
+  const f = await fixture();
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
+  const [org] = await db.insert(organizations).values({
+    code: "race-" + suffix, name: "Synthetic race organization",
+  }).$returningId();
+  expect(await db.select().from(accessRoles).where(eq(accessRoles.code, "administrador"))).toHaveLength(0);
+  const [adminRole] = await db.insert(accessRoles).values({
+    code: "administrador", name: "Synthetic race administrator", defaultScope: "organizacao",
+  }).$returningId();
+  const clients: Connection[] = [];
+  let gate: ReturnType<typeof pauseAtUserLock> | undefined;
+  let firstDone: Promise<PromiseSettledResult<unknown>[]> | undefined;
+  let secondDone: Promise<PromiseSettledResult<unknown>[]> | undefined;
+  try {
+    const [operatorRole] = await db.insert(accessRoles).values({
+      code: "race-op-" + suffix, name: "Synthetic race operator", defaultScope: "organizacao",
+    }).$returningId();
+    for (const code of ["roles.assign", "occurrences.view"]) {
+      const [existing] = await db.select({ id: accessPermissions.id })
+        .from(accessPermissions).where(eq(accessPermissions.code, code)).limit(1);
+      const permission = existing ?? (await db.insert(accessPermissions).values({
+        code, resource: code.split(".")[0], action: code.split(".")[1],
+      }).$returningId())[0];
+      await db.insert(rolePermissions).values({ roleId: adminRole.id, permissionId: permission.id });
+      if (code === "occurrences.view")
+        await db.insert(rolePermissions).values({ roleId: operatorRole.id, permissionId: permission.id });
+    }
+    await assignUserRole({ userId: f.other.id, roleId: adminRole.id, organizationId: org.id, actorUserId: f.target.id });
+    const original = await assignUserRole({ userId: f.target.id, roleId: operatorRole.id, organizationId: org.id, actorUserId: f.other.id });
+    const actorSession = identity(f.other.id);
+    const targetSession = identity(f.target.id);
+    await registerLocalAuthSession(actorSession, syntheticHash);
+    await registerLocalAuthSession(targetSession, syntheticHash);
+    const before = await assignments(f.target.id);
+    const beforeAudit = await auditCount(f.other.id);
+    for (let i = 0; i < 2; i++) {
+      const client = await createConnection(settings());
+      clients.push(client);
+      await client.query("SET SESSION time_zone = '+00:00'");
+      await client.query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+      await client.query("SET SESSION innodb_lock_wait_timeout = 12");
+    }
+    const thread = async (client: Connection) => {
+      const [rows] = await client.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      return Number(rows[0].id);
+    };
+    const ids = await Promise.all([thread(connection!), thread(clients[0]), thread(clients[1])]);
+    expect(new Set(ids).size).toBe(3);
+    const delegate = () => assignUserRoleWithDelegation({
+      userId: f.target.id, roleId: operatorRole.id, organizationId: org.id, actorUserId: f.other.id,
+    }, actorSession);
+    const replaceActor = () => assignUserRole({
+      userId: f.other.id, roleId: f.newRole.id, actorUserId: f.target.id,
+    });
+    gate = pauseAtUserLock(clients[0]);
+    setDbForTesting(gate.database);
+    firstDone = Promise.allSettled([first === "delegation" ? delegate() : replaceActor()]);
+    await deadline(gate.locked.promise, "first administrative transaction holds user lock");
+    setDbForTesting(drizzle({ client: clients[1] }));
+    secondDone = Promise.allSettled([first === "delegation" ? replaceActor() : delegate()]);
+    await observeWaitingUserLock(ids[2]);
+    gate.release.resolve();
+    const [initial] = await firstDone;
+    const [contender] = await secondDone;
+    expect(initial.status).toBe("fulfilled");
+    setDbForTesting(db);
+    expect(await isLocalAuthSessionActive(actorSession)).toBe(false);
+    expect((await assignments(f.other.id)).filter(row => row.active).map(row => row.roleId)).toEqual([f.newRole.id]);
+    if (first === "actor_replacement") {
+      expect(contender.status).toBe("rejected");
+      if (contender.status === "rejected")
+        expect(contender.reason).toMatchObject({ message: "Delegação administrativa não autorizada." });
+      expect(await assignments(f.target.id)).toEqual(before);
+      expect(await isLocalAuthSessionActive(targetSession)).toBe(true);
+      expect(await auditCount(f.other.id)).toBe(beforeAudit);
+    } else {
+      expect(contender.status).toBe("fulfilled");
+      const rows = await assignments(f.target.id);
+      expect(rows.filter(row => row.active)).toMatchObject([{ roleId: operatorRole.id, organizationId: org.id }]);
+      expect(rows.find(row => row.id === original.id)).toMatchObject({ active: false, activeUserId: null });
+      expect(rows).toHaveLength(before.length + 1);
+      expect(await isLocalAuthSessionActive(targetSession)).toBe(false);
+      expect(await auditCount(f.other.id)).toBe(beforeAudit + 1);
+    }
+  } finally {
+    gate?.release.resolve();
+    await Promise.all([firstDone, secondDone].filter(Boolean));
+    setDbForTesting(db);
+    for (const client of clients) {
+      await client.rollback().catch(() => {});
+      await client.end().catch(() => {});
+    }
+    await db.delete(accessRoles).where(eq(accessRoles.id, adminRole.id));
+  }
+}
+
 type Probe = { child: ChildProcess; port: number; pid: number };
 
 async function stopProbe(child: ChildProcess) {
@@ -618,6 +717,15 @@ async function pwaCase() {
 }
 
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("S03c.2b.2b.3a: denies candidate delegation after concurrent actor profile replacement commits", async () => {
+    await delegatedConcurrencyCase("actor_replacement");
+  }, 35000);
+
+  it("S03c.2b.2b.3a: serializes candidate delegation before actor profile replacement", async () => {
+    await delegatedConcurrencyCase("delegation");
+  }, 35000);
+
+
   it("S03c.2b.2a: reviews authoritative delegation scopes and session state without writes", async () => {
     const f = await fixture();
     const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
