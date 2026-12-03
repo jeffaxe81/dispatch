@@ -569,7 +569,7 @@ async function crossProcessCase() {
 // PWA consumer contract against the actual central router and MySQL.
 // Cookies and credential material are synthetic and never printed.
 async function centralRequest(probe: Probe, procedure: string, options: {
-  cookie?: string; tenant?: string; mutation?: boolean; input?: unknown; crossSite?: boolean;
+  cookie?: string; tenant?: string; mutation?: boolean; input?: unknown; crossSite?: boolean; timeoutMs?: number;
 } = {}) {
   const base = "http://127.0.0.1:" + probe.port;
   const url = new URL(base + "/api/trpc/" + procedure);
@@ -587,13 +587,14 @@ async function centralRequest(probe: Probe, procedure: string, options: {
   const response = await fetch(url, {
     method: options.mutation ? "POST" : "GET", headers,
     ...(options.mutation ? { body: input } : {}),
-    redirect: "error", signal: AbortSignal.timeout(5_000),
+    redirect: "error", signal: AbortSignal.timeout(options.timeoutMs ?? 5_000),
   });
-  const body = await response.json() as { result?: { data?: ReturnType<typeof superjson.serialize> } };
+  const body = await response.json() as { result?: { data?: ReturnType<typeof superjson.serialize> }; error?: ReturnType<typeof superjson.serialize> };
   return {
     status: response.status,
     data: body.result?.data === undefined ? undefined : superjson.deserialize(body.result.data),
     setCookie: response.headers.get("set-cookie"),
+    error: body.error === undefined ? undefined : superjson.deserialize(body.error),
   };
 }
 
@@ -866,6 +867,50 @@ async function delegatedHttpCase() {
     expect(await auditCount(f.other.id)).toBe(beforeAudit);
     expect((await centralRequest(b, "auth.me", { cookie: targetCookie })).data).toHaveProperty("id", f.target.id);
 
+    // Force an actual InnoDB lock timeout, not a mocked error. Only the
+    // disposable DB is touched; the HTTP process has a five-second DB wait.
+    const blocker = await createConnection(settings());
+    try {
+      await blocker.beginTransaction();
+      await blocker.query("SELECT id FROM users WHERE id = ? FOR UPDATE", [f.target.id]);
+      const conflict = await centralRequest(a, "access.assignRole", {
+        mutation: true, input: command, cookie: actorCookie, timeoutMs: 15_000,
+      });
+      expect(conflict.status).toBe(409);
+      expect(conflict.error).toMatchObject({
+        message: "Operação concorrente não concluída. Atualize os dados antes de tentar novamente.",
+        data: { code: "CONFLICT" },
+      });
+    } finally {
+      try { await blocker.rollback(); } finally { await blocker.end(); }
+    }
+    expect(await assignments(f.target.id)).toEqual(before);
+    expect(await auditCount(f.other.id)).toBe(beforeAudit);
+    expect((await centralRequest(b, "auth.me", { cookie: targetCookie })).data).toHaveProperty("id", f.target.id);
+    expect((await centralRequest(b, "auth.me", { cookie: actorCookie })).data).toHaveProperty("id", f.other.id);
+
+    // Force the final audit insert to fail in MySQL, after profile and
+    // session writes. HTTP must report a sanitized error and roll back.
+    expect(Number.isSafeInteger(f.other.id)).toBe(true);
+    await connection!.query(
+      `ALTER TABLE audit_logs ADD CONSTRAINT r004_http_audit CHECK (resource_type <> 'user_role_assignment' OR action <> 'profile_replaced' OR actor_user_id <> ${f.other.id})`
+    );
+    try {
+      const failure = await send(a, "access.assignRole", command, actorCookie);
+      expect(failure.status).toBe(500);
+      expect(failure.error).toMatchObject({
+        message: "Não foi possível concluir a delegação administrativa.",
+        data: { code: "INTERNAL_SERVER_ERROR" },
+      });
+      expect(JSON.stringify(failure.error)).not.toContain("r004_http_audit");
+    } finally {
+      await connection!.query("ALTER TABLE audit_logs DROP CHECK r004_http_audit");
+    }
+    expect(await assignments(f.target.id)).toEqual(before);
+    expect(await auditCount(f.other.id)).toBe(beforeAudit);
+    expect((await centralRequest(b, "auth.me", { cookie: targetCookie })).data).toHaveProperty("id", f.target.id);
+
+    // Explicit new request after the conflict and audit rollback.
     const granted = await send(a, "access.assignRole", command, actorCookie);
     expect(granted.status).toBe(200);
     expect((await assignments(f.target.id)).filter(row => row.active)).toMatchObject([{ roleId: operatorRole.id, organizationId: orgA.id }]);
