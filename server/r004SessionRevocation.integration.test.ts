@@ -11,12 +11,13 @@ import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { and, eq } from "drizzle-orm";
-import { accessPermissions, accessRoles, auditLogs, incidents, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, users } from "../drizzle/schema";
+import { accessPermissions, accessRoles, auditLogs, incidents, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, users, vehicles } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
-import { incidentTenantScopes } from "../drizzle/tenantScopeSchema";
+import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
 import { evidenceRecoveryReason } from "./evidenceReconciliation";
 import { readRoleScopeInventory } from "./operations/roleScopeInventory";
+import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant } from "./tenantOperational";
 import { assignUserRole, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
@@ -616,6 +617,69 @@ async function pwaCase() {
 }
 
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("S03b: classifies current incident and vehicle relationships in a read-only snapshot", async () => {
+    const before = await readOperationalScopeInventory(db);
+    expect(before.complete).toBe(true);
+    const f = await fixture();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 10);
+    const [orgA] = await db.insert(organizations).values({ code: "op-a-" + suffix, name: "Synthetic A" }).$returningId();
+    const [orgB] = await db.insert(organizations).values({ code: "op-b-" + suffix, name: "Synthetic B" }).$returningId();
+    const [team] = await db.insert(teams).values({
+      code: "op-" + suffix, name: "Synthetic team", agency: "CI", organizationId: orgA.id,
+    }).$returningId();
+    const [v1, v2, v3] = await db.insert(vehicles).values([
+      { prefix: "op1-" + suffix, licensePlate: "A" + suffix, type: "CI", teamId: team.id },
+      { prefix: "op2-" + suffix, licensePlate: "B" + suffix, type: "CI", teamId: team.id },
+      { prefix: "op3-" + suffix, licensePlate: "C" + suffix, type: "CI" },
+    ]).$returningId();
+    await db.insert(vehicleTenantScopes).values([
+      { vehicleId: v1.id, organizationId: orgA.id },
+      { vehicleId: v2.id, organizationId: orgB.id },
+    ]);
+    const common = {
+      category: "Synthetic", description: "Synthetic only", address: "Synthetic address",
+      latitude: "-27.0000000", longitude: "-48.0000000", createdByUserId: f.target.id,
+    };
+    const [i1, i2, i3, i4, i5] = await db.insert(incidents).values([
+      { ...common, code: "op1-" + suffix, assignedTeamId: team.id, assignedVehicleId: v1.id },
+      { ...common, code: "op2-" + suffix, assignedTeamId: team.id },
+      { ...common, code: "op3-" + suffix, assignedVehicleId: v2.id },
+      { ...common, code: "op4-" + suffix },
+      { ...common, code: "op5-" + suffix, assignedVehicleId: v3.id },
+    ]).$returningId();
+    await db.insert(incidentTenantScopes).values([
+      { incidentId: i1.id, organizationId: orgA.id },
+      { incidentId: i2.id, organizationId: orgB.id },
+      { incidentId: i3.id, organizationId: orgA.id },
+      { incidentId: i5.id, organizationId: orgA.id },
+    ]);
+    const snapshot = async () => [
+      await db.select().from(incidents).where(eq(incidents.id, i1.id)),
+      await db.select().from(incidents).where(eq(incidents.id, i4.id)),
+      await db.select().from(vehicles).where(eq(vehicles.id, v2.id)),
+      await db.select().from(incidentTenantScopes).where(eq(incidentTenantScopes.incidentId, i2.id)),
+      await db.select().from(vehicleTenantScopes).where(eq(vehicleTenantScopes.vehicleId, v3.id)),
+    ];
+    const original = await snapshot();
+    const report = await readOperationalScopeInventory(db);
+    expect(report.complete).toBe(true);
+    expect(report.incidents.scanned).toBe(before.incidents.scanned + 5);
+    expect(report.vehicles.scanned).toBe(before.vehicles.scanned + 3);
+    for (const reason of ["consistent", "team_organization_mismatch", "vehicle_organization_mismatch",
+      "missing_tenant_scope", "vehicle_without_tenant_scope"] as const)
+      expect(report.incidents.counts[reason]).toBe(before.incidents.counts[reason] + 1);
+    for (const reason of ["consistent", "team_organization_mismatch", "missing_tenant_scope"] as const)
+      expect(report.vehicles.counts[reason]).toBe(before.vehicles.counts[reason] + 1);
+    const limited = await readOperationalScopeInventory(db, 1);
+    expect(limited).toMatchObject({ complete: false, incidents: { scanned: 1, complete: false }, vehicles: { scanned: 1, complete: false } });
+    const exact = await readOperationalScopeInventory(db, Math.max(report.incidents.scanned, report.vehicles.scanned));
+    expect(exact).toEqual(report);
+    await expect(readOperationalScopeInventory(db, 0)).rejects.toThrow("Limite");
+    expect(await snapshot()).toEqual(original);
+    expect(await isLocalAuthSessionActive(f.oldSession)).toBe(true);
+  }, 30000);
+
+
   it("S03a: inventories historical role relationships without mutating grants or sessions", async () => {
     const baseline = await readRoleScopeInventory(db);
     expect(baseline.complete).toBe(true);
