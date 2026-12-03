@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { accessPermissions, accessRoles, organizations, organizationalUnits, rolePermissions, teams, userRoleAssignments, users } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { ENV } from "./_core/env";
-import { isCanonicalGlobalScope, type RoleScopeAssignment } from "./accessPolicies";
+import { isCanonicalGlobalScope, isRoleScopeAssignmentValid, type RoleScopeAssignment } from "./accessPolicies";
 import { classifyRoleScope } from "./operations/roleScopeInventory";
 import { hashLocalSessionId, sessionRegistryAllows, type LocalSessionIdentity } from "./localAuthSessions";
 import type { getDb } from "./dbLegacy";
@@ -35,13 +35,15 @@ async function readScope(tx: ReviewTx, roleId: number, ids: Omit<RoleScopeAssign
   const organizationId = ids.organizationId ?? null;
   const organizationalUnitId = ids.organizationalUnitId ?? null;
   const teamId = ids.teamId ?? null;
+  const scope = { defaultScope: role.defaultScope, organizationId, organizationalUnitId, teamId };
+  if (!isRoleScopeAssignmentValid(scope)) return { ...scope, roleCode: role.code,
+    relationshipsVerified: false, permissionCodes: [] };
   const organization = organizationId === null ? null : (await tx.select({ active: organizations.active })
     .from(organizations).where(eq(organizations.id, organizationId)).limit(1))[0];
   const unit = organizationalUnitId === null ? null : (await tx.select({ organizationId: organizationalUnits.organizationId, active: organizationalUnits.active })
     .from(organizationalUnits).where(eq(organizationalUnits.id, organizationalUnitId)).limit(1))[0];
   const team = teamId === null ? null : (await tx.select({ organizationId: teams.organizationId, organizationalUnitId: teams.organizationalUnitId, active: teams.active })
     .from(teams).where(eq(teams.id, teamId)).limit(1))[0];
-  const scope = { defaultScope: role.defaultScope, organizationId, organizationalUnitId, teamId };
   const reason = classifyRoleScope({ ...scope, organizationExists: organization?.active === true,
     unit: unit?.active ? unit : null, team: team?.active ? team : null });
   // Candidate is conservative: no implicit organization from a team or unit.
@@ -64,7 +66,7 @@ export async function reviewAdministrativeDelegation(db: ReviewDb, request: Dele
       !(request.identity.expiresAt instanceof Date) ||
       !Number.isFinite(request.identity.expiresAt.getTime())) return "deny_actor";
   const now = new Date();
-  return db.transaction(async tx => {
+  return db.transaction(async (tx): Promise<DelegationDecision> => {
     const readUser = async (id: number) => (await tx.select({
       id: users.id, active: users.active, role: users.role,
       operationalRole: users.operationalRole, openId: users.openId,
