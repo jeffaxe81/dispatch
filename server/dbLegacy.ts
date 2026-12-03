@@ -2062,7 +2062,14 @@ export async function createManualUser(input: { displayName: string; email: stri
     if (isReservedHomologationCode(role.code)) {
       throw new Error("Pré-cadastro de homologação: crie o usuário com perfil comum e atribua depois o perfil temporário com validade.");
     }
-    if (!isRoleScopeAssignmentValid({ defaultScope: role.defaultScope, organizationId: input.organizationId, organizationalUnitId: input.organizationalUnitId, teamId: input.roleTeamId })) throw new Error("O escopo informado não atende ao nível exigido pelo perfil.");
+    const initialScope = {
+      defaultScope: role.defaultScope, organizationId: input.organizationId,
+      organizationalUnitId: input.organizationalUnitId, teamId: input.roleTeamId,
+    };
+    if (!isRoleScopeAssignmentValid(initialScope)) throw new Error("O escopo informado não atende ao nível exigido pelo perfil.");
+    // Provisioning and subsequent role assignment use the same structural
+    // validation, before the user, profile, assignment or audit is inserted.
+    await assertAssignmentRelationships(tx, initialScope);
     const openId = createManualUserOpenId();
     const [created] = await tx.insert(users).values({ openId, username: input.username ?? null, passwordHash: input.passwordHash ?? null, name: input.displayName, email, loginMethod: input.passwordHash ? "local_password" : "preprovisioned", role: input.operationalRole === "administrador" ? "admin" : "user", operationalRole: input.operationalRole, teamId: input.teamId ?? null, active: input.active }).$returningId();
     await tx.insert(userProfiles).values({ userId: created.id, displayName: input.displayName, employeeId: input.employeeId ?? null, institutionalId: input.institutionalId ?? null, phone: input.phone ?? null, jobTitle: input.jobTitle ?? null, authType: "preprovisioned" });
