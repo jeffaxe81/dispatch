@@ -617,6 +617,67 @@ async function pwaCase() {
 }
 
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("S03c.2a: shared role catalog requires super administrator and existing permission", async () => {
+    const { rootRouter } = await import("./rootRouter");
+    const f = await fixture();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
+    const [org] = await db.insert(organizations).values({
+      code: "catalog-" + suffix, name: "Synthetic organization",
+    }).$returningId();
+    const [scopedRole] = await db.insert(accessRoles).values({
+      code: "catalog-admin-" + suffix, name: "Synthetic organization administrator",
+      defaultScope: "organizacao",
+    }).$returningId();
+    for (const code of ["roles.create", "roles.edit"]) {
+      const [existing] = await db.select({ id: accessPermissions.id })
+        .from(accessPermissions).where(eq(accessPermissions.code, code)).limit(1);
+      const permission = existing ?? (await db.insert(accessPermissions).values({
+        code, resource: "roles", action: code.split(".")[1],
+      }).$returningId())[0];
+      await db.insert(rolePermissions).values({ roleId: scopedRole.id, permissionId: permission.id });
+    }
+    await assignUserRole({ userId: f.target.id, roleId: scopedRole.id,
+      organizationId: org.id, actorUserId: f.other.id });
+    await db.update(users).set({ role: "admin", operationalRole: "administrador" })
+      .where(eq(users.id, f.other.id));
+    const [scopedUser] = await db.select().from(users).where(eq(users.id, f.target.id));
+    const [globalUser] = await db.select().from(users).where(eq(users.id, f.other.id));
+    const context = (user: typeof scopedUser) => ({
+      user, req: { headers: {} } as import("./_core/context").TrpcContext["req"],
+      res: {} as import("./_core/context").TrpcContext["res"],
+    });
+    const scoped = rootRouter.createCaller(context(scopedUser));
+    const global = rootRouter.createCaller(context(globalUser));
+    const roleInput = { code: "catalog_" + suffix, name: "Synthetic custom profile",
+      defaultScope: "organizacao" as const, permissionIds: [] };
+    const permissionInput = { code: "catalog_" + suffix + ".view",
+      resource: "catalog_" + suffix, action: "view" };
+    const auditBefore = await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, f.target.id));
+    await expect(scoped.access.createPermission(permissionInput)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(scoped.access.createRole(roleInput)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(scoped.access.updateRole({ roleId: scopedRole.id, name: "Changed" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(await db.select().from(accessRoles).where(eq(accessRoles.code, roleInput.code))).toHaveLength(0);
+    expect(await db.select().from(accessPermissions).where(eq(accessPermissions.code, permissionInput.code))).toHaveLength(0);
+    const [unchanged] = await db.select().from(accessRoles).where(eq(accessRoles.id, scopedRole.id));
+    expect(unchanged.name).toBe("Synthetic organization administrator");
+    expect(await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, f.target.id))).toEqual(auditBefore);
+    const permission = await global.access.createPermission(permissionInput);
+    const role = await global.access.createRole({ ...roleInput, permissionIds: [permission.id] });
+    expect(await global.access.updateRole({ roleId: role.id, name: "Updated synthetic profile" }))
+      .toEqual({ success: true });
+    const [saved] = await db.select().from(accessRoles).where(eq(accessRoles.id, role.id));
+    expect(saved.name).toBe("Updated synthetic profile");
+    // Global status alone does not replace the pre-existing permission gate.
+    await db.insert(userRoleAssignments).values({
+      userId: f.other.id, roleId: f.newRole.id, active: true, activeUserId: f.other.id,
+    });
+    await expect(global.access.updateRole({ roleId: role.id, name: "Denied" }))
+      .rejects.toMatchObject({ code: "FORBIDDEN" });
+    const [stillSaved] = await db.select().from(accessRoles).where(eq(accessRoles.id, role.id));
+    expect(stillSaved.name).toBe("Updated synthetic profile");
+  }, 30000);
+
+
   it("S03c.1: validates initial role scope before provisioning user, profile or audit", async () => {
     const f = await fixture();
     const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
