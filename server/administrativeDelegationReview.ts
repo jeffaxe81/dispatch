@@ -72,7 +72,7 @@ export async function reviewAdministrativeDelegation(db: ReviewDb, request: Dele
 
 /** Must be invoked inside the transaction that performs the assignment.
  * Do not cache the decision or use a prior read-only review as permission. */
-export async function reviewDelegationForAssignmentWrite(tx: ReviewTx, request: Extract<DelegationReviewRequest, { operation: "assign" }>): Promise<DelegationDecision> {
+export async function reviewDelegationForAssignmentWrite(tx: ReviewTx, request: DelegationReviewRequest): Promise<DelegationDecision> {
   return evaluateInTransaction(tx, request, true);
 }
 
