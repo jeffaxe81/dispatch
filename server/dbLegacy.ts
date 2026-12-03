@@ -60,6 +60,7 @@ import { ENV } from "./_core/env";
 import { assertRoleScopeRelationships, canUpdateRoleDefinition, isRoleScopeAssignmentValid, type RoleScopeAssignment } from "./accessPolicies";
 import { assertRoleReactivationAllowed } from "./roleReactivationGuard";
 import { reviewDelegationForAssignmentWrite } from "./administrativeDelegationReview";
+import { AdministrativeDelegationDenied } from "./administrativeDelegationMode";
 import { managedProfileUnavailable } from "./managedProfilePolicy";
 import {
   HOMOLOGATION_PROFILES, currentHomologationRuntimeEnabled,
@@ -2236,7 +2237,7 @@ export async function assignUserRole(input: AssignUserRoleInput) {
 /** Candidate internal entry point; not enabled in the operational routers. */
 export async function assignUserRoleWithDelegation(input: AssignUserRoleInput, session: LocalSessionIdentity) {
   if (!session || session.userId !== input.actorUserId)
-    throw new Error("Delegação administrativa não autorizada.");
+    throw new AdministrativeDelegationDenied();
   return assignUserRoleInternal(input, session);
 }
 
@@ -2251,7 +2252,7 @@ async function assignUserRoleInternal(input: AssignUserRoleInput, session?: Loca
         expiresAt: input.expiresAt,
       });
       if (decision !== "allow_global_review" && decision !== "allow_organization_review")
-        throw new Error("Delegação administrativa não autorizada.");
+        throw new AdministrativeDelegationDenied();
     }
     // Session registration uses this same user-row lock. A role change must
     // serialize against new logins, and it must reject unknown users.
@@ -2308,8 +2309,22 @@ export async function setUserRoleAssignmentActiveWithDelegation(
   session: LocalSessionIdentity,
 ) {
   if (!session || session.userId !== input.actorUserId)
-    throw new Error("Delegação administrativa não autorizada.");
+    throw new AdministrativeDelegationDenied();
   return setUserRoleAssignmentActiveInternal(input, { session, targetUserId: input.targetUserId });
+}
+
+/** Lookup supplies a target hint for the unchanged HTTP input. The locked
+ * transaction checks ownership again; this is NOT an authorization decision. */
+export async function setUserRoleAssignmentActiveFromAuthenticatedSession(
+  input: SetRoleAssignmentActiveInput, session: LocalSessionIdentity,
+) {
+  if (!session || session.userId !== input.actorUserId)
+    throw new AdministrativeDelegationDenied();
+  const db = await requireDb();
+  const [hint] = await db.select({ userId: userRoleAssignments.userId })
+    .from(userRoleAssignments).where(eq(userRoleAssignments.id, input.assignmentId)).limit(1);
+  if (!hint) throw new AdministrativeDelegationDenied();
+  return setUserRoleAssignmentActiveWithDelegation({ ...input, targetUserId: hint.userId }, session);
 }
 
 async function setUserRoleAssignmentActiveInternal(
@@ -2324,11 +2339,11 @@ async function setUserRoleAssignmentActiveInternal(
         operation: input.active ? "reactivate" : "deactivate", assignmentId: input.assignmentId,
       });
       if (decision !== "allow_global_review" && decision !== "allow_organization_review")
-        throw new Error("Delegação administrativa não autorizada.");
+        throw new AdministrativeDelegationDenied();
     }
     const before = (await tx.select().from(userRoleAssignments).where(eq(userRoleAssignments.id, input.assignmentId)).limit(1))[0];
     if (delegation && before?.userId !== delegation.targetUserId)
-      throw new Error("Delegação administrativa não autorizada.");
+      throw new AdministrativeDelegationDenied();
     if (!before) throw new Error("Vínculo de perfil não encontrado.");
     // Prevent issuance from crossing a role reassignment without observing
     // its revocation; use the same users-row lock as JWT registration.
