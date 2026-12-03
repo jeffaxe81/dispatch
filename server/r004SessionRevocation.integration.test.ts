@@ -904,9 +904,9 @@ async function delegatedHttpCase() {
 
     // Force the final audit insert to fail in MySQL, after profile and
     // session writes. HTTP must report a sanitized error and roll back.
-    expect(Number.isSafeInteger(f.other.id)).toBe(true);
+    expect(Number.isSafeInteger(foreignGrant.id)).toBe(true);
     await connection!.query(
-      `ALTER TABLE audit_logs ADD CONSTRAINT r004_http_audit CHECK (resource_type <> 'user_role_assignment' OR action <> 'profile_replaced' OR actor_user_id <> ${f.other.id})`
+      `ALTER TABLE audit_logs ADD CONSTRAINT r004_http_audit CHECK (resource_type <> 'user_role_assignment' OR action <> 'profile_replaced' OR resource_id <= ${foreignGrant.id})`
     );
     try {
       const failure = await send(a, "access.assignRole", command, actorCookie);
