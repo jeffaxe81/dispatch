@@ -59,6 +59,7 @@ import type { WorkShiftAction } from "../shared/workShifts";
 import { ENV } from "./_core/env";
 import { assertRoleScopeRelationships, canUpdateRoleDefinition, isRoleScopeAssignmentValid, type RoleScopeAssignment } from "./accessPolicies";
 import { assertRoleReactivationAllowed } from "./roleReactivationGuard";
+import { reviewDelegationForAssignmentWrite } from "./administrativeDelegationReview";
 import {
   HOMOLOGATION_PROFILES, currentHomologationRuntimeEnabled,
   isReservedHomologationCode, validateHomologationRoleAssignment,
@@ -2220,9 +2221,32 @@ async function assertAssignmentRelationships(
   assertRoleScopeRelationships(input, { unit, team });
 }
 
-export async function assignUserRole(input: { userId: number; roleId: number; organizationId?: number | null; organizationalUnitId?: number | null; teamId?: number | null; expiresAt?: Date | null; actorUserId: number }) {
+type AssignUserRoleInput = { userId: number; roleId: number; organizationId?: number | null; organizationalUnitId?: number | null; teamId?: number | null; expiresAt?: Date | null; actorUserId: number };
+
+export async function assignUserRole(input: AssignUserRoleInput) {
+  return assignUserRoleInternal(input);
+}
+
+/** Candidate internal entry point; not enabled in the operational routers. */
+export async function assignUserRoleWithDelegation(input: AssignUserRoleInput, session: LocalSessionIdentity) {
+  if (!session || session.userId !== input.actorUserId)
+    throw new Error("Delegação administrativa não autorizada.");
+  return assignUserRoleInternal(input, session);
+}
+
+async function assignUserRoleInternal(input: AssignUserRoleInput, session?: LocalSessionIdentity) {
   const db = await requireDb();
   return db.transaction(async tx => {
+    if (session) {
+      const decision = await reviewDelegationForAssignmentWrite(tx, {
+        identity: session, targetUserId: input.userId, operation: "assign",
+        roleId: input.roleId, scope: { organizationId: input.organizationId,
+          organizationalUnitId: input.organizationalUnitId, teamId: input.teamId },
+        expiresAt: input.expiresAt,
+      });
+      if (decision !== "allow_global_review" && decision !== "allow_organization_review")
+        throw new Error("Delegação administrativa não autorizada.");
+    }
     // Session registration uses this same user-row lock. A role change must
     // serialize against new logins, and it must reject unknown users.
     const lockedUser = (await tx.select({ id: users.id, role: users.role, openId: users.openId, operationalRole: users.operationalRole }).from(users)
