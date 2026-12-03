@@ -16,6 +16,7 @@ import {
 } from "./authorization";
 import { assertIntegrationApprovalAdministrator, assertPermission, assertSuperAdministrator, assertTeamScope, getEffectiveAccess, resolveAuthorizedTeamFilter } from "./accessControl";
 import { getSessionCookieOptions } from "./_core/cookies";
+import { AdministrativeDelegationDenied, delegationMode, isDelegationConcurrencyError } from "./administrativeDelegationMode";
 import { createLocalSessionToken, hashLocalPassword, loginWithLocalCredentials, normalizeUsername, requireOperationalSessionIdentity, revokeLocalSessionFromRequest } from "./localAuth";
 import { systemRouter } from "./_core/systemRouter";
 import { getSimulatedIntegrationsOverview } from "./integrations";
@@ -26,6 +27,7 @@ import {
   assignTeamToIncident,
   addIncidentEvidence,
   assignUserRole,
+  assignUserRoleWithDelegation,
   createManualUser,
   setUserLocalCredentials,
   createAccessRole,
@@ -113,6 +115,7 @@ import {
   updateUserProfileAccess,
   uploadUserProfilePhoto,
   setUserRoleAssignmentActive,
+  setUserRoleAssignmentActiveFromAuthenticatedSession,
   setSimulatedWorkflowActive,
   retrySimulatedWorkflowExecution,
   simulateOpenapiOperationTest,
@@ -140,6 +143,40 @@ const operationalProcedure = protectedProcedure.use(({ ctx, next }) => {
   if (!ctx.user?.active) throw new TRPCError({ code: "FORBIDDEN", message: "Usuário operacional inativo." });
   return next({ ctx: { ...ctx, user: ctx.user } });
 });
+
+function administrativeDelegationEnabled() {
+  const mode = delegationMode({
+    AXE_DELEGATION_HOMOLOGATION_ENABLED: process.env.AXE_DELEGATION_HOMOLOGATION_ENABLED,
+    AXE_RUNTIME_ENV: process.env.AXE_RUNTIME_ENV,
+    AXE_DEPLOYMENT_STAGE: process.env.AXE_DEPLOYMENT_STAGE,
+  });
+  if (mode === "blocked")
+    throw new TRPCError({ code: "FORBIDDEN", message: "Modo de delegação não autorizado neste ambiente." });
+  return mode === "delegated";
+}
+
+async function executeDelegatedMutation<T>(
+  req: Parameters<typeof requireOperationalSessionIdentity>[0],
+  actorUserId: number,
+  execute: (session: Awaited<ReturnType<typeof requireOperationalSessionIdentity>>) => Promise<T>,
+): Promise<T> {
+  let session: Awaited<ReturnType<typeof requireOperationalSessionIdentity>>;
+  try {
+    session = await requireOperationalSessionIdentity(req, actorUserId);
+  } catch {
+    throw new TRPCError({ code: "UNAUTHORIZED", message: "Sessão de operação inválida. Entre novamente." });
+  }
+  try {
+    return await execute(session);
+  } catch (error) {
+    if (error instanceof AdministrativeDelegationDenied)
+      throw new TRPCError({ code: "FORBIDDEN", message: "Delegação administrativa não autorizada." });
+    if (isDelegationConcurrencyError(error))
+      throw new TRPCError({ code: "CONFLICT", message: "Operação concorrente não concluída. Atualize os dados antes de tentar novamente." });
+    // Do not expose SQL, session identifiers or database error details.
+    throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível concluir a delegação administrativa." });
+  }
+}
 
 function requireIncident(result: Awaited<ReturnType<typeof getIncidentById>>) {
   if (!result) throw new TRPCError({ code: "NOT_FOUND", message: "Ocorrência não encontrada." });
@@ -778,14 +815,22 @@ export const appRouter = router({
     assignRole: operationalProcedure
       .input(z.object({ userId: z.number().int().positive(), roleId: z.number().int().positive(), organizationId: z.number().int().positive().nullable().optional(), organizationalUnitId: z.number().int().positive().nullable().optional(), teamId: z.number().int().positive().nullable().optional(), expiresAt: z.date().nullable().optional() }))
       .mutation(async ({ ctx, input }) => {
+        const enabled = administrativeDelegationEnabled();
         await assertPermission(ctx.user, "roles.assign");
-        return assignUserRole({ ...input, actorUserId: ctx.user.id });
+        const command = { ...input, actorUserId: ctx.user.id };
+        if (enabled) return executeDelegatedMutation(ctx.req, ctx.user.id,
+          session => assignUserRoleWithDelegation(command, session));
+        return assignUserRole(command);
       }),
     setAssignmentActive: operationalProcedure
       .input(z.object({ assignmentId: z.number().int().positive(), active: z.boolean() }))
       .mutation(async ({ ctx, input }) => {
+        const enabled = administrativeDelegationEnabled();
         await assertPermission(ctx.user, "roles.assign");
-        await setUserRoleAssignmentActive({ ...input, actorUserId: ctx.user.id });
+        const command = { ...input, actorUserId: ctx.user.id };
+        if (enabled) await executeDelegatedMutation(ctx.req, ctx.user.id,
+          session => setUserRoleAssignmentActiveFromAuthenticatedSession(command, session));
+        else await setUserRoleAssignmentActive(command);
         return { success: true };
       }),
     updateUserProfile: operationalProcedure
