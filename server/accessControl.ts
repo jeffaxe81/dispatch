@@ -5,6 +5,7 @@ import type { OperationalRole } from "../shared/operations";
 import { getDb } from "./db";
 import { recordDeniedPermission } from "./deniedPermissionAudit";
 import { ENV } from "./_core/env";
+import { managedProfileUnavailable, requiresManagedProfile } from "./managedProfilePolicy";
 import { filterCanonicalGlobalPermissions, isCanonicalGlobalScope } from "./accessPolicies";
 import { filterRolePermissionCodes, isReservedHomologationCode, mustUseDynamicAuthorization } from "../shared/homologationProfiles";
 
@@ -114,13 +115,14 @@ export async function getAccessSnapshot(userId: number) {
   // itself could restore broad permissions from the user's legacy role.
   const hasHistoricQaRole = historyRoles.some(row => isReservedHomologationCode(row.roleCode));
   return { assignments: assignments as AccessAssignment[], hasHistoricQaRole,
+    hasAssignmentHistory: historyRoles.length > 0,
     permissions: new Set(filterRolePermissionCodes(filterCanonicalGlobalPermissions(permissions),
       process.env.AXE_DEPLOYMENT_STAGE, process.env.AXE_HOMOLOGATION_ENABLED)) };
 }
 
 export async function hasPermission(user: CurrentUser, permission: PermissionCode) {
   const snapshot = await getAccessSnapshot(user.id);
-  return evaluatePermission({ active: user.active, operationalRole: user.operationalRole, hasDynamicAssignments: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole), dynamicPermissions: snapshot.permissions }, permission);
+  return evaluatePermission({ active: user.active, operationalRole: user.operationalRole, hasDynamicAssignments: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole) || requiresManagedProfile({ role: user.role, openId: user.openId, ownerOpenId: ENV.ownerOpenId, hasAssignmentHistory: snapshot.hasAssignmentHistory }), dynamicPermissions: snapshot.permissions }, permission);
 }
 
 export async function getEffectiveAccess(user: CurrentUser) {
@@ -130,10 +132,10 @@ export async function getEffectiveAccess(user: CurrentUser) {
   // A QA account with expired/revoked role history must not show legacy grants
   // in the access.me response when all dynamic assignments have expired.
   const input = { active: user.active, operationalRole: user.operationalRole,
-    hasDynamicAssignments: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole),
+    hasDynamicAssignments: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole) || requiresManagedProfile({ role: user.role, openId: user.openId, ownerOpenId: ENV.ownerOpenId, hasAssignmentHistory: snapshot.hasAssignmentHistory }),
     dynamicPermissions: snapshot.permissions };
   const permissions = resolveEffectivePermissions(input, catalog.map(row => row.code));
-  return { permissions, assignments: snapshot.assignments, usesDynamicRoles: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole), isSuperAdministrator: user.role === "admin" || user.openId === ENV.ownerOpenId || hasSuperAdministratorAssignment(snapshot.assignments) };
+  return { permissions, assignments: snapshot.assignments, usesDynamicRoles: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole) || requiresManagedProfile({ role: user.role, openId: user.openId, ownerOpenId: ENV.ownerOpenId, hasAssignmentHistory: snapshot.hasAssignmentHistory }), isSuperAdministrator: user.role === "admin" || user.openId === ENV.ownerOpenId || hasSuperAdministratorAssignment(snapshot.assignments) };
 }
 
 export async function assertPermission(user: CurrentUser, permission: PermissionCode) {
@@ -208,6 +210,10 @@ export async function assertSuperAdministrator(user: CurrentUser) {
 export async function assertIntegrationApprovalAdministrator(user: CurrentUser, organizationId?: number) {
   if (!user.active) throw new TRPCError({ code: "FORBIDDEN", message: "Usuário operacional inativo." });
   const snapshot = await getAccessSnapshot(user.id);
+  if (managedProfileUnavailable({ role: user.role, openId: user.openId, ownerOpenId: ENV.ownerOpenId,
+    hasAssignmentHistory: snapshot.hasAssignmentHistory, validAssignmentCount: snapshot.assignments.length })) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Conta sem perfil operacional válido." });
+  }
 
   if (organizationId !== undefined) {
     if (hasAdministratorAssignmentForOrganization(snapshot.assignments, organizationId)) return;
