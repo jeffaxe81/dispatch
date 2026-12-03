@@ -302,6 +302,12 @@ async function delegatedConcurrencyCase(first: "delegation" | "actor_replacement
     const [independentAdmin] = await db.insert(users).values({ openId: "race-admin-" + suffix }).$returningId();
     const before = await assignments(f.target.id);
     const beforeAudit = await auditCount(f.other.id);
+    const requestedRoleId = change === "team" ? teamRole.id : operatorRole.id;
+    const requestedScope = { organizationId: org.id, teamId: change === "team" ? team.id : undefined };
+    expect(await reviewAdministrativeDelegation(db, {
+      identity: actorSession, targetUserId: f.target.id, operation: "assign",
+      roleId: requestedRoleId, scope: requestedScope,
+    })).toBe("allow_organization_review");
     for (let i = 0; i < 2; i++) {
       const client = await createConnection(settings());
       clients.push(client);
@@ -316,8 +322,7 @@ async function delegatedConcurrencyCase(first: "delegation" | "actor_replacement
     const ids = await Promise.all([thread(connection!), thread(clients[0]), thread(clients[1])]);
     expect(new Set(ids).size).toBe(3);
     const delegate = () => assignUserRoleWithDelegation({
-      userId: f.target.id, roleId: change === "team" ? teamRole.id : operatorRole.id,
-      organizationId: org.id, teamId: change === "team" ? team.id : undefined, actorUserId: f.other.id,
+      userId: f.target.id, roleId: requestedRoleId, ...requestedScope, actorUserId: f.other.id,
     }, actorSession);
     const isTeamLock = (query: string) => {
       const normalized = query.toLowerCase();
@@ -345,7 +350,7 @@ async function delegatedConcurrencyCase(first: "delegation" | "actor_replacement
     gate = pauseAtUserLock(clients[0], change === "team" ? isTeamLock : isUserLock);
     setDbForTesting(gate.database);
     firstDone = Promise.allSettled([first === "delegation" ? delegate() : replaceActor()]);
-    await deadline(gate.locked.promise, "first administrative transaction holds user lock");
+    await deadline(gate.locked.promise, "first administrative transaction holds authorization lock");
     setDbForTesting(drizzle({ client: clients[1] }));
     secondDone = Promise.allSettled([first === "delegation" ? replaceActor() : delegate()]);
     await observeWaitingUserLock(ids[2], change === "team" ? isTeamLock : isUserLock);
@@ -371,6 +376,18 @@ async function delegatedConcurrencyCase(first: "delegation" | "actor_replacement
       expect(await assignments(f.target.id)).toEqual(before);
       expect(await isLocalAuthSessionActive(targetSession)).toBe(true);
       expect(await auditCount(f.other.id)).toBe(beforeAudit);
+      if (change === "catalog") {
+        // A new valid session is not enough when roles.assign was removed.
+        const renewed = identity(f.other.id);
+        await registerLocalAuthSession(renewed, syntheticHash);
+        expect(await isLocalAuthSessionActive(renewed)).toBe(true);
+        await expect(assignUserRoleWithDelegation({
+          userId: f.target.id, roleId: requestedRoleId, ...requestedScope, actorUserId: f.other.id,
+        }, renewed)).rejects.toThrow("Delegação administrativa não autorizada");
+        expect(await assignments(f.target.id)).toEqual(before);
+        expect(await isLocalAuthSessionActive(targetSession)).toBe(true);
+        expect(await auditCount(f.other.id)).toBe(beforeAudit);
+      }
     } else {
       expect(contender.status).toBe("fulfilled");
       const rows = await assignments(f.target.id);
