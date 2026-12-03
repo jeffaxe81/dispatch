@@ -20,7 +20,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant } from "./tenantOperational";
-import { assignUserRole, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setDbForTesting } from "./dbLegacy";
+import { assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -678,6 +678,63 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
       expect(await reviewAdministrativeDelegation(db, request)).toBe("deny_actor");
       expect(await isLocalAuthSessionActive(targetSession)).toBe(true);
       expect(await assignments(f.target.id)).toEqual(before);
+
+      // S03c.2b.2b: exercise the candidate write entry point with the
+      // same authoritative fixtures; never enable it on an HTTP route.
+      const delegated = { userId: f.target.id, roleId: operatorRole.id,
+        organizationId: orgA.id, actorUserId: f.other.id };
+      await expect(assignUserRoleWithDelegation(delegated, actorSession))
+        .rejects.toThrow("Delegação administrativa não autorizada");
+      const renewedActor = identity(f.other.id);
+      await registerLocalAuthSession(renewedActor, syntheticHash);
+      await expect(assignUserRoleWithDelegation({ ...delegated, actorUserId: f.target.id }, renewedActor))
+        .rejects.toThrow("Delegação administrativa não autorizada");
+      await expect(assignUserRoleWithDelegation({ ...delegated, organizationId: orgB.id }, renewedActor))
+        .rejects.toThrow("Delegação administrativa não autorizada");
+      expect(await assignments(f.target.id)).toEqual(before);
+      expect(await isLocalAuthSessionActive(targetSession)).toBe(true);
+      expect(await isLocalAuthSessionActive(renewedActor)).toBe(true);
+      expect(await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, f.other.id))).toEqual(logsBefore);
+
+      // Force the final audit write to fail only for the newly inserted
+      // assignment in the disposable schema. The mutation must roll back.
+      expect(Number.isSafeInteger(historical.id)).toBe(true);
+      await connection!.query(
+        `ALTER TABLE audit_logs ADD CONSTRAINT r004_delegation_audit CHECK (resource_type <> 'user_role_assignment' OR action <> 'profile_replaced' OR resource_id <= ${historical.id})`
+      );
+      try {
+        const result = await Promise.allSettled([assignUserRoleWithDelegation(delegated, renewedActor)]);
+        expect(result[0].status).toBe("rejected");
+        if (result[0].status === "rejected") {
+          let error: unknown = result[0].reason;
+          const seen = new Set<object>();
+          const codes: string[] = [];
+          while (error && typeof error === "object" && !seen.has(error)) {
+            seen.add(error);
+            const current = error as { code?: string; cause?: unknown };
+            if (current.code) codes.push(current.code);
+            error = current.cause;
+          }
+          expect(codes).toContain("ER_CHECK_CONSTRAINT_VIOLATED");
+        }
+      } finally {
+        await connection!.query("ALTER TABLE audit_logs DROP CHECK r004_delegation_audit");
+      }
+      expect(await assignments(f.target.id)).toEqual(before);
+      expect(await isLocalAuthSessionActive(targetSession)).toBe(true);
+      expect(await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, f.other.id))).toEqual(logsBefore);
+
+      const replacement = await assignUserRoleWithDelegation(delegated, renewedActor);
+      const finalRows = await assignments(f.target.id);
+      expect(finalRows.filter(row => row.active).map(row => row.id)).toEqual([replacement.id]);
+      expect(finalRows.find(row => row.id === targetGrant.id)).toMatchObject({ active: false, activeUserId: null });
+      expect(finalRows.find(row => row.id === replacement.id)).toMatchObject({
+        roleId: operatorRole.id, organizationId: orgA.id, active: true, activeUserId: f.target.id,
+      });
+      expect(await isLocalAuthSessionActive(targetSession)).toBe(false);
+      expect(await isLocalAuthSessionActive(renewedActor)).toBe(true);
+      expect(await assignments(f.other.id)).toEqual(actorBefore);
+      expect(await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, f.other.id))).toHaveLength(logsBefore.length + 1);
     } finally {
       // Remove the synthetic fixed-code role so other cases cannot inherit it.
       await db.delete(accessRoles).where(eq(accessRoles.id, adminRole.id));
