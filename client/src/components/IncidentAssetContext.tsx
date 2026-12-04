@@ -1,5 +1,5 @@
 import AssetContextPanel, { type AssetContextSummary } from "@/components/AssetContextPanel";
-import LeafletOperationalMap from "@/components/LeafletOperationalMap";
+import LeafletOperationalMap from "@/components/LazyLeafletOperationalMap";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { trpc } from "@/lib/trpc";
 import { useState } from "react";

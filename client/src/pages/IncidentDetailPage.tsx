@@ -1,6 +1,6 @@
 import DashboardLayout from "@/components/DashboardLayout";
 import IncidentAssetContext from "@/components/IncidentAssetContext";
-import LeafletOperationalMap from "@/components/LeafletOperationalMap";
+import LeafletOperationalMap from "@/components/LazyLeafletOperationalMap";
 import NeoOperationalWorkspace from "@/components/NeoOperationalWorkspace";
 import { QueryState } from "@/components/QueryState";
 import { RefreshControls } from "@/components/RefreshControls";

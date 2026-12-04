@@ -218,7 +218,7 @@ export const appRouter = router({
       // Persist revocation BEFORE acknowledging logout, including in other
       // backend instances. On storage failure the mobile client stays fenced.
       await revokeLocalSessionFromRequest(ctx.req);
-      ctx.res.clearCookie(COOKIE_NAME, { ...getSessionCookieOptions(ctx.req), maxAge: -1 });
+      ctx.res.clearCookie(COOKIE_NAME, getSessionCookieOptions(ctx.req));
       return { success: true } as const;
     }),
   }),

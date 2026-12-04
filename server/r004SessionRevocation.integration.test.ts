@@ -432,7 +432,7 @@ async function stopProbe(child: ChildProcess) {
   });
 }
 
-async function startProbe(delegation = false): Promise<Probe> {
+async function startProbe(delegation = false, invalid = false): Promise<Probe> {
   // Explicitly pass only the isolated test configuration. Never inherit the
   // application database, production credentials, or external integrations.
   settings();
@@ -445,7 +445,7 @@ async function startProbe(delegation = false): Promise<Probe> {
       NODE_ENV: "test",
       AXE_RUNTIME_ENV: "homologation",
       AXE_R004_MYSQL_TESTS: "true",
-      ...(delegation ? { AXE_DEPLOYMENT_STAGE: "homologation", AXE_DELEGATION_HOMOLOGATION_ENABLED: "true" } : {}),
+      ...(delegation ? { AXE_DEPLOYMENT_STAGE: invalid ? "production" : "homologation", AXE_DELEGATION_HOMOLOGATION_ENABLED: "true" } : {}),
       AXE_R004_MYSQL_TEST_DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
       DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
       JWT_SECRET: process.env.JWT_SECRET,
@@ -866,6 +866,26 @@ async function delegatedHttpCase() {
     expect(await auditCount(f.other.id)).toBe(beforeAudit);
     expect((await centralRequest(b, "auth.me", { cookie: targetCookie })).data).toHaveProperty("id", f.target.id);
 
+    const invalidProbe = await startProbe(true, true);
+    try {
+      const blockedAssign = await send(invalidProbe, "access.assignRole", command, globalCookie);
+      const blockedToggle = await send(invalidProbe, "access.setAssignmentActive", { assignmentId: original.id, active: false }, globalCookie);
+      expect(blockedAssign.status).toBe(403);
+      expect(blockedToggle.status).toBe(403);
+      expect(await assignments(f.target.id)).toEqual(before);
+      expect(await auditCount(f.other.id)).toBe(beforeAudit);
+    } finally { await stopProbe(invalidProbe.child); }
+    const legacyProbe = await startProbe(false);
+    try {
+      const legacyBefore = await assignments(f.target.id);
+      const legacyAudit = await auditCount(f.other.id);
+      expect((await send(legacyProbe, "access.assignRole", command)).status).toBe(401);
+      expect((await send(legacyProbe, "access.assignRole", command, targetCookie)).status).toBe(403);
+      expect((await send(legacyProbe, "access.setAssignmentActive", { assignmentId: original.id, active: false }, targetCookie)).status).toBe(403);
+      expect(await assignments(f.target.id)).toEqual(legacyBefore);
+      expect(await assignments(foreign.id)).toEqual(foreignBefore);
+      expect(await auditCount(f.other.id)).toBe(legacyAudit);
+    } finally { await stopProbe(legacyProbe.child); }
     const granted = await send(a, "access.assignRole", command, actorCookie);
     expect(granted.status).toBe(200);
     expect((await assignments(f.target.id)).filter(row => row.active)).toMatchObject([{ roleId: operatorRole.id, organizationId: orgA.id }]);
