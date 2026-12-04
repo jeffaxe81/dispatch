@@ -449,6 +449,8 @@ async function startProbe(delegation = false, invalid = false): Promise<Probe> {
       AXE_R004_MYSQL_TEST_DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
       DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
       JWT_SECRET: process.env.JWT_SECRET,
+      ...(process.env.AXE_V8_TLS_DIR ? { AXE_V8_TLS_DIR: process.env.AXE_V8_TLS_DIR } : {}),
+      ...(process.env.AXE_V8_BROWSER_DIST ? { AXE_V8_BROWSER_DIST: process.env.AXE_V8_BROWSER_DIST } : {}),
     },
   });
   try {
@@ -489,7 +491,7 @@ async function probeRequest(probe: Probe, procedure: "identity" | "guarded" | "l
   if (token) headers.cookie = COOKIE_NAME + "=" + token;
   const write = procedure !== "identity";
   if (write) headers["content-type"] = "application/json";
-  const response = await fetch("http://127.0.0.1:" + probe.port + "/trpc/" + procedure, {
+  const response = await fetch((process.env.AXE_V8_TLS_DIR ? "https://127.0.0.1:" : "http://127.0.0.1:") + probe.port + "/trpc/" + procedure, {
     method: write ? "POST" : "GET",
     headers,
     ...(write ? { body: JSON.stringify({ json: null }) } : {}),
@@ -571,7 +573,7 @@ async function crossProcessCase() {
 async function centralRequest(probe: Probe, procedure: string, options: {
   cookie?: string; tenant?: string; mutation?: boolean; input?: unknown; crossSite?: boolean;
 } = {}) {
-  const base = "http://127.0.0.1:" + probe.port;
+  const base = (process.env.AXE_V8_TLS_DIR ? "https://127.0.0.1:" : "http://127.0.0.1:") + probe.port;
   const url = new URL(base + "/api/trpc/" + procedure);
   const headers: Record<string, string> = { accept: "application/json" };
   if (options.cookie) headers.cookie = options.cookie;
@@ -639,6 +641,15 @@ async function pwaCase() {
     expect(login.status).toBe(200);
     expect(Boolean(login.setCookie?.includes("HttpOnly"))).toBe(true);
     expect(Boolean(login.setCookie?.includes("SameSite=Lax"))).toBe(true);
+    if (process.env.AXE_V8_TLS_DIR) {
+      expect(login.setCookie).toMatch(/;\s*Secure(?:;|$)/i);
+      const {request} = await import("node:https");
+      const untrusted = new Promise<void>((resolve,reject)=>{
+        const req = request({hostname:"127.0.0.1",port:a.port,path:"/api/trpc/auth.me",ca:[],rejectUnauthorized:true},res=>{res.resume();resolve();});
+        req.on("error",reject);req.setTimeout(5000,()=>req.destroy(new Error("TLS timeout")));req.end();
+      });
+      await expect(untrusted).rejects.toThrow(/certificate|self.signed|issuer/i);
+    }
     const cookie = login.setCookie?.split(";")[0];
     if (!cookie || !cookie.startsWith(COOKIE_NAME + "=")) throw new Error("PWA test cookie missing");
     const authorized = { cookie, tenant: String(orgA.id) };
@@ -715,6 +726,13 @@ async function pwaCase() {
       code: "users.view", resource: "users", action: "view",
     }).$returningId())[0];
     await db.insert(rolePermissions).values({ roleId: adminRole.id, permissionId: usersView.id });
+    if (process.env.AXE_V8_BROWSER_MODULE) {
+      for (const code of ["roles.view", "roles.assign", "teams.view"]) {
+        const [existing] = await db.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,code)).limit(1);
+        const permission=existing??(await db.insert(accessPermissions).values({code,resource:code.split(".")[0],action:code.split(".")[1]}).$returningId())[0];
+        await db.insert(rolePermissions).values({roleId:adminRole.id,permissionId:permission.id});
+      }
+    }
     await assignUserRole({ userId: admin.id, roleId: adminRole.id, actorUserId: admin.id });
     const adminLogin = await centralRequest(a, "auth.login", {
       mutation: true, input: { username: adminName, password: adminPassword },
@@ -741,6 +759,79 @@ async function pwaCase() {
       }
       expect(JSON.stringify(rows).includes(passwordHash)).toBe(false);
       expect(JSON.stringify(rows).includes(adminHash)).toBe(false);
+    }
+    if (process.env.AXE_V8_BROWSER_MODULE) {
+      // Real compiled Central, real browser login and DB reads. Intercept the
+      // single synthetic conflict response at the UI boundary; server-side
+      // concurrency remains covered separately by the R004 real HTTP tests.
+      const {chromium}=await import(process.env.AXE_V8_BROWSER_MODULE);
+      const browser=await chromium.launch({headless:true});
+      try {
+        const origin="http://127.0.0.1:"+a.port;
+        const context=await browser.newContext({serviceWorkers:"block"});
+        try {
+          await context.route("**/*",(route:any)=>route.request().url().startsWith(origin+"/")?route.continue():route.abort());
+          const page=await context.newPage();page.setDefaultTimeout(15000);
+          await page.goto(origin+"/login");
+          await page.locator('input[autocomplete="username"]').fill(adminName);
+          await page.locator('input[autocomplete="current-password"]').fill(adminPassword);
+          await Promise.all([page.waitForURL(origin+"/"),page.getByRole("button",{name:"Entrar",exact:true}).click()]);
+          const httpStatuses:string[]=[];
+          page.on("response",(response:any)=>{const u=new URL(response.url());if(u.origin===origin&&u.pathname.startsWith("/api/trpc/"))httpStatuses.push(u.pathname+":"+response.status());});
+          try {
+            await page.goto(origin+"/administracao/usuarios");
+            const heading=page.getByRole("heading",{name:"Usuários e acessos"});
+            const choose=page.getByRole("heading",{name:"Selecione a empresa ativa"});
+            await heading.or(choose).first().waitFor();
+            if(await choose.isVisible()) {
+              await page.getByRole("button",{name:/Synthetic PWA tenant A/}).click();
+              await heading.waitFor();
+            }
+            expect(await page.evaluate(()=>localStorage.getItem("dispatch.activeOrganizationId"))).toBe(String(orgA.id));
+          } catch(error) {
+            console.error("V8.1 admin navigation diagnostics", JSON.stringify({path:new URL(page.url()).pathname,tenantSelection:await page.getByRole("heading",{name:"Selecione a empresa ativa"}).isVisible().catch(()=>false),noTenant:await page.getByRole("heading",{name:"Nenhuma empresa autorizada"}).isVisible().catch(()=>false),httpStatuses:httpStatuses.slice(-30)}));
+            throw error;
+          }
+          // The search includes openId, but userDisplay does not render openId or username.
+          // Give only this synthetic browser fixture an explicit visible name.
+          const visibleName = "Synthetic PWA agent " + suffix;
+          await db.update(users).set({name:visibleName}).where(eq(users.id,agent.id));
+          const scoped = await centralRequest(a,"access.users",{cookie:adminCookie,tenant:String(orgA.id),input:{page:1,pageSize:20,search:visibleName}});
+          expect(scoped.status).toBe(200);
+          const scopedRows=(scoped.data as {rows:Array<{user:{id:number;name:string}}>} ).rows;
+          expect(scopedRows.filter(row=>row.user.id===agent.id && row.user.name===visibleName)).toHaveLength(1);
+          const row=page.getByRole("row").filter({has:page.getByText(visibleName,{exact:true})});
+          try {
+            await page.getByPlaceholder("Pesquisar por nome, e-mail ou identificador").fill(visibleName);
+            await row.waitFor({state:"visible"});
+            expect(await row.count()).toBe(1);
+            await row.getByRole("button",{name:"Alterar perfil",exact:true}).click();
+          } catch(error) {
+            console.error("V8.2 row diagnostics",JSON.stringify({path:new URL(page.url()).pathname,apiTargetCount:scopedRows.filter(row=>row.user.id===agent.id).length,visibleMatches:await row.count(),httpStatuses:httpStatuses.slice(-30)}));
+            throw error;
+          }
+          const dialog=page.getByRole("dialog");await dialog.waitFor();
+          expect(await dialog.getByRole("combobox",{name:"Novo perfil",exact:true}).count()).toBe(1);
+          expect(await dialog.getByRole("combobox",{name:"Organização",exact:true}).count()).toBe(1);
+          const before=await assignments(agent.id);let attempts=0;
+          await page.route("**/api/trpc/access.assignRole*",async(route:any)=>{
+            attempts++;const url=new URL(route.request().url());
+            const body=route.request().postDataJSON();
+            const payload=url.searchParams.has("batch")?body?.["0"]?.json:body?.json;
+            expect(payload?.userId).toBe(agent.id);
+            const error={error:{json:{message:"Synthetic concurrent conflict",code:-32009,data:{code:"CONFLICT",httpStatus:409,path:"access.assignRole"}}}};
+            await route.fulfill({status:409,contentType:"application/json",body:JSON.stringify(url.searchParams.has("batch")?[error]:error)});
+          });
+          const submit=dialog.getByRole("button",{name:"Substituir perfil",exact:true});
+          await submit.click();
+          await dialog.getByText("Operação concorrente.",{exact:false}).waitFor();
+          expect(await submit.isDisabled()).toBe(true);
+          await new Promise(resolve=>setTimeout(resolve,1200));expect(attempts).toBe(1);
+          await dialog.getByRole("button",{name:"Atualizar e fechar",exact:true}).click();
+          await dialog.waitFor({state:"hidden"});expect(await assignments(agent.id)).toEqual(before);
+          console.log("V8 browser: real login + admin data + synthetic 409 + no retry + unchanged MySQL");
+        } finally { await context.close(); }
+      } finally { await browser.close(); }
     }
     await assignUserRole({ ...scope, roleId: replacement.id });
     // Simulated reconnect with the previously cached browser cookie.

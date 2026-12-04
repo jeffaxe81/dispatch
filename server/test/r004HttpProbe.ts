@@ -1,5 +1,9 @@
 // Test-only HTTP/tRPC process. Never import this entrypoint from the application.
 import express from "express";
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { TRPCError } from "@trpc/server";
 import { createPool, type RowDataPacket } from "mysql2";
@@ -102,7 +106,17 @@ async function main() {
       createExpressMiddleware({ router: rootRouter, createContext,
         onError() { /* do not log credentials or response payloads */ },
       }));
-    const server = app.listen(0, "127.0.0.1", () => {
+    const browserDist = process.env.AXE_V8_BROWSER_DIST;
+    if (browserDist) {
+      app.use(express.static(browserDist));
+      app.get(["/", "/login", "/administracao/usuarios"], (_req,res) => res.sendFile(join(browserDist,"index.html")));
+    }
+    const tlsDirectory = process.env.AXE_V8_TLS_DIR;
+    const server = tlsDirectory ? createHttpsServer({
+      key: readFileSync(join(tlsDirectory, "key.pem")),
+      cert: readFileSync(join(tlsDirectory, "cert.pem")),
+    }, app) : createHttpServer(app);
+    server.listen(0, "127.0.0.1", () => {
       const address = server.address();
       if (!address || typeof address === "string") process.exit(1);
       process.send?.({ type: "ready", port: address.port, pid: process.pid });

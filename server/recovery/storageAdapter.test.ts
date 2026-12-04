@@ -55,6 +55,15 @@ describe("ForgeRecoveryStorageAdapter", () => {
     expect(await readFile(destination, "utf8")).toBe("synthetic evidence");
   });
 
+  it("normalizes a root URL and trailing slash without changing the API prefix", async () => {
+    for (const [apiUrl, expected] of [["http://127.0.0.1:1234", "/v1/storage/presign/get"], ["https://forge.example.test/api/", "/api/v1/storage/presign/get"]]) {
+      const mock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({url:"https://signed.test/source"}))).mockResolvedValueOnce(new Response("synthetic"));
+      const adapter = new ForgeRecoveryStorageAdapter({apiUrl, apiKey:"synthetic", targetPrefix:"", fetchImpl:mock as typeof fetch});
+      await adapter.download("evidence/a.jpg", join(root,"normalized.jpg"));
+      expect((mock.mock.calls[0][0] as URL).pathname).toBe(expected);
+    }
+  });
+
   it("allows a source-only adapter without a target prefix", async () => {
     const fetchImpl = vi
       .fn()
