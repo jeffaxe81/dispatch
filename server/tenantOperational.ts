@@ -32,7 +32,7 @@ export function parseTenantHeader(req: HeaderRequest) {
   }
   const value = raw;
   if (value === undefined) return null;
-  if (!/^[1-9]\d*$/.test(value)) throw new TRPCError({ code: "BAD_REQUEST", message: "Identificador da empresa ativa é inválido." });
+  if (value.length > 16 || !/^[1-9]\d*$/.test(value)) throw new TRPCError({ code: "BAD_REQUEST", message: "Identificador da empresa ativa é inválido." });
   const tenantId = Number(value);
   if (!Number.isSafeInteger(tenantId) || tenantId <= 0) throw new TRPCError({ code: "BAD_REQUEST", message: "Identificador da empresa ativa é inválido." });
   return tenantId;
