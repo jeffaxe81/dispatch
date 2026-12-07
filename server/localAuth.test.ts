@@ -22,6 +22,16 @@ describe("autenticação local", () => {
     await expect(verifyLocalPassword("senha-incorreta", hash)).resolves.toBe(false);
   });
 
+  it("rejeita senhas fora dos limites e hashes não canônicos", async () => {
+    const password = "senha-local-segura";
+    const hash = await hashLocalPassword(password);
+    await expect(verifyLocalPassword("x".repeat(257), hash)).resolves.toBe(false);
+    await expect(verifyLocalPassword("curta", hash)).resolves.toBe(false);
+    await expect(verifyLocalPassword(password, hash + "$extra")).resolves.toBe(false);
+    await expect(verifyLocalPassword(password, hash + "=")).resolves.toBe(false);
+    await expect(verifyLocalPassword(password, "scrypt$salt$AA")).resolves.toBe(false);
+  });
+
   it("bloqueia temporariamente após cinco falhas consecutivas", () => {
     const now = new Date("2026-08-25T12:00:00.000Z");
     expect(nextLoginFailure(3, now)).toEqual({ failedLoginAttempts: 4, lockedUntil: null });
