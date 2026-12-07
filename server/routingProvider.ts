@@ -50,8 +50,7 @@ function isLineStringCoordinates(value: unknown): value is [number, number][] {
     && value.every(item =>
       Array.isArray(item)
       && item.length >= 2
-      && Number.isFinite(item[0])
-      && Number.isFinite(item[1]),
+      && isValidGeoPoint({ longitude: item[0], latitude: item[1] }),
     );
 }
 
@@ -80,33 +79,42 @@ export class OsrmRouteProvider implements RouteProvider {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
 
-    let response: Response;
+    let payload: OsrmResponse | null;
     try {
-      response = await this.fetchImpl(url, {
+      const response = await this.fetchImpl(url, {
         method: "GET",
         headers: { accept: "application/json" },
         signal: controller.signal,
       });
+      if (!response.ok) {
+        throw new RouteProviderError(`Motor de rotas respondeu HTTP ${response.status}.`, "UNAVAILABLE");
+      }
+      try {
+        payload = await response.json() as OsrmResponse | null;
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+        throw new RouteProviderError("Resposta inválida do motor de rotas.", "INVALID_RESPONSE");
+      }
     } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") {
+      if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
         throw new RouteProviderError("Tempo limite excedido ao calcular rota.", "TIMEOUT");
       }
+      if (error instanceof RouteProviderError) throw error;
       throw new RouteProviderError("Motor de rotas indisponível.", "UNAVAILABLE");
     } finally {
       clearTimeout(timeout);
     }
 
-    if (!response.ok) {
-      throw new RouteProviderError(`Motor de rotas respondeu HTTP ${response.status}.`, "UNAVAILABLE");
-    }
-
-    const payload = await response.json() as OsrmResponse;
-    const route = payload.routes?.[0];
+    const route = Array.isArray(payload?.routes) ? payload.routes[0] : undefined;
     if (
-      payload.code !== "Ok"
+      payload?.code !== "Ok"
       || !route
+      || typeof route.distance !== "number"
       || !Number.isFinite(route.distance)
+      || route.distance < 0
+      || typeof route.duration !== "number"
       || !Number.isFinite(route.duration)
+      || route.duration < 0
       || route.geometry?.type !== "LineString"
       || !isLineStringCoordinates(route.geometry.coordinates)
     ) {
@@ -114,8 +122,8 @@ export class OsrmRouteProvider implements RouteProvider {
     }
 
     return {
-      distanceMeters: route.distance!,
-      durationSeconds: route.duration!,
+      distanceMeters: route.distance,
+      durationSeconds: route.duration,
       geometry: {
         type: "LineString",
         coordinates: route.geometry.coordinates,

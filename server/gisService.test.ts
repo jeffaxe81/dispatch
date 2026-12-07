@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { RouteProvider } from "@shared/gis";
+import { haversineDistanceMeters, type RouteProvider } from "@shared/gis";
 import { rankTeamCandidates } from "./gisService";
 
 describe("rankTeamCandidates", () => {
@@ -51,4 +51,11 @@ describe("rankTeamCandidates", () => {
     expect(result[0].routeError).toBe("offline");
     expect(result[0].straightLineDistanceMeters).toBeGreaterThan(0);
   });
+});
+
+it("calcula distância finita entre posições antipodais", () => {
+  const latitude = -43.85890652557319;
+  expect(
+    haversineDistanceMeters({ latitude, longitude: 0 }, { latitude: -latitude, longitude: 180 })
+  ).toBeCloseTo(Math.PI * 6_371_000);
 });

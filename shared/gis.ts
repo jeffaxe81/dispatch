@@ -51,5 +51,7 @@ export function haversineDistanceMeters(origin: GeoPoint, destination: GeoPoint)
   const a = Math.sin(deltaLat / 2) ** 2
     + Math.cos(lat1) * Math.cos(lat2) * Math.sin(deltaLon / 2) ** 2;
 
-  return 2 * earthRadiusMeters * Math.asin(Math.sqrt(a));
+  // Floating-point arithmetic can push nearly antipodal points just above 1.
+  const bounded = Math.max(0, Math.min(1, a));
+  return 2 * earthRadiusMeters * Math.asin(Math.sqrt(bounded));
 }
