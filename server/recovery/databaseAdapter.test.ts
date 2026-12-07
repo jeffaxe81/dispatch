@@ -419,6 +419,15 @@ describe("MysqlCliRecoveryAdapter", () => {
     }
   );
 
+  it("closes the connection when a recovery read returns a non-row result", async () => {
+    const connection = new FakeConnection();
+    connection.query = async () => [null as unknown as QueryResult];
+    const { adapter } = createAdapter(successfulSpawn(), connection);
+
+    await expect(adapter.isEmpty()).rejects.toThrow("did not return rows");
+    expect(connection.lifecycle).toEqual(["end"]);
+  });
+
   it("caps and sanitizes a failed child process error", async () => {
     const spawnProcess = vi.fn(() => {
       const child = new FakeChild();

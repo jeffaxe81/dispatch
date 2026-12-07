@@ -21,6 +21,17 @@ const CRITICAL_TABLES = [
 ] as const;
 
 type QueryRow = Record<string, unknown>;
+type ReadQuery = (connection: Connection) => Promise<[unknown, unknown]>;
+
+const CRITICAL_TABLE_READS = {
+  users: connection => connection.query("SELECT COUNT(*) AS count FROM users"),
+  user_profiles: connection => connection.query("SELECT COUNT(*) AS count FROM user_profiles"),
+  teams: connection => connection.query("SELECT COUNT(*) AS count FROM teams"),
+  incidents: connection => connection.query("SELECT COUNT(*) AS count FROM incidents"),
+  incident_assignments: connection => connection.query("SELECT COUNT(*) AS count FROM incident_assignments"),
+  incident_evidence: connection => connection.query("SELECT COUNT(*) AS count FROM incident_evidence"),
+  audit_logs: connection => connection.query("SELECT COUNT(*) AS count FROM audit_logs"),
+} satisfies Record<(typeof CRITICAL_TABLES)[number], ReadQuery>;
 
 export interface MysqlCliRecoveryAdapterOptions {
   databaseUrl: string;
@@ -129,8 +140,10 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
   }
 
   async isEmpty(): Promise<boolean> {
-    const count = await this.queryCount(
-      "SELECT COUNT(*) AS count FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'"
+    const count = await this.queryCount(connection =>
+      connection.query(
+        "SELECT COUNT(*) AS count FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'"
+      )
     );
     return count === 0;
   }
@@ -138,9 +151,7 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
   async countCriticalTables(): Promise<Record<string, number>> {
     const counts: Record<string, number> = {};
     for (const table of CRITICAL_TABLES) {
-      counts[table] = await this.queryCount(
-        `SELECT COUNT(*) AS count FROM ${table}`
-      );
+      counts[table] = await this.queryCount(CRITICAL_TABLE_READS[table]);
     }
     return counts;
   }
@@ -148,12 +159,14 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
   async listStorageReferences(): Promise<StorageReference[]> {
     return this.withConnection(async connection => {
       const evidence = await this.queryRows(
-        connection,
-        "SELECT id, storage_key, file_name, content_type, byte_size FROM incident_evidence"
+        connection.query(
+          "SELECT id, storage_key, file_name, content_type, byte_size FROM incident_evidence"
+        )
       );
       const profiles = await this.queryRows(
-        connection,
-        "SELECT id, avatar_storage_key, avatar_content_type FROM user_profiles WHERE avatar_storage_key IS NOT NULL"
+        connection.query(
+          "SELECT id, avatar_storage_key, avatar_content_type FROM user_profiles WHERE avatar_storage_key IS NOT NULL"
+        )
       );
       return [
         ...evidence.map(row => ({
@@ -209,14 +222,20 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
   async verifyInvariants(): Promise<Record<string, number>> {
     const [orphanEvidence, orphanAssignments, brokenProfileUserLinks] =
       await Promise.all([
-        this.queryCount(
-          "SELECT COUNT(*) AS count FROM incident_evidence AS evidence LEFT JOIN incidents AS incident ON incident.id = evidence.incident_id WHERE incident.id IS NULL"
+        this.queryCount(connection =>
+          connection.query(
+            "SELECT COUNT(*) AS count FROM incident_evidence AS evidence LEFT JOIN incidents AS incident ON incident.id = evidence.incident_id WHERE incident.id IS NULL"
+          )
         ),
-        this.queryCount(
-          "SELECT COUNT(*) AS count FROM incident_assignments AS assignment LEFT JOIN incidents AS incident ON incident.id = assignment.incident_id WHERE incident.id IS NULL"
+        this.queryCount(connection =>
+          connection.query(
+            "SELECT COUNT(*) AS count FROM incident_assignments AS assignment LEFT JOIN incidents AS incident ON incident.id = assignment.incident_id WHERE incident.id IS NULL"
+          )
         ),
-        this.queryCount(
-          "SELECT COUNT(*) AS count FROM user_profiles AS profile LEFT JOIN users AS user ON user.id = profile.user_id WHERE user.id IS NULL"
+        this.queryCount(connection =>
+          connection.query(
+            "SELECT COUNT(*) AS count FROM user_profiles AS profile LEFT JOIN users AS user ON user.id = profile.user_id WHERE user.id IS NULL"
+          )
         ),
       ]);
     return { orphanEvidence, orphanAssignments, brokenProfileUserLinks };
@@ -290,29 +309,15 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
     return decodeURIComponent(this.url.pathname.replace(/^\//, ""));
   }
 
-  private async queryCount(sql: string): Promise<number> {
+  private async queryCount(read: ReadQuery): Promise<number> {
     return this.withConnection(async connection => {
-      const rows = await this.queryRows(connection, sql);
+      const rows = await this.queryRows(read(connection));
       return this.requiredNumber(rows[0] ?? {}, "count");
     });
   }
 
-  private async queryRows(
-    connection: Connection,
-    sql: string
-  ): Promise<QueryRow[]> {
-    // Recovery reads are restricted to the fixed statements defined by this adapter.
-    const allowed = new Set([
-      "SELECT COUNT(*) AS count FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
-      ...CRITICAL_TABLES.map(table => `SELECT COUNT(*) AS count FROM ${table}`),
-      "SELECT id, storage_key, file_name, content_type, byte_size FROM incident_evidence",
-      "SELECT id, avatar_storage_key, avatar_content_type FROM user_profiles WHERE avatar_storage_key IS NOT NULL",
-      "SELECT COUNT(*) AS count FROM incident_evidence AS evidence LEFT JOIN incidents AS incident ON incident.id = evidence.incident_id WHERE incident.id IS NULL",
-      "SELECT COUNT(*) AS count FROM incident_assignments AS assignment LEFT JOIN incidents AS incident ON incident.id = assignment.incident_id WHERE incident.id IS NULL",
-      "SELECT COUNT(*) AS count FROM user_profiles AS profile LEFT JOIN users AS user ON user.id = profile.user_id WHERE user.id IS NULL",
-    ]);
-    if (!allowed.has(sql)) throw new Error("Unsupported recovery query");
-    const [rows] = await connection.query(sql);
+  private async queryRows(result: Promise<[unknown, unknown]>): Promise<QueryRow[]> {
+    const [rows] = await result;
     if (!Array.isArray(rows)) {
       throw new Error("database query did not return rows");
     }
