@@ -399,6 +399,26 @@ describe("MysqlCliRecoveryAdapter", () => {
     );
   });
 
+  it.each([["0", true], ["42", false]] as const)(
+    "accepts the MySQL count %s returned as a string",
+    async (count, expected) => {
+      const connection = new FakeConnection([[{ count }]]);
+      const { adapter } = createAdapter(successfulSpawn(), connection);
+      await expect(adapter.isEmpty()).resolves.toBe(expected);
+      expect(connection.lifecycle).toEqual(["end"]);
+    }
+  );
+
+  it.each(["", " 0", "0\n", "1e2", "-1", "1.5", "9007199254740992"])(
+    "rejects an invalid or unsafe MySQL count %j",
+    async count => {
+      const connection = new FakeConnection([[{ count }]]);
+      const { adapter } = createAdapter(successfulSpawn(), connection);
+      await expect(adapter.isEmpty()).rejects.toThrow("invalid count");
+      expect(connection.lifecycle).toEqual(["end"]);
+    }
+  );
+
   it("caps and sanitizes a failed child process error", async () => {
     const spawnProcess = vi.fn(() => {
       const child = new FakeChild();

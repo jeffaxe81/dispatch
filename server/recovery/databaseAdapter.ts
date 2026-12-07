@@ -332,7 +332,9 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
 
   private requiredNumber(row: QueryRow, field: string): number {
     const raw = row[field];
-    const value = typeof raw === "number" || (typeof raw === "string" && /^\\d+$/.test(raw)) ? Number(raw) : NaN;
+    const isDecimal =
+      typeof raw === "string" && raw.length > 0 && !/[^0-9]/.test(raw);
+    const value = typeof raw === "number" || isDecimal ? Number(raw) : NaN;
     if (!Number.isSafeInteger(value) || value < 0) {
       throw new Error(`database query returned an invalid ${field}`);
     }
