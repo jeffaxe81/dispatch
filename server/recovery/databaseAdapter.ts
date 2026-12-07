@@ -292,6 +292,17 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
     connection: Connection,
     sql: string
   ): Promise<QueryRow[]> {
+    // Recovery reads are restricted to the fixed statements defined by this adapter.
+    const allowed = new Set([
+      "SELECT COUNT(*) AS count FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
+      ...CRITICAL_TABLES.map(table => `SELECT COUNT(*) AS count FROM ${table}`),
+      "SELECT id, storage_key, file_name, content_type, byte_size FROM incident_evidence",
+      "SELECT id, avatar_storage_key, avatar_content_type FROM user_profiles WHERE avatar_storage_key IS NOT NULL",
+      "SELECT COUNT(*) AS count FROM incident_evidence AS evidence LEFT JOIN incidents AS incident ON incident.id = evidence.incident_id WHERE incident.id IS NULL",
+      "SELECT COUNT(*) AS count FROM incident_assignments AS assignment LEFT JOIN incidents AS incident ON incident.id = assignment.incident_id WHERE incident.id IS NULL",
+      "SELECT COUNT(*) AS count FROM user_profiles AS profile LEFT JOIN users AS user ON user.id = profile.user_id WHERE user.id IS NULL",
+    ]);
+    if (!allowed.has(sql)) throw new Error("Unsupported recovery query");
     const [rows] = await connection.query(sql);
     if (!Array.isArray(rows)) {
       throw new Error("database query did not return rows");
