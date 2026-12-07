@@ -273,7 +273,7 @@ async function decryptFileHandle(
 
   const iv = header.subarray(MAGIC.byteLength);
   const ciphertextByteSize = sourceSize - MINIMUM_ENCRYPTED_BYTE_SIZE;
-  const decipher = createDecipheriv("aes-256-gcm", key, iv);
+  const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: AUTH_TAG_BYTE_SIZE });
   decipher.setAuthTag(authTag);
   const plaintextHash = createHash("sha256");
   const plaintextSize = { value: 0 };
