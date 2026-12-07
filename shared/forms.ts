@@ -198,7 +198,9 @@ function validateAnswerValue(field: Exclude<FormFieldDefinition, { type: "sectio
     case "single_choice":
       return typeof value === "string" && field.options.some(option => option.value === value);
     case "multiple_choice": {
-      if (!Array.isArray(value) || !value.every(item => typeof item === "string" && field.options.some(option => option.value === item))) return false;
+      if (!Array.isArray(value) || value.length > field.options.length) return false;
+      const allowedValues = new Set(field.options.map(option => option.value));
+      if (!value.every(item => typeof item === "string" && allowedValues.has(item))) return false;
       const unique = new Set(value);
       if (unique.size !== value.length) return false;
       if (field.minSelections !== undefined && value.length < field.minSelections) return false;
@@ -237,7 +239,7 @@ export function validateFormAnswers(schemaInput: unknown, answersInput: unknown,
   });
 
   answerFields.forEach(field => {
-    const value = answers[field.key];
+    const value = Object.hasOwn(answers, field.key) ? answers[field.key] : undefined;
     if (isBlank(value)) {
       if (field.required || (field.requiredOnStatuses?.length && context.incidentStatus === undefined)) {
         issues.push(issue([field.key], context.incidentStatus === undefined && field.requiredOnStatuses?.length
