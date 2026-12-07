@@ -76,4 +76,37 @@ jobs:
           except (OSError, ValueError, TypeError, AttributeError):
               print("Report unavailable or unreadable; investigate scanner execution.")
           PY
+          python3 - "$SCANNER" "$out/findings.json" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          scanner, path = sys.argv[1:]
+          def token(value):
+              value = str(value)
+              return value if len(value) <= 200 and re.fullmatch(r"[A-Za-z0-9_.:/-]+", value) else "[redacted]"
+          def location(value):
+              value = str(value).removeprefix("/repo/").removeprefix("./").lstrip("/")
+              return token(value) if value and not any(p == ".." for p in value.split("/")) else "[redacted]"
+          def emit(rule, file, line):
+              print("Finding:", token(rule), location(file), line if type(line) is int and line > 0 else 0)
+          try:
+              data = json.loads(Path(path).read_text())
+              if scanner == "gitleaks":
+                  print("Finding count:", len(data))
+                  for r in data[:200]:
+                      # Historical secret values, paths and fingerprints are never printed.
+                      print("Secret rule:", token(r.get("RuleID", "")), "commit:", token(r.get("Commit", "")) if re.fullmatch(r"[0-9a-f]{40}", str(r.get("Commit", ""))) else "[unknown]", "line:", int(r.get("StartLine", 0)))
+              elif scanner == "semgrep":
+                  print("Finding count:", len(data.get("results", [])), "scanner errors:", len(data.get("errors", [])))
+                  for r in data.get("results", [])[:200]:
+                      emit(r.get("check_id", ""), r.get("path", ""), r.get("start", {}).get("line", 0))
+              else:
+                  reports = data if isinstance(data, list) else [data]
+                  failures = [r for report in reports for r in report.get("results", {}).get("failed_checks", [])]
+                  print("Failed checks:", len(failures))
+                  for r in failures[:200]:
+                      lines = r.get("file_line_range") or [0]
+                      emit(r.get("check_id", ""), r.get("file_path", ""), lines[0])
+          except (OSError, ValueError, TypeError, AttributeError, KeyError):
+              print("Report unavailable or malformed; no finding detail emitted.")
+          PY
           exit "$rc"
