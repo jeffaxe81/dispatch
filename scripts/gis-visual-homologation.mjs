@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, writeFile, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 
 const HOST = "127.0.0.1";
@@ -89,11 +89,17 @@ function assertDom(dom, label) {
 
 async function capture(chrome, name, width, height) {
   const screenshot = resolve(outputDir, `${name}.png`);
+  await rm(screenshot, { force: true });
   runChrome(chrome, [
     ...chromeArgs(width, height).slice(0, -1),
     `--screenshot=${screenshot}`,
     URL,
   ]);
+
+  const screenshotInfo = await stat(screenshot);
+  if (!screenshotInfo.isFile() || screenshotInfo.size === 0) {
+    throw new Error(`${name}: captura de tela ausente ou vazia`);
+  }
 
   const dom = runChrome(chrome, [
     ...chromeArgs(width, height).slice(0, -1),
@@ -107,6 +113,8 @@ async function capture(chrome, name, width, height) {
 }
 
 await mkdir(outputDir, { recursive: true });
+// Never retain an approval from an earlier execution.
+await rm(resolve(outputDir, "report.json"), { force: true });
 
 const server = spawn(
   "corepack",
