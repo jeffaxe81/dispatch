@@ -43,6 +43,11 @@ export const adminProcedure = t.procedure.use(
       throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
     }
 
+    // Administrative procedures must honor the same QA route allowlist.
+    if (currentHomologationRuntimeEnabled()) {
+      await assertHomologationRouteAccess(ctx.user.id, opts.path);
+    }
+
     return next({
       ctx: {
         ...ctx,
