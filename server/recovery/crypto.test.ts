@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFile,
@@ -102,5 +103,35 @@ describe("recovery artifact encryption", () => {
     );
     await expect(stat(source)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(stat(cipher)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+  it.each([NaN, Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects an invalid plaintext size limit (%s) without publishing a file",
+    async limit => {
+      await writeFile(source, "synthetic evidence");
+      await encryptFile(source, cipher, key);
+      await expect(decryptFile(cipher, restored, key, undefined, limit)).rejects.toThrow(
+        "maximum plaintext size must be a non-negative safe integer"
+      );
+      await expect(stat(restored)).rejects.toMatchObject({ code: "ENOENT" });
+    },
+  );
+
+  it("honors a zero plaintext limit without treating it as absent", async () => {
+    await writeFile(source, "");
+    await encryptFile(source, cipher, key);
+    await expect(decryptFile(cipher, restored, key, undefined, 0)).resolves.toMatchObject({ byteSize: 0 });
+    await writeFile(source, "x");
+    await encryptFile(source, cipher, key);
+    await expect(decryptFile(cipher, restored, key, undefined, 0)).rejects.toThrow(
+      "decrypted artifact exceeds maximum plaintext size"
+    );
+    expect(await readFile(restored, "utf8")).toBe("");
+  });
+
+  it.skipIf(process.platform !== "linux")("rejects a named pipe without blocking artifact reads", async () => {
+    const pipe = join(root, "not-an-artifact");
+    execFileSync("mkfifo", [pipe]);
+    await expect(sha256File(pipe)).rejects.toThrow("artifact must be a regular file");
+    await expect(decryptFile(pipe, restored, key)).rejects.toThrow("invalid encrypted artifact");
   });
 });

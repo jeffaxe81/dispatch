@@ -58,8 +58,12 @@ async function removeOwnedPartial(path: string, owned: boolean): Promise<void> {
 }
 
 export async function sha256File(path: string): Promise<string> {
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const handle = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+  );
   try {
+    if (!(await handle.stat()).isFile()) throw new Error("artifact must be a regular file");
     return await sha256FileHandle(handle);
   } finally {
     await handle.close();
@@ -183,9 +187,15 @@ export async function decryptFile(
   maximumPlaintextByteSize?: number
 ): Promise<{ plaintextSha256: string; byteSize: number }> {
   validateKey(key);
+  if (
+    maximumPlaintextByteSize !== undefined &&
+    (!Number.isSafeInteger(maximumPlaintextByteSize) || maximumPlaintextByteSize < 0)
+  ) {
+    throw new Error("maximum plaintext size must be a non-negative safe integer");
+  }
   const sourceHandle = await open(
     source,
-    constants.O_RDONLY | constants.O_NOFOLLOW
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
   );
   try {
     const sourceStat = await sourceHandle.stat();
