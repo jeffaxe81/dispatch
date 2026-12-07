@@ -57,6 +57,13 @@ describe("AXED-F019 — visões locais de Kanban isoladas por usuário e tenant"
     db.setItem(key, JSON.stringify([view, { ...view, priority: "invalid" }]));
     expect(loadUserTenantKanbanViews(db, 10, 20)).toEqual([view]);
   });
+  it("recupera dez visões distintas mesmo com itens inválidos ou duplicados no início", () => {
+    const db = storage();
+    const valid = Array.from({ length: 10 }, (_, index) => ({ ...view, name: "Filtro " + index }));
+    db.setItem(kanbanViewsStorageKey(10, 20), JSON.stringify([null, valid[0], ...valid, view]));
+    expect(loadUserTenantKanbanViews(db, 10, 20)).toEqual(valid);
+  });
+
   it("limita dez visões por bucket e não troca usuário quando o limite é atingido", () => {
     const db = storage();
     for (let i = 0; i < 10; i++) saveUserTenantKanbanView(db, 10, 20, { ...view, name: "Filtro " + i });

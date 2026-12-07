@@ -60,7 +60,14 @@ export function loadUserTenantKanbanViews(
     if (!raw || raw.length > 50_000) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.slice(0, MAX_VIEWS).map(sanitizeKanbanView).filter((v): v is SavedKanbanView => v !== null);
+    const views = new Map<string, SavedKanbanView>();
+    for (const item of parsed) {
+      const view = sanitizeKanbanView(item);
+      if (!view || views.has(view.name)) continue;
+      views.set(view.name, view);
+      if (views.size === MAX_VIEWS) break;
+    }
+    return [...views.values()];
   } catch {
     return [];
   }

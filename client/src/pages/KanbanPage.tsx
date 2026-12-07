@@ -7,7 +7,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useAuth } from "@/_core/hooks/useAuth";
 import { useRefreshSettings } from "@/hooks/useRefreshSettings";
 import { priorityClasses, priorityLabels, statusLabels } from "@/lib/operational";
-import { formatIncidentAge, formatStageAge, prepareKanbanRows, type KanbanSortOrder } from "@/lib/kanbanQueue";
+import { formatIncidentAge, formatStageAge, type KanbanSortOrder } from "@/lib/kanbanQueue";
 import { deleteUserTenantKanbanView, loadUserTenantKanbanViews, saveUserTenantKanbanView, type SavedKanbanView } from "@/lib/kanbanSavedViews";
 import { trpc } from "@/lib/trpc";
 import { GripVertical } from "lucide-react";
@@ -66,11 +66,9 @@ function KanbanColumn({
   }, { refetchInterval: interval, enabled: !disabled, retry: false });
   const total = list.data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / COLUMN_PAGE_SIZE));
-  const cards = prepareKanbanRows(list.data?.rows ?? [], {
-    priority: filters.priority,
-    query: filters.search,
-    sort: filters.sortOrder,
-  });
+  // The API has already searched and ordered the complete result set before pagination.
+  // A second client filter hides valid matches (for example, address-only results).
+  const cards = list.data?.rows ?? [];
   const stageSummary = list.data?.stageSummary;
   const isBottleneck = stageSummary?.averageMinutes !== null &&
     stageSummary?.averageMinutes !== undefined && stageSummary.averageMinutes > bottleneckThresholdMinutes;
@@ -171,7 +169,7 @@ function KanbanContent() {
   const [bottleneckThresholdMinutes, setBottleneckThresholdMinutes] = useState(120);
   const [savedViews, setSavedViews] = useState<SavedKanbanView[]>([]);
   const [viewName, setViewName] = useState("");
-  const [selectedView, setSelectedView] = useState("nenhuma");
+  const [selectedView, setSelectedView] = useState<string | null>(null);
   const [viewMessage, setViewMessage] = useState("");
   const utils = trpc.useUtils();
   const refresh = useRefreshSettings();
@@ -181,11 +179,17 @@ function KanbanContent() {
   useEffect(() => {
     if (!user?.id || !activeOrganizationId) {
       setSavedViews([]);
-      setSelectedView("nenhuma");
+      setSelectedView(null);
+      setViewMessage("");
       return;
     }
-    setSavedViews(loadUserTenantKanbanViews(window.localStorage, user.id, activeOrganizationId));
-    setSelectedView("nenhuma");
+    try {
+      setSavedViews(loadUserTenantKanbanViews(window.localStorage, user.id, activeOrganizationId));
+    } catch {
+      setSavedViews([]);
+    }
+    setSelectedView(null);
+    setViewMessage("");
   }, [user?.id, activeOrganizationId]);
   const openedBefore = openedThrough ? new Date(Date.parse(openedThrough + "T00:00:00.000Z") + 86_400_000) : undefined;
   const dateRangeInvalid = Boolean(openedFrom && openedThrough && openedFrom > openedThrough);
@@ -195,9 +199,8 @@ function KanbanContent() {
     openedFrom: openedFrom ? new Date(openedFrom + "T00:00:00.000Z") : undefined,
     openedBefore,
   };
-  // Remount each column when the server-side filters change, resetting its
-  // page independently to 1. Changing the client-side sort does not reset pages.
-  const filtersKey = [priority, search, teamFilter, openedFrom, openedThrough].join("|");
+  // Every criterion is applied server-side, before paging; reset on a different query.
+  const filtersKey = JSON.stringify([priority, search.trim(), sortOrder, teamFilter, openedFrom, openedThrough]);
   const saveCurrentView = () => {
     if (!user?.id || !activeOrganizationId) return;
     try {
@@ -211,7 +214,8 @@ function KanbanContent() {
       setViewMessage(err instanceof Error ? err.message : "Não foi possível salvar a visão.");
     }
   };
-  const restoreView = (name: string) => {
+  const restoreView = (option: string) => {
+    const name = option.startsWith("saved:") ? option.slice("saved:".length) : null;
     setSelectedView(name);
     const view = savedViews.find(entry => entry.name === name);
     if (!view) return;
@@ -224,10 +228,10 @@ function KanbanContent() {
     setViewMessage("Visão aplicada; o servidor continuará validando permissões e escopo.");
   };
   const deleteCurrentView = () => {
-    if (!user?.id || !activeOrganizationId || selectedView === "nenhuma") return;
+    if (!user?.id || !activeOrganizationId || selectedView === null) return;
     try {
       setSavedViews(deleteUserTenantKanbanView(window.localStorage, user.id, activeOrganizationId, selectedView));
-      setSelectedView("nenhuma");
+      setSelectedView(null);
       setViewMessage("Visão excluída deste dispositivo.");
     } catch {
       setViewMessage("Não foi possível excluir a visão.");
@@ -273,14 +277,14 @@ function KanbanContent() {
             <SelectContent><SelectItem value="todas">Todas</SelectItem><SelectItem value="critica">Crítica</SelectItem><SelectItem value="alta">Alta</SelectItem><SelectItem value="media">Média</SelectItem><SelectItem value="baixa">Baixa</SelectItem></SelectContent>
           </Select>
         </div>
-        <label className="min-w-48 flex-1 text-xs font-medium text-slate-700">Buscar por código ou categoria
-          <input aria-label="Buscar ocorrências no Kanban" maxLength={120} value={search} onChange={event => setSearch(event.target.value)} placeholder="Código ou categoria" className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-3 text-sm font-normal text-slate-900 outline-offset-2" />
+        <label className="min-w-48 flex-1 text-xs font-medium text-slate-700">Buscar por código, categoria ou endereço
+          <input aria-label="Buscar ocorrências no Kanban" maxLength={120} value={search} onChange={event => setSearch(event.target.value)} placeholder="Código, categoria ou endereço" className="mt-1 h-9 w-full rounded-md border border-slate-300 bg-white px-3 text-sm font-normal text-slate-900 outline-offset-2" />
         </label>
         <div className="min-w-48">
           <p className="mb-1 text-xs font-medium text-slate-700">Ordenar cartões</p>
           <Select value={sortOrder} onValueChange={value => setSortOrder(value as KanbanSortOrder)}>
             <SelectTrigger aria-label="Ordenar ocorrências no Kanban" className="h-9"><SelectValue /></SelectTrigger>
-            <SelectContent><SelectItem value="priority">Maior prioridade nesta página</SelectItem><SelectItem value="oldest">Mais antigas nesta página</SelectItem><SelectItem value="newest">Mais recentes nesta página</SelectItem><SelectItem value="stage-oldest">Mais tempo na etapa nesta página</SelectItem></SelectContent>
+            <SelectContent><SelectItem value="priority">Maior prioridade</SelectItem><SelectItem value="oldest">Mais antigas</SelectItem><SelectItem value="newest">Mais recentes</SelectItem><SelectItem value="stage-oldest">Mais tempo na etapa</SelectItem></SelectContent>
           </Select>
         </div>
         <label className="min-w-40 text-xs font-medium text-slate-700">Limite de gargalo (min)
@@ -317,21 +321,21 @@ function KanbanContent() {
         <Button variant="outline" size="sm" disabled={!user?.id || !activeOrganizationId || viewName.trim().length < 2} onClick={saveCurrentView}>Salvar visão</Button>
         <div className="min-w-52">
           <p className="mb-1 text-xs font-medium text-slate-700">Visões salvas</p>
-          <Select value={selectedView} onValueChange={restoreView}>
+          <Select value={selectedView === null ? "nenhuma" : "saved:" + selectedView} onValueChange={restoreView}>
             <SelectTrigger aria-label="Selecionar visão Kanban" className="h-9"><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="nenhuma">Selecionar visão</SelectItem>
-              {savedViews.map(view => <SelectItem key={view.name} value={view.name}>{view.name}</SelectItem>)}
+              {savedViews.map(view => <SelectItem key={view.name} value={"saved:" + view.name}>{view.name}</SelectItem>)}
             </SelectContent>
           </Select>
         </div>
-        <Button variant="outline" size="sm" disabled={selectedView === "nenhuma" || !user?.id || !activeOrganizationId} onClick={deleteCurrentView}>Excluir visão</Button>
+        <Button variant="outline" size="sm" disabled={selectedView === null || !user?.id || !activeOrganizationId} onClick={deleteCurrentView}>Excluir visão</Button>
         <p className="w-full text-xs text-slate-500">Apenas configurações de filtros são armazenadas neste navegador; nenhuma ocorrência é salva. Visões são separadas por usuário e empresa ativa.</p>
         {viewMessage && <p role="status" className="w-full text-xs text-slate-700">{viewMessage}</p>}
       </div>
       {dateRangeInvalid && <p role="alert" className="text-sm text-rose-700">O fim do período não pode ser anterior ao início.</p>}
       {error && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{error}</p>}
-      <p className="text-xs text-slate-500">Cada contagem representa a etapa inteira conforme os filtros. A ordenação e a média de gargalo consideram apenas cartões carregados em cada página de 20. Tempos de etapa exigem eventos auditados; indisponibilidade não é substituída pela data de abertura.</p>
+      <p className="text-xs text-slate-500">Cada contagem representa a etapa inteira conforme os filtros. A ordenação considera a etapa inteira antes da paginação; a média de gargalo considera as ocorrências com horário auditado. Tempos de etapa exigem eventos auditados; indisponibilidade não é substituída pela data de abertura.</p>
       <div className="overflow-x-auto pb-4">
         <div className="grid min-w-[1500px] grid-cols-7 gap-3">
           {boardColumns.map(status => (
