@@ -17,7 +17,7 @@ function findChrome() {
   ].filter(Boolean);
 
   for (const candidate of candidates) {
-    const check = spawnSync("bash", ["-lc", `command -v ${candidate}`], {
+    const check = spawnSync("bash", ["-c", 'command -v -- "$1"', "axe-gis-chrome", candidate], {
       encoding: "utf8",
     });
     if (check.status === 0) return check.stdout.trim();
