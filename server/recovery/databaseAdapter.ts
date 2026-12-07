@@ -91,10 +91,17 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
       "--",
       this.databaseName(),
     ]);
-    await Promise.all([
-      this.waitForExit(child, "mysqldump"),
-      pipeline(child.stdout, createWriteStream(destination)),
-    ]);
+    child.stdin.end();
+    try {
+      await Promise.all([
+        this.waitForExit(child, "mysqldump"),
+        pipeline(child.stdout, createWriteStream(destination)),
+      ]);
+    } catch (error) {
+      child.stdout.destroy();
+      if (!child.killed) child.kill();
+      throw error;
+    }
   }
 
   async restoreFrom(source: string): Promise<void> {
@@ -108,6 +115,7 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
       "--",
       this.databaseName(),
     ]);
+    child.stdout.resume();
     try {
       await Promise.all([
         this.waitForExit(child, "mysql"),
@@ -221,6 +229,7 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
       stdio: ["pipe", "pipe", "pipe"],
     });
     if (!child.stdin || !child.stdout || !child.stderr) {
+      if (!child.killed) child.kill();
       throw new Error(`${binary} must expose standard streams`);
     }
     return child as typeof child & {
@@ -322,8 +331,9 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
   }
 
   private requiredNumber(row: QueryRow, field: string): number {
-    const value = Number(row[field]);
-    if (!Number.isFinite(value)) {
+    const raw = row[field];
+    const value = typeof raw === "number" || (typeof raw === "string" && /^\\d+$/.test(raw)) ? Number(raw) : NaN;
+    if (!Number.isSafeInteger(value) || value < 0) {
       throw new Error(`database query returned an invalid ${field}`);
     }
     return value;
