@@ -4,8 +4,9 @@
 export type DispatchPosition = {latitude: number; longitude: number};
 
 function parseCoordinate(value: string | number | null | undefined, min: number, max: number) {
-  if (value === null || value === undefined) return null;
-  if (typeof value === "string" && !value.trim()) return null;
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  if (typeof value === "string" && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim()))
+    return null;
   const number = Number(value);
   return Number.isFinite(number) && number >= min && number <= max ? number : null;
 }

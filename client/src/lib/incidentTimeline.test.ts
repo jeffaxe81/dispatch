@@ -32,3 +32,9 @@ describe("AXED-F017 — estados de movimento auditado", () => {
     expect(code).toContain("Transição auditada de situação");
   });
 });
+
+it("não trata propriedades herdadas como estados auditados", () => {
+  expect(describeIncidentStatusTransition({ previousStatus: "constructor", nextStatus: "aceita" })).toBeNull();
+  expect(describeIncidentStatusTransition({ previousStatus: "aceita", nextStatus: "toString" })).toBeNull();
+  expect(describeIncidentStatusTransition({ previousStatus: "aceita", nextStatus: "desconhecido" })).toBeNull();
+});

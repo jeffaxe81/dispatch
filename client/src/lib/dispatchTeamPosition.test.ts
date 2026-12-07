@@ -19,3 +19,9 @@ describe("AXED-F060 — elegibilidade cartográfica para despacho", () => {
     expect(parseDispatchCoordinates("0","0")).toEqual({latitude:0,longitude:0});
   });
 });
+
+it("recusa coordenadas que só viram números por coerção", () => {
+  expect(parseDispatchCoordinates("0x1b", "-48.4")).toBeNull();
+  expect(parseDispatchCoordinates("-27.2", false as unknown as number)).toBeNull();
+  expect(parseDispatchCoordinates(" -27.2 ", "-4.84e1")).toEqual({ latitude: -27.2, longitude: -48.4 });
+});
