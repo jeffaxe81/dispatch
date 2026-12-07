@@ -13,8 +13,9 @@ export function isPublicStorageKey(key: string) {
 
 export function registerStorageProxy(app: Express) {
   app.get("/manus-storage/*", async (req, res) => {
+    res.set("Cache-Control", "no-store");
     const key = (req.params as Record<string, string>)[0]?.replace(/^\/+/, "");
-    if (!key || key.includes("..") || key.includes("\\")) {
+    if (!key || key.includes("..") || key.includes("\\") || /[\u0000-\u001f\u007f]/.test(key)) {
       res.status(400).send("Missing storage key");
       return;
     }
@@ -46,10 +47,9 @@ export function registerStorageProxy(app: Express) {
       }
       const url = await storageGetSignedUrl(key);
 
-      res.set("Cache-Control", "no-store");
       res.redirect(307, url);
-    } catch (err) {
-      console.error("[StorageProxy] failed:", err);
+    } catch {
+      console.error("[StorageProxy] authorization or storage operation failed");
       res.status(403).send("Storage object unavailable");
     }
   });
