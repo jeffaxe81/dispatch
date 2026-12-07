@@ -26,9 +26,13 @@ function findChrome() {
   throw new Error("Chrome/Chromium não encontrado no executor.");
 }
 
-async function waitForServer() {
+async function waitForServer(server, getSpawnError) {
   let lastError;
   for (let attempt = 0; attempt < 80; attempt += 1) {
+    if (getSpawnError()) throw getSpawnError();
+    if (server.exitCode !== null || server.signalCode !== null) {
+      throw new Error("Servidor visual encerrou antes da homologação");
+    }
     try {
       const response = await fetch(URL, { signal: AbortSignal.timeout(2_000) });
       if (response.ok) return;
@@ -136,16 +140,17 @@ const server = spawn(
   },
 );
 
+let spawnError;
+server.on("error", error => { spawnError = error; });
 let serverOutput = "";
-server.stdout.on("data", chunk => {
-  serverOutput += chunk.toString();
-});
-server.stderr.on("data", chunk => {
-  serverOutput += chunk.toString();
-});
+const appendOutput = chunk => {
+  serverOutput = (serverOutput + chunk.toString()).slice(-65_536);
+};
+server.stdout.on("data", appendOutput);
+server.stderr.on("data", appendOutput);
 
 try {
-  await waitForServer();
+  await waitForServer(server, () => spawnError);
   const chrome = findChrome();
   const results = [
     await capture(chrome, "desktop-1440x900", 1440, 900),
