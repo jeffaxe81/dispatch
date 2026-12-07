@@ -39,12 +39,13 @@ export function parseTenantHeader(req: HeaderRequest) {
 }
 
 export async function listAuthorizedTenants(user: CurrentUser) {
+  if (!user.active) return [];
   const db = await requireDb();
   const snapshot = await getAccessSnapshot(user.id);
   if (managedProfileUnavailable({ role: user.role, openId: user.openId,
     ownerOpenId: ENV.ownerOpenId, hasAssignmentHistory: snapshot.hasAssignmentHistory,
     validAssignmentCount: snapshot.assignments.length })) return [];
-  const globalAccess = user.role === "admin" || user.openId === ENV.ownerOpenId || snapshot.assignments.some(isCanonicalGlobalScope);
+  const globalAccess = user.role === "admin" || (Boolean(ENV.ownerOpenId) && user.openId === ENV.ownerOpenId) || snapshot.assignments.some(isCanonicalGlobalScope);
   if (globalAccess) {
     return db.select({ id: organizations.id, code: organizations.code, name: organizations.name }).from(organizations).where(eq(organizations.active, true)).orderBy(organizations.name);
   }
@@ -54,7 +55,7 @@ export async function listAuthorizedTenants(user: CurrentUser) {
     if (assignment.defaultScope !== "global" && assignment.organizationId) ids.add(assignment.organizationId);
   }
   if (user.teamId) {
-    const team = (await db.select({ organizationId: teams.organizationId }).from(teams).where(eq(teams.id, user.teamId)).limit(1))[0];
+    const team = (await db.select({ organizationId: teams.organizationId }).from(teams).where(and(eq(teams.id, user.teamId), eq(teams.active, true))).limit(1))[0];
     if (team?.organizationId) ids.add(team.organizationId);
   }
   if (!ids.size) return [];
@@ -197,8 +198,8 @@ export async function getDashboardDataForTenant(tenantId: number, teamId?: numbe
   const [activeRows, availableRows, acceptedRows, queueRows] = await Promise.all([
     db.select({ total: count() }).from(incidents).innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id)).where(incidentScope),
     db.select({ total: count() }).from(teams).where(availabilityScope),
-    db.select({ createdAt: incidents.createdAt, acceptedAt: incidents.acceptedAt }).from(incidents).innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id)).where(acceptedScope).limit(250),
-    scopedIncidents.where(incidentScope).orderBy(desc(incidents.createdAt)).limit(24),
+    db.select({ createdAt: incidents.createdAt, acceptedAt: incidents.acceptedAt }).from(incidents).innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id)).where(acceptedScope).orderBy(desc(incidents.acceptedAt), desc(incidents.id)).limit(250),
+    scopedIncidents.where(incidentScope).orderBy(desc(incidents.createdAt), desc(incidents.id)).limit(24),
   ]);
   const averageResponseSeconds = acceptedRows.length ? Math.round(acceptedRows.reduce((total, row) => total + (row.acceptedAt!.getTime() - row.createdAt.getTime()) / 1000, 0) / acceptedRows.length) : null;
   const weight: Record<IncidentPriority, number> = { critica: 4, alta: 3, media: 2, baixa: 1 };
