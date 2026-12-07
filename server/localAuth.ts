@@ -145,8 +145,15 @@ export async function loginWithLocalCredentials(input: { username: string; passw
     }).where(and(eq(users.id, user.id), eq(users.passwordHash, user.passwordHash), eq(users.active, true), or(isNull(users.lockedUntil), lte(users.lockedUntil, now))));
     throw invalidCredentials;
   }
-  await db.update(users).set({ failedLoginAttempts: 0, lockedUntil: null, lastSignedIn: new Date() }).where(eq(users.id, user.id));
-  return user;
+  const now = new Date();
+  await db.update(users).set({ failedLoginAttempts: 0, lockedUntil: null, lastSignedIn: now }).where(and(
+    eq(users.id, user.id), eq(users.passwordHash, user.passwordHash), eq(users.active, true),
+    or(isNull(users.lockedUntil), lte(users.lockedUntil, now)),
+  ));
+  const current = (await db.select().from(users).where(eq(users.id, user.id)).limit(1))[0];
+  if (!current?.active || current.passwordHash !== user.passwordHash ||
+      (current.lockedUntil && current.lockedUntil > new Date())) throw invalidCredentials;
+  return current;
 }
 
 export async function ensureLocalAdministrator() {
