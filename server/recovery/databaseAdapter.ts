@@ -341,7 +341,7 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
 
   private requiredString(row: QueryRow, field: string): string {
     const value = row[field];
-    if (typeof value !== "string") {
+    if (typeof value !== "string" || value.trim().length === 0) {
       throw new Error(`database query returned an invalid ${field}`);
     }
     return value;
