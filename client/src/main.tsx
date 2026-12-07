@@ -1,4 +1,5 @@
 import { trpc } from "@/lib/trpc";
+import { readActiveOrganizationPreference } from "@/lib/browserPreferences";
 import { TenantBoundaryShell } from "@/components/TenantBoundaryShell";
 import { UNAUTHED_ERR_MSG } from '@shared/const';
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -9,7 +10,7 @@ import App from "./App";
 import "./index.css";
 
 const queryClient = new QueryClient();
-export const ACTIVE_ORGANIZATION_STORAGE_KEY = "dispatch.activeOrganizationId";
+export { ACTIVE_ORGANIZATION_STORAGE_KEY } from "@/lib/browserPreferences";
 
 const redirectToLoginIfUnauthorized = (error: unknown) => {
   if (!(error instanceof TRPCClientError)) return;
@@ -44,8 +45,7 @@ const trpcClient = trpc.createClient({
       url: "/api/trpc",
       transformer: superjson,
       headers() {
-        if (typeof window === "undefined") return {};
-        const activeOrganizationId = window.localStorage.getItem(ACTIVE_ORGANIZATION_STORAGE_KEY);
+        const activeOrganizationId = readActiveOrganizationPreference();
         return activeOrganizationId ? { "x-organization-id": activeOrganizationId } : {};
       },
       fetch(input, init) {
