@@ -179,7 +179,7 @@ function isDateTime(value: unknown) {
   return parts !== null && isIsoDate(parts[1]) && !Number.isNaN(Date.parse(value));
 }
 
-function validateText(field: Extract<FormFieldDefinition, { type: "short_text" | "long_text" | "address" }>, value: unknown) {
+export function isValidFormTextAnswer(field: Extract<FormFieldDefinition, { type: "short_text" | "long_text" | "address" }>, value: unknown) {
   if (typeof value !== "string") return false;
   if (field.minLength !== undefined && value.length < field.minLength) return false;
   if (field.maxLength !== undefined && value.length > field.maxLength) return false;
@@ -198,7 +198,7 @@ function validateAnswerValue(field: Exclude<FormFieldDefinition, { type: "sectio
     case "short_text":
     case "long_text":
     case "address":
-      return validateText(field, value);
+      return isValidFormTextAnswer(field, value);
     case "number":
     case "currency":
       return typeof value === "number" && Number.isFinite(value) && (field.min === undefined || value >= field.min) && (field.max === undefined || value <= field.max);

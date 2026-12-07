@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { clearDispatchDataOnLogout, clearSensitiveDispatchStorage } from "./dispatchSensitiveStorage";
+import { clearBrowserDispatchDataOnLogout, clearDispatchDataOnLogout, clearSensitiveDispatchStorage } from "./dispatchSensitiveStorage";
 
 function storage(items: Record<string, string>) {
   const map = new Map(Object.entries(items));
@@ -45,8 +45,32 @@ describe("AXED-F050 — limpeza de dados locais sensíveis", () => {
   });
   it("hook de logout apaga dados em finally e não serializa auth.me no navegador", () => {
     const hook = fs.readFileSync(path.resolve(import.meta.dirname, "../_core/hooks/useAuth.ts"), "utf8");
-    expect(hook).toContain("clearDispatchDataOnLogout(window.localStorage, window.sessionStorage)");
+    expect(hook).toContain("clearBrowserDispatchDataOnLogout(window)");
     expect(hook).not.toContain("JSON.stringify(meQuery.data)");
     expect(hook).toContain('removeItem("axe-dispatch-local-user")');
   });
+});
+
+it("a falha de acesso a um armazenamento não impede a limpeza do outro", () => {
+  const session = storage({ "dispatch.offline.draft": "draft", unrelated: "keep" });
+  const browser = {
+    get localStorage(): Storage { throw new DOMException("Negado", "SecurityError"); },
+    sessionStorage: session as unknown as Storage,
+  };
+  expect(clearBrowserDispatchDataOnLogout(browser)).toEqual({ local: [], session: ["dispatch.offline.draft"] });
+  expect(session.entries()).toEqual(["unrelated"]);
+});
+
+it("uma falha pontual ao enumerar não impede remover as outras entradas", () => {
+  const s = storage({ "dispatch.offline.a": "a", unrelated: "keep", "dispatch.offline.b": "b" });
+  const partial = {
+    get length() { return s.length; },
+    key(index: number) {
+      if (index === 1) throw new DOMException("Negado", "SecurityError");
+      return s.key(index);
+    },
+    removeItem: s.removeItem,
+  };
+  expect(clearSensitiveDispatchStorage(partial)).toEqual(["dispatch.offline.a", "dispatch.offline.b"]);
+  expect(s.entries()).toEqual(["unrelated"]);
 });

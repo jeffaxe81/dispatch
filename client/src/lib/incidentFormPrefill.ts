@@ -1,4 +1,4 @@
-import type { FormAnswers, FormSchemaDefinition } from "@shared/forms";
+import { isValidFormTextAnswer, type FormAnswers, type FormSchemaDefinition } from "@shared/forms";
 
 export type AuthorizedIncidentPrefillSource = {
   code: string;
@@ -17,7 +17,7 @@ export function proposeAuthorizedIncidentFormPrefill(
   authorizedIncident: AuthorizedIncidentPrefillSource | null,
 ): FormAnswers {
   if (!authorizedIncident) return { ...currentAnswers };
-  const proposals: Record<string, string> = {
+  const proposals: Record<string, unknown> = {
     incidentCode: authorizedIncident.code,
     incidentCategory: authorizedIncident.category,
     incidentPriority: authorizedIncident.priority,
@@ -25,14 +25,13 @@ export function proposeAuthorizedIncidentFormPrefill(
   const next = { ...currentAnswers };
   for (const field of definition.fields) {
     if (!("key" in field) || !Object.prototype.hasOwnProperty.call(proposals, field.key)) continue;
-    if (Object.prototype.hasOwnProperty.call(currentAnswers, field.key) &&
-        currentAnswers[field.key] !== "" &&
-        currentAnswers[field.key] !== null &&
-        currentAnswers[field.key] !== undefined) continue;
+    if (Object.prototype.hasOwnProperty.call(currentAnswers, field.key)) {
+      const answer = currentAnswers[field.key];
+      if (answer != null && (typeof answer !== "string" || answer.trim() !== "")) continue;
+    }
     const value = proposals[field.key];
-    if (!value || value.length > 160) continue;
-    if (field.type === "short_text" && (field.minLength === undefined || value.length >= field.minLength) &&
-        (field.maxLength === undefined || value.length <= field.maxLength)) {
+    if (typeof value !== "string" || value.trim() === "" || value.length > 160) continue;
+    if (field.type === "short_text" && isValidFormTextAnswer(field, value)) {
       next[field.key] = value;
     } else if (field.type === "single_choice" && field.options.some(option => option.value === value)) {
       next[field.key] = value;

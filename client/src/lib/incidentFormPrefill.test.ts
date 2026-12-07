@@ -59,3 +59,20 @@ describe("AXED-F028: pré-preenchimento com fonte de ocorrência autorizada", ()
     expect(dock).not.toContain("requesterContact: incidentForPrefill");
   });
 });
+
+it("respeita o padrão do campo antes de preencher o código", () => {
+  const strict: FormSchemaDefinition = { schemaVersion: 1, title: "T", fields: [
+    { id: "s", key: "incidentCode", label: "Código", type: "short_text", required: false, pattern: "^OCO-[0-9]+$" },
+  ] };
+  expect(proposeAuthorizedIncidentFormPrefill(strict, {}, incident)).toEqual({});
+  expect(proposeAuthorizedIncidentFormPrefill(strict, {}, { ...incident, code: "OCO-88" })).toEqual({ incidentCode: "OCO-88" });
+});
+
+it("substitui espaços em branco, que não são uma resposta preenchida", () => {
+  expect(proposeAuthorizedIncidentFormPrefill(schema, { incidentCode: " \t " }, incident)).toMatchObject({ incidentCode: "INC-88" });
+});
+
+it("ignora valores inválidos vindos da ocorrência em vez de copiá-los ao formulário", () => {
+  const malformed = { ...incident, code: 12 as unknown as string, category: "  " };
+  expect(proposeAuthorizedIncidentFormPrefill(schema, {}, malformed)).toEqual({ incidentPriority: "alta" });
+});
