@@ -33,22 +33,47 @@ jobs:
           out=$(mktemp -d)
           trap 'rm -rf -- "$out"' EXIT
           rc=0
+          phase=setup
+          trap 'printf "Scanner: %s; phase: %s; exit: %s\\n" "$SCANNER" "$phase" "$?" >> "$GITHUB_STEP_SUMMARY"' ERR
+          phase=scan
           case "$SCANNER" in
             gitleaks)
-              docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb git --redact=100 --exit-code 1 --log-opts=HEAD /repo > "$out/scan.log" 2>&1 || rc=$?
+              docker run --rm -v "$PWD:/repo:ro" -v "$out:/evidence" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb git --redact=100 --exit-code 1 --report-format json --report-path /evidence/findings.json --log-opts=HEAD /repo > "$out/scan.log" 2>&1 || rc=$?
               ;;
             semgrep|checkov)
+              phase=install
               python3 -m venv "$out/venv"
               source "$out/venv/bin/activate"
               if [[ "$SCANNER" == semgrep ]]; then
                 pip install "semgrep==$SEMGREP_VERSION" > "$out/install.log" 2>&1
-                semgrep scan --config p/default --metrics=off --strict --error --json . > "$out/scan.log" 2>&1 || rc=$?
+                phase=scan
+                semgrep scan --config p/default --metrics=off --strict --error --json --output "$out/findings.json" . > "$out/scan.log" 2>&1 || rc=$?
               else
                 pip install "checkov==$CHECKOV_VERSION" > "$out/install.log" 2>&1
-                env -u BC_API_KEY -u PRISMA_API_KEY checkov -d . --framework dockerfile github_actions terraform kubernetes helm cloudformation --skip-download --compact --output json > "$out/scan.log" 2>&1 || rc=$?
+                phase=scan
+                env -u BC_API_KEY -u PRISMA_API_KEY checkov -d . --framework dockerfile github_actions terraform kubernetes helm cloudformation --skip-download --compact --output json > "$out/findings.json" 2>"$out/scan.log" || rc=$?
               fi
               ;;
             *) exit 2 ;;
           esac
           printf 'Scanner: %s; commit: %s; exit: %s\n' "$SCANNER" "$(git rev-parse HEAD)" "$rc" >> "$GITHUB_STEP_SUMMARY"
+          python3 - "$SCANNER" "$out/findings.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          from pathlib import Path
+          scanner, path = sys.argv[1:]
+          try:
+              data = json.loads(Path(path).read_text())
+              if scanner == "gitleaks" and isinstance(data, list):
+                  print(f"Reported findings: {len(data)}")
+              elif scanner == "semgrep" and isinstance(data, dict):
+                  print(f"Reported findings: {len(data.get('results', []))}; scanner errors: {len(data.get('errors', []))}")
+              elif scanner == "checkov":
+                  reports = data if isinstance(data, list) else [data]
+                  for key in ("passed", "failed", "skipped", "parsing_errors"):
+                      print(f"{key}: {sum(int(r.get('summary', {}).get(key, 0)) for r in reports)}")
+              else:
+                  print("Unrecognized report format")
+          except (OSError, ValueError, TypeError, AttributeError):
+              print("Report unavailable or unreadable; investigate scanner execution.")
+          PY
           exit "$rc"
