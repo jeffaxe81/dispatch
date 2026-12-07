@@ -93,6 +93,10 @@ export async function registerLocalAuthSession(
   identity: LocalSessionIdentity,
   expectedPasswordHash: string,
 ): Promise<void> {
+  if (!Number.isSafeInteger(identity.userId) || identity.userId <= 0 ||
+      !Number.isFinite(identity.expiresAt.getTime()) || identity.expiresAt.getTime() <= Date.now()) {
+    throw new Error("Identidade de sessão inválida.");
+  }
   const hash = hashLocalSessionId(identity.jti);
   if (!expectedPasswordHash || typeof expectedPasswordHash !== "string")
     throw new Error("Credenciais de sessão inválidas.");
@@ -163,6 +167,7 @@ export async function revokeAllLocalAuthSessions(userId: number): Promise<void> 
 
 /** Only expired records may be expunged, never active revocations. */
 export async function purgeExpiredLocalAuthSessions(now = new Date()): Promise<void> {
+  if (!Number.isFinite(now.getTime())) throw new Error("Data de expurgo inválida.");
   const db = await requireSessionDb();
   await db.delete(localAuthSessions).where(lt(localAuthSessions.expiresAt, now));
 }
