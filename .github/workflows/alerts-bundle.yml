@@ -43,6 +43,20 @@ jobs:
         run: |
           cp .env.example .env
           cp .env.alerts.example .env.alerts
+      - name: Checkout private upstream at reviewed commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: jeffaxe81/central-despacho-alertas-publicacao
+          ref: 9f1ab76cc0bacee1a4cd70b8bf0d9862aaa03f40
+          token: ${{ secrets.ALERTS_UPSTREAM_READ_TOKEN }}
+          path: .ci-upstream-alerts
+          persist-credentials: false
+      - name: Verify upstream commit and set local build context
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(git -C .ci-upstream-alerts rev-parse HEAD)" = "9f1ab76cc0bacee1a4cd70b8bf0d9862aaa03f40"
+          printf '%s=%s\n' 'ALERTS_BUILD_CONTEXT' "$GITHUB_WORKSPACE/.ci-upstream-alerts" >> "$GITHUB_ENV"
       - name: Build Alerts runtime and migration from pinned upstream commit
         run: |
           docker compose --env-file .env --env-file .env.alerts \
