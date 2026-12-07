@@ -11,7 +11,15 @@ function getForgeConfig() {
       "Storage config missing: set BUILT_IN_FORGE_API_URL and BUILT_IN_FORGE_API_KEY",
     );
   }
+  const endpoint = new URL(forgeUrl);
+  if (!["https:", "http:"].includes(endpoint.protocol) || endpoint.username || endpoint.password) throw new Error("Invalid storage endpoint");
   return { forgeUrl: forgeUrl.replace(/\/+$/, ""), forgeKey };
+}
+
+function assertStorageUrl(value: unknown): asserts value is string {
+  if (typeof value !== "string") throw new Error("Invalid storage signed URL");
+  const url = new URL(value);
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid storage signed URL");
 }
 
 function normalizeKey(relKey: string): string {
@@ -70,18 +78,15 @@ async function putAtKnownKey(
   presignUrl.searchParams.set("path", key);
   const presignResp = await fetch(presignUrl, {
     headers: { Authorization: `Bearer ${forgeKey}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
   });
   if (!presignResp.ok) {
-    const message = await presignResp
-      .text()
-      .catch(() => presignResp.statusText);
-    throw new Error(
-      `Storage presign failed (${presignResp.status}): ${message}`,
-    );
+    throw new Error(`Storage presign failed (${presignResp.status})`);
   }
 
   const { url: uploadUrl } = (await presignResp.json()) as { url: string };
-  if (!uploadUrl) throw new Error("Forge returned empty presign URL");
+  assertStorageUrl(uploadUrl);
 
   const body =
     typeof data === "string"
@@ -89,6 +94,8 @@ async function putAtKnownKey(
       : new Blob([data as BlobPart], { type: contentType });
   const uploadResp = await fetch(uploadUrl, {
     method: "PUT",
+    redirect: "error",
+    signal: AbortSignal.timeout(60_000),
     headers: { "Content-Type": contentType },
     body,
   });
@@ -113,14 +120,13 @@ export async function storageGetSignedUrl(relKey: string): Promise<string> {
   getUrl.searchParams.set("path", key);
   const response = await fetch(getUrl, {
     headers: { Authorization: `Bearer ${forgeKey}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) {
-    const message = await response.text().catch(() => response.statusText);
-    throw new Error(
-      `Storage signed URL failed (${response.status}): ${message}`,
-    );
+    throw new Error(`Storage signed URL failed (${response.status})`);
   }
   const { url } = (await response.json()) as { url: string };
-  if (!url) throw new Error("Forge returned empty signed URL");
+  assertStorageUrl(url);
   return url;
 }
