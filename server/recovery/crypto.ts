@@ -155,6 +155,8 @@ export async function encryptFile(
   destination: string,
   key: Buffer
 ): Promise<EncryptedFileResult> {
+  // Validate before opening the source: otherwise an unread stream may fail unhandled.
+  validateKey(key);
   return encryptReadable(createReadStream(source), destination, key);
 }
 

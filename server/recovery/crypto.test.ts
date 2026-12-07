@@ -96,4 +96,11 @@ describe("recovery artifact encryption", () => {
       code: "ENOENT",
     });
   });
+  it("rejects an invalid key before opening a missing source", async () => {
+    await expect(encryptFile(source, cipher, Buffer.alloc(31))).rejects.toThrow(
+      "encryption key must be exactly 32 bytes"
+    );
+    await expect(stat(source)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(cipher)).rejects.toMatchObject({ code: "ENOENT" });
+  });
 });

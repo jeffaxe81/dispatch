@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -172,6 +172,39 @@ describe("ForgeRecoveryStorageAdapter", () => {
       )
     ).rejects.toThrow("storage key contains unsafe segments");
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("preserves the previous destination and removes staging after a failed download", async () => {
+    const body = new ReadableStream({
+      pull(controller) {
+        controller.error(new Error("stream disconnected"));
+      },
+    });
+    const { adapter } = createAdapter(vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ url: "https://signed.test/source" })))
+      .mockResolvedValueOnce(new Response(body)));
+    const destination = join(root, "evidence.jpg");
+    await writeFile(destination, "previous evidence");
+
+    await expect(adapter.download("evidence/a.jpg", destination)).rejects.toThrow("stream disconnected");
+    expect(await readFile(destination, "utf8")).toBe("previous evidence");
+    expect(await readdir(root)).toEqual(["evidence.jpg"]);
+  });
+
+  it("asks fetch not to follow redirects in either download request", async () => {
+    const { adapter, fetchImpl } = createAdapter(vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ url: "https://signed.test/source" })))
+      .mockResolvedValueOnce(new Response("synthetic")));
+    await adapter.download("evidence/a.jpg", join(root, "evidence.jpg"));
+    expect(fetchImpl.mock.calls.map(([, init]) => init.redirect)).toEqual(["error", "error"]);
+  });
+
+  it("rejects a signed URL with embedded user information before requesting it", async () => {
+    const { adapter, fetchImpl } = createAdapter(vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ url: "https://synthetic:placeholder@signed.test/source" }))));
+    await expect(adapter.download("evidence/a.jpg", join(root, "evidence.jpg")))
+      .rejects.toThrow("storage presign response was invalid");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it("does not include signed URLs or response bodies in errors", async () => {

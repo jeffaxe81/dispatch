@@ -1,4 +1,6 @@
 import { createReadStream, createWriteStream } from "node:fs";
+import { mkdtemp, rename, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
@@ -56,10 +58,17 @@ export class ForgeRecoveryStorageAdapter implements StorageRecoveryAdapter {
     if (!response.body)
       throw new Error("storage response did not include a body");
 
-    await pipeline(
-      Readable.fromWeb(response.body as unknown as NodeReadableStream),
-      createWriteStream(destination)
-    );
+    const staging = await mkdtemp(join(dirname(destination), ".recovery-download-"));
+    const stagedFile = join(staging, "object");
+    try {
+      await pipeline(
+        Readable.fromWeb(response.body as unknown as NodeReadableStream),
+        createWriteStream(stagedFile, { flags: "wx", mode: 0o600 })
+      );
+      await rename(stagedFile, destination);
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
   }
 
   async upload(
@@ -114,7 +123,7 @@ export class ForgeRecoveryStorageAdapter implements StorageRecoveryAdapter {
     }
     try {
       const url = new URL(value.url);
-      if (url.protocol !== "https:" && url.protocol !== "http:") {
+      if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) {
         throw new Error();
       }
       return value.url;
@@ -130,6 +139,7 @@ export class ForgeRecoveryStorageAdapter implements StorageRecoveryAdapter {
     try {
       return await this.fetchImpl(input, {
         ...init,
+        redirect: "error",
         signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
       });
     } catch {
