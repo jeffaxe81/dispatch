@@ -105,6 +105,16 @@ export const formSchemaDefinitionSchema = z.object({
     if ((field.type === "short_text" || field.type === "long_text" || field.type === "address") && field.minLength !== undefined && field.maxLength !== undefined && field.minLength > field.maxLength) {
       ctx.addIssue({ code: "custom", path: ["fields", index], message: "minLength não pode ser maior que maxLength." });
     }
+    if ((field.type === "short_text" || field.type === "long_text" || field.type === "address") && field.pattern !== undefined) {
+      try {
+        new RegExp(field.pattern);
+      } catch {
+        ctx.addIssue({ code: "custom", path: ["fields", index, "pattern"], message: "Expressão regular inválida." });
+      }
+    }
+    if (field.type === "multiple_choice" && field.minSelections !== undefined && field.minSelections > field.options.length) {
+      ctx.addIssue({ code: "custom", path: ["fields", index, "minSelections"], message: "minSelections não pode exceder a quantidade de opções." });
+    }
     if ((field.type === "number" || field.type === "currency") && field.min !== undefined && field.max !== undefined && field.min > field.max) {
       ctx.addIssue({ code: "custom", path: ["fields", index], message: "min não pode ser maior que max." });
     }
