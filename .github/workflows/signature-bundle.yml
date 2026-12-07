@@ -47,6 +47,20 @@ jobs:
         run: |
           cp .env.example .env
           cp .env.signature.example .env.signature
+      - name: Checkout private upstream at reviewed commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: jeffaxe81/axesistemas-signature-service
+          ref: 945cbccfb99ef7d96eed9886ca4a7ad80639ed35
+          token: ${{ secrets.SIGNATURE_UPSTREAM_READ_TOKEN }}
+          path: .ci-upstream-signature
+          persist-credentials: false
+      - name: Verify upstream commit and set local build context
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(git -C .ci-upstream-signature rev-parse HEAD)" = "945cbccfb99ef7d96eed9886ca4a7ad80639ed35"
+          printf '%s=%s\n' 'SIGNATURE_BUILD_CONTEXT' "$GITHUB_WORKSPACE/.ci-upstream-signature" >> "$GITHUB_ENV"
       - name: Build signature container from reviewed upstream commit
         run: |
           docker compose --env-file .env --env-file .env.signature \
