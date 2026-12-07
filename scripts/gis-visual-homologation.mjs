@@ -30,7 +30,7 @@ async function waitForServer() {
   let lastError;
   for (let attempt = 0; attempt < 80; attempt += 1) {
     try {
-      const response = await fetch(URL);
+      const response = await fetch(URL, { signal: AbortSignal.timeout(2_000) });
       if (response.ok) return;
       lastError = new Error(`HTTP ${response.status}`);
     } catch (error) {
@@ -58,11 +58,12 @@ function chromeArgs(width, height) {
 function runChrome(chrome, args) {
   const result = spawnSync(chrome, args, {
     encoding: "utf8",
+    timeout: 60_000,
     maxBuffer: 20 * 1024 * 1024,
   });
   if (result.status !== 0) {
     throw new Error(
-      `Chrome falhou (${result.status}): ${result.stderr || result.stdout}`,
+      `Chrome falhou (${result.status ?? result.error?.code ?? "sem status"}): ${result.stderr || result.stdout || result.error?.message || ""}`,
     );
   }
   return result.stdout;
