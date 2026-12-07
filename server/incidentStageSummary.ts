@@ -13,9 +13,14 @@ export type IncidentStageSummary = {total: number; observed: number; averageMinu
  * A stage without audited entry is unknown and excluded from the mean.
  */
 export function normalizeIncidentStageSummary(row: {total: unknown; observed: unknown; averageMinutes: unknown}): IncidentStageSummary {
-  const total = Number(row.total);
-  const observed = Number(row.observed);
-  const average = row.averageMinutes === null || row.averageMinutes === undefined ? null : Number(row.averageMinutes);
+  // The driver can return DECIMAL/COUNT as strings. Do not turn blanks,
+  // booleans or null counts into plausible numeric evidence.
+  const asSqlNumber = (value: unknown) =>
+    typeof value === "number" ? value :
+    typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value) ? Number(value) : NaN;
+  const total = asSqlNumber(row.total);
+  const observed = asSqlNumber(row.observed);
+  const average = row.averageMinutes === null || row.averageMinutes === undefined ? null : asSqlNumber(row.averageMinutes);
   if (!Number.isSafeInteger(total) || !Number.isSafeInteger(observed) || total < 0 || observed < 0 || observed > total ||
     (average !== null && (!Number.isFinite(average) || average < 0)) ||
     (observed === 0 && average !== null) || (observed > 0 && average === null)) {
