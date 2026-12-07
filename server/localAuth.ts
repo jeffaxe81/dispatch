@@ -1,7 +1,7 @@
 import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import { SignJWT, jwtVerify } from "jose";
-import { eq } from "drizzle-orm";
+import { and, eq, sql, isNull, or, lte } from "drizzle-orm";
 import type { Request } from "express";
 import { COOKIE_NAME } from "@shared/const";
 import { users, type User } from "../drizzle/schema";
@@ -137,8 +137,12 @@ export async function loginWithLocalCredentials(input: { username: string; passw
   if (!user || !user.active || !user.passwordHash) throw invalidCredentials;
   if (user.lockedUntil && user.lockedUntil > new Date()) throw new Error("Acesso temporariamente bloqueado. Tente novamente mais tarde.");
   if (!(await verifyLocalPassword(input.password, user.passwordHash))) {
-    const next = nextLoginFailure(user.failedLoginAttempts);
-    await db.update(users).set(next).where(eq(users.id, user.id));
+    const now = new Date();
+    // Evaluate the lock threshold against the current row, not the stale login snapshot.
+    await db.update(users).set({
+      lockedUntil: sql`CASE WHEN ${users.failedLoginAttempts} + 1 >= ${MAX_FAILED_ATTEMPTS} THEN ${new Date(now.getTime() + LOCKOUT_MS)} ELSE NULL END`,
+      failedLoginAttempts: sql`${users.failedLoginAttempts} + 1`,
+    }).where(and(eq(users.id, user.id), eq(users.passwordHash, user.passwordHash), eq(users.active, true), or(isNull(users.lockedUntil), lte(users.lockedUntil, now))));
     throw invalidCredentials;
   }
   await db.update(users).set({ failedLoginAttempts: 0, lockedUntil: null, lastSignedIn: new Date() }).where(eq(users.id, user.id));
