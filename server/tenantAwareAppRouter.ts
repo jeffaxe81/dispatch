@@ -351,14 +351,17 @@ const tenantOverrides = router({
 });
 
 function nestedRecordFromProcedures(procedures: Record<string, unknown>) {
-  const record: Record<string, unknown> = {};
+  const record: Record<string, unknown> = Object.create(null);
   for (const [path, procedure] of Object.entries(procedures)) {
     const parts = path.split(".");
+    if (parts.some(part => !part || part === "__proto__" || part === "constructor" || part === "prototype")) {
+      throw new Error("Invalid procedure path");
+    }
     let cursor: Record<string, unknown> = record;
     for (let index = 0; index < parts.length - 1; index += 1) {
       const part = parts[index];
       const existing = cursor[part];
-      if (!existing || typeof existing !== "object") cursor[part] = {};
+      if (!existing || typeof existing !== "object") cursor[part] = Object.create(null);
       cursor = cursor[part] as Record<string, unknown>;
     }
     cursor[parts.at(-1)!] = procedure;
