@@ -164,7 +164,8 @@ function isBlank(value: unknown) {
 function isIsoDate(value: unknown) {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const [year, month, day] = value.split("-").map(Number);
-  const date = new Date(Date.UTC(year, month - 1, day));
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
@@ -173,7 +174,9 @@ function isIsoTime(value: unknown) {
 }
 
 function isDateTime(value: unknown) {
-  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value) && !Number.isNaN(Date.parse(value));
+  if (typeof value !== "string") return false;
+  const parts = /^(\d{4}-\d{2}-\d{2})T((?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?)(?:[Zz]|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?$/.exec(value);
+  return parts !== null && isIsoDate(parts[1]) && !Number.isNaN(Date.parse(value));
 }
 
 function validateText(field: Extract<FormFieldDefinition, { type: "short_text" | "long_text" | "address" }>, value: unknown) {

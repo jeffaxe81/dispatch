@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { storageGetSignedUrl, storagePut } from "./storage";
+import { storageGet, storageGetSignedUrl, storagePut } from "./storage";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -35,6 +35,27 @@ describe("armazenamento gerenciado simulado", () => {
     expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
       method: "PUT",
       headers: { "Content-Type": "image/png" },
+    });
+  });
+
+  it("adiciona o sufixo ao arquivo sem extensão dentro de uma pasta com ponto", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ url: "https://storage.test/upload" }),
+    }).mockResolvedValueOnce({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await storagePut("archive.v2/receipt", "test");
+
+    expect(result.key).toMatch(/^archive\.v2\/receipt_[a-f0-9]{8}$/);
+    expect(fetchMock.mock.calls[0]?.[0].searchParams.get("path")).toBe(result.key);
+  });
+
+  it("preserva a chave original e codifica caracteres de URL no link interno", async () => {
+    const key = "archive.v2/ação #1?.png";
+    await expect(storageGet(key)).resolves.toEqual({
+      key,
+      url: "/manus-storage/archive.v2/a%C3%A7%C3%A3o%20%231%3F.png",
     });
   });
 

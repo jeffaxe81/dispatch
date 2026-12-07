@@ -26,10 +26,14 @@ function normalizeKey(relKey: string): string {
   return relKey.replace(/^\/+/, "");
 }
 
+function storageProxyPath(key: string): string {
+  return `/manus-storage/${key.split("/").map(encodeURIComponent).join("/")}`;
+}
+
 function appendHashSuffix(relKey: string): string {
   const hash = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
   const lastDot = relKey.lastIndexOf(".");
-  if (lastDot === -1) return `${relKey}_${hash}`;
+  if (lastDot <= relKey.lastIndexOf("/")) return `${relKey}_${hash}`;
   return `${relKey.slice(0, lastDot)}_${hash}${relKey.slice(lastDot)}`;
 }
 
@@ -103,14 +107,14 @@ async function putAtKnownKey(
     throw new Error(`Storage upload failed (${uploadResp.status})`);
   }
 
-  return { key, url: `/manus-storage/${key}` };
+  return { key, url: storageProxyPath(key) };
 }
 
 export async function storageGet(
   relKey: string,
 ): Promise<{ key: string; url: string }> {
   const key = normalizeKey(relKey);
-  return { key, url: `/manus-storage/${key}` };
+  return { key, url: storageProxyPath(key) };
 }
 
 export async function storageGetSignedUrl(relKey: string): Promise<string> {

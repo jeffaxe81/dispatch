@@ -117,8 +117,11 @@ async function capture(chrome, name, width, height) {
 }
 
 await mkdir(outputDir, { recursive: true });
-// Never retain an approval from an earlier execution.
+// Never retain approval evidence from an earlier execution.
 await rm(resolve(outputDir, "report.json"), { force: true });
+await Promise.all(["desktop-1440x900", "mobile-390x844"].flatMap(name =>
+  [".png", ".dom.html"].map(ext => rm(resolve(outputDir, name + ext), { force: true }))
+));
 
 const server = spawn(
   "corepack",

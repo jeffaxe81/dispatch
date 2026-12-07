@@ -7,7 +7,12 @@ cd "$ROOT"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/axe-lote7.XXXXXXXX")
 printf 'Private evidence: %s\n' "$OUT"
 git rev-parse HEAD > "$OUT/commit.txt"
-if [[ $(git rev-parse --is-shallow-repository) != false || -n $(git status --porcelain) ]]; then
+if ! shallow=$(git rev-parse --is-shallow-repository) ||
+  ! worktree_status=$(git status --porcelain); then
+  echo 'BLOCKED: unable to verify checkout state' >&2
+  exit 2
+fi
+if [[ $shallow != false || -n $worktree_status ]]; then
   echo 'BLOCKED: full, clean checkout required' >&2
   exit 2
 fi
