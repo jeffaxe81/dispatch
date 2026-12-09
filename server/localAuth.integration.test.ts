@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq, inArray } from "drizzle-orm";
-import { accessRoles, auditLogs, userProfiles, userRoleAssignments, users } from "../drizzle/schema";
+import { accessPermissions, accessRoles, teams, userProfiles, userRoleAssignments, users } from "../drizzle/schema";
 import { getDb } from "./db";
 import { setUserLocalCredentials } from "./db";
 import { getEffectiveAccess } from "./accessControl";
@@ -16,21 +16,11 @@ const createdEmail = `operador-${suffix}@example.test`;
 const password = "Senha-teste-local-2026";
 let dispatcherId = 0;
 let agentId = 0;
+let teamId = 0;
 let provisionedId = 0;
 let temporaryRoleId = 0;
-
-async function callerFor(userId: number) {
-  const token = await createLocalSessionToken(userId);
-  const user = await authenticateLocalRequest({ headers: { cookie: `app_session_id=${token}` } } as any);
-  if (!user) throw new Error("Sessão local de teste não foi reconhecida.");
-  const cleared: Array<{ name: string; options: Record<string, unknown> }> = [];
-  const ctx: TrpcContext = {
-    user,
-    req: { headers: {}, protocol: "https" } as TrpcContext["req"],
-    res: { clearCookie: (name: string, options: Record<string, unknown>) => cleared.push({ name, options }) } as TrpcContext["res"],
-  };
-  return { caller: appRouter.createCaller(ctx), cleared };
-}
+const temporaryPermissionIds: number[] = [];
+const requiredPermissionCodes = ["occurrences.view", "occurrences.transition", "dispatch.view"];
 
 async function callerForCredentials(username: string, password: string) {
   const cookieCalls: Array<{ name: string; value: string }> = [];
@@ -41,25 +31,42 @@ async function callerForCredentials(username: string, password: string) {
   };
   const loggedIn = await appRouter.createCaller(loginCtx).auth.login({ username, password });
   const token = cookieCalls.find(cookie => cookie.name === "app_session_id")?.value;
-  const user = await authenticateLocalRequest({ headers: { cookie: `app_session_id=${token}` } } as any);
+  const req = { headers: { cookie: `app_session_id=${token}` }, protocol: "https" } as TrpcContext["req"];
+  const user = await authenticateLocalRequest(req);
   if (!user) throw new Error("Sessão emitida por auth.login não foi reconhecida.");
   const cleared: string[] = [];
   const ctx: TrpcContext = {
     user,
-    req: { headers: {}, protocol: "https" } as TrpcContext["req"],
+    req,
     res: { clearCookie: (name: string) => cleared.push(name) } as TrpcContext["res"],
   };
-  return { loggedIn, caller: appRouter.createCaller(ctx), cleared };
+  return { loggedIn, caller: appRouter.createCaller(ctx), cleared, req };
 }
 
 describe("integração de credenciais locais por perfil", () => {
   beforeAll(async () => {
     const db = await getDb();
     if (!db) throw new Error("Banco indisponível para teste integrado.");
+    const catalog = await db.select({ code: accessPermissions.code }).from(accessPermissions)
+      .where(inArray(accessPermissions.code, requiredPermissionCodes));
+    const existingCodes = new Set(catalog.map(({ code }) => code));
+    for (const code of requiredPermissionCodes) {
+      if (existingCodes.has(code)) continue;
+      const [resource, action] = code.split(".");
+      const [permission] = await db.insert(accessPermissions).values({ code, resource, action }).$returningId();
+      temporaryPermissionIds.push(permission.id);
+    }
+
     const passwordHash = await hashLocalPassword(password);
     const [dispatcher] = await db.insert(users).values({ openId: `local:${dispatcherUsername}`, username: dispatcherUsername, passwordHash, name: "Despachador de teste", loginMethod: "local_password", role: "user", operationalRole: "despachador", active: true }).$returningId();
-    const [agent] = await db.insert(users).values({ openId: `local:${agentUsername}`, username: agentUsername, passwordHash, name: "Agente de teste", loginMethod: "local_password", role: "user", operationalRole: "agente", active: true }).$returningId();
     dispatcherId = dispatcher.id;
+    const [team] = await db.insert(teams).values({
+      code: suffix,
+      name: "Equipe de teste de autenticação",
+      agency: "AXE",
+    }).$returningId();
+    teamId = team.id;
+    const [agent] = await db.insert(users).values({ openId: `local:${agentUsername}`, username: agentUsername, passwordHash, name: "Agente de teste", loginMethod: "local_password", role: "user", operationalRole: "agente", teamId, active: true }).$returningId();
     agentId = agent.id;
     const [role] = await db.insert(accessRoles).values({ code: `teste_local_${suffix.replace(/[^a-z0-9_]/gi, "_")}`, name: "Perfil temporário local", defaultScope: "global", active: true }).$returningId();
     temporaryRoleId = role.id;
@@ -74,20 +81,25 @@ describe("integração de credenciais locais por perfil", () => {
       await db.delete(userProfiles).where(inArray(userProfiles.userId, ids));
       await db.delete(users).where(inArray(users.id, ids));
     }
+    if (temporaryPermissionIds.length) {
+      await db.delete(accessPermissions).where(inArray(accessPermissions.id, temporaryPermissionIds));
+    }
+    if (teamId) await db.delete(teams).where(eq(teams.id, teamId));
     if (temporaryRoleId) await db.delete(accessRoles).where(eq(accessRoles.id, temporaryRoleId));
   });
 
   it("autentica despachador e agente, recupera a sessão e preserva o perfil", async () => {
     const dispatcher = await loginWithLocalCredentials({ username: dispatcherUsername, password });
     const agent = await loginWithLocalCredentials({ username: agentUsername, password });
-    const token = await createLocalSessionToken(dispatcher.id);
+    if (!dispatcher.passwordHash) throw new Error("Credencial do despachador de teste indisponível.");
+    const token = await createLocalSessionToken(dispatcher.id, dispatcher.passwordHash);
     const session = await verifyLocalSessionToken(token);
     const request = { headers: { cookie: `app_session_id=${token}` } } as any;
     const fromRequest = await authenticateLocalRequest(request);
 
     expect(dispatcher.operationalRole).toBe("despachador");
     expect(agent.operationalRole).toBe("agente");
-    expect(session).toEqual({ kind: "local", userId: dispatcher.id });
+    expect(session).toMatchObject({ kind: "local", userId: dispatcher.id });
     expect(fromRequest?.id).toBe(dispatcher.id);
     await expect(getEffectiveAccess(dispatcher)).resolves.toMatchObject({ permissions: expect.arrayContaining(["occurrences.view", "dispatch.view"]) });
     await expect(getEffectiveAccess(agent)).resolves.toMatchObject({ permissions: expect.arrayContaining(["occurrences.view", "occurrences.transition"]) });
@@ -114,6 +126,8 @@ describe("integração de credenciais locais por perfil", () => {
     await expect(agent.caller.auth.logout()).resolves.toEqual({ success: true });
     expect(dispatcher.cleared).toContain("app_session_id");
     expect(agent.cleared).toContain("app_session_id");
+    await expect(authenticateLocalRequest(dispatcher.req)).resolves.toBeNull();
+    await expect(authenticateLocalRequest(agent.req)).resolves.toBeNull();
   });
 
   it("executa o ciclo administrativo de login, sessão, procedure protegido e logout", async () => {

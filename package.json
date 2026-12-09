@@ -120,6 +120,7 @@
     "drizzle-kit": "^0.31.10",
     "esbuild": "^0.25.12",
     "jsdom": "^30.0.1",
+    "playwright-core": "1.62.1",
     "postcss": "^8.5.26",
     "prettier": "^3.9.6",
     "tailwindcss": "^4.3.3",

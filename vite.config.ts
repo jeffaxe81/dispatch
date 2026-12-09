@@ -150,7 +150,35 @@ function vitePluginManusDebugCollector(): Plugin {
   };
 }
 
-const plugins = [react(), tailwindcss(), jsxLocPlugin(), vitePluginManusRuntime(), vitePluginManusDebugCollector()];
+function vitePluginOptionalAnalytics(): Plugin {
+  let endpoint: string | undefined;
+  let websiteId: string | undefined;
+
+  return {
+    name: "optional-analytics",
+    configResolved({ env }) {
+      endpoint = env.VITE_ANALYTICS_ENDPOINT?.trim().replace(/\/+$/, "");
+      websiteId = env.VITE_ANALYTICS_WEBSITE_ID?.trim();
+    },
+    transformIndexHtml() {
+      if (!endpoint || !websiteId) return;
+      return [{
+        tag: "script",
+        attrs: { defer: true, src: `${endpoint}/umami`, "data-website-id": websiteId },
+        injectTo: "body",
+      }];
+    },
+  };
+}
+
+const plugins = [
+  react(),
+  tailwindcss(),
+  jsxLocPlugin(),
+  vitePluginManusRuntime(),
+  vitePluginManusDebugCollector(),
+  vitePluginOptionalAnalytics(),
+];
 
 export default defineConfig({
   plugins,

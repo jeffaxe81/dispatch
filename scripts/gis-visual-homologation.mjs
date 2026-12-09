@@ -1,10 +1,12 @@
-import { spawn, spawnSync } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { accessSync, constants } from "node:fs";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { delimiter, join, resolve } from "node:path";
+import { chromium } from "playwright-core";
+import { createServer } from "vite";
 
 const HOST = "127.0.0.1";
 const PORT = 4173;
-const URL = `http://${HOST}:${PORT}/`;
+const PAGE_URL = `http://${HOST}:${PORT}/`;
 const outputDir = resolve("artifacts/gis-homologation");
 
 function findChrome() {
@@ -17,55 +19,21 @@ function findChrome() {
   ].filter(Boolean);
 
   for (const candidate of candidates) {
-    const check = spawnSync("bash", ["-lc", `command -v ${candidate}`], {
-      encoding: "utf8",
-    });
-    if (check.status === 0) return check.stdout.trim();
+    const paths = candidate.includes("/")
+      ? [resolve(candidate)]
+      : (process.env.PATH ?? "").split(delimiter).filter(Boolean).map(directory => join(directory, candidate));
+
+    for (const executable of paths) {
+      try {
+        accessSync(executable, constants.X_OK);
+        return executable;
+      } catch {
+        // Try the next browser executable.
+      }
+    }
   }
 
   throw new Error("Chrome/Chromium não encontrado no executor.");
-}
-
-async function waitForServer() {
-  let lastError;
-  for (let attempt = 0; attempt < 80; attempt += 1) {
-    try {
-      const response = await fetch(URL);
-      if (response.ok) return;
-      lastError = new Error(`HTTP ${response.status}`);
-    } catch (error) {
-      lastError = error;
-    }
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 250));
-  }
-  throw new Error(`Servidor visual não iniciou: ${String(lastError)}`);
-}
-
-function chromeArgs(width, height) {
-  return [
-    "--headless=new",
-    "--no-sandbox",
-    "--disable-dev-shm-usage",
-    "--disable-gpu",
-    "--hide-scrollbars",
-    "--force-device-scale-factor=1",
-    `--window-size=${width},${height}`,
-    "--virtual-time-budget=6000",
-    URL,
-  ];
-}
-
-function runChrome(chrome, args) {
-  const result = spawnSync(chrome, args, {
-    encoding: "utf8",
-    maxBuffer: 20 * 1024 * 1024,
-  });
-  if (result.status !== 0) {
-    throw new Error(
-      `Chrome falhou (${result.status}): ${result.stderr || result.stdout}`,
-    );
-  }
-  return result.stdout;
 }
 
 function assertDom(dom, label) {
@@ -86,61 +54,47 @@ function assertDom(dom, label) {
   }
 }
 
-async function capture(chrome, name, width, height) {
+async function capture(browser, name, width, height) {
+  const page = await browser.newPage({ viewport: { width, height } });
   const screenshot = resolve(outputDir, `${name}.png`);
-  runChrome(chrome, [
-    ...chromeArgs(width, height).slice(0, -1),
-    `--screenshot=${screenshot}`,
-    URL,
-  ]);
 
-  const dom = runChrome(chrome, [
-    ...chromeArgs(width, height).slice(0, -1),
-    "--dump-dom",
-    URL,
-  ]);
-  assertDom(dom, name);
-  await writeFile(resolve(outputDir, `${name}.dom.html`), dom, "utf8");
+  try {
+    const response = await page.goto(PAGE_URL, {
+      waitUntil: "domcontentloaded",
+      timeout: 15000,
+    });
+    if (!response?.ok()) throw new Error(`${name}: HTTP ${response?.status() ?? "indisponível"}`);
 
-  return { name, width, height, screenshot };
+    await page.locator('body[data-gis-overflow][data-gis-leaflet="ready"]')
+      .waitFor({ state: "attached", timeout: 15000 });
+    const dom = await page.content();
+    assertDom(dom, name);
+    await page.screenshot({ path: screenshot, timeout: 15000 });
+    await writeFile(resolve(outputDir, `${name}.dom.html`), dom, "utf8");
+
+    return { name, width, height };
+  } finally {
+    await page.close();
+  }
 }
 
+const executablePath = findChrome();
 await mkdir(outputDir, { recursive: true });
+const reportPath = resolve(outputDir, "report.json");
+await rm(reportPath, { force: true });
 
-const server = spawn(
-  "corepack",
-  [
-    "pnpm",
-    "exec",
-    "vite",
-    "--config",
-    "vite.gis-visual.config.ts",
-    "--host",
-    HOST,
-    "--port",
-    String(PORT),
-    "--strictPort",
-  ],
-  {
-    stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, NODE_ENV: "development" },
-  },
-);
-
-let serverOutput = "";
-server.stdout.on("data", chunk => {
-  serverOutput += chunk.toString();
-});
-server.stderr.on("data", chunk => {
-  serverOutput += chunk.toString();
+const server = await createServer({
+  configFile: resolve("vite.gis-visual.config.ts"),
+  server: { host: HOST, port: PORT, strictPort: true },
 });
 
+let browser;
 try {
-  await waitForServer();
-  const chrome = findChrome();
+  await server.listen();
+  browser = await chromium.launch({ executablePath, timeout: 15000 });
   const results = [
-    await capture(chrome, "desktop-1440x900", 1440, 900),
-    await capture(chrome, "mobile-390x844", 390, 844),
+    await capture(browser, "desktop-1440x900", 1440, 900),
+    await capture(browser, "mobile-390x844", 390, 844),
   ];
 
   const report = {
@@ -150,23 +104,20 @@ try {
     routeGeometry: "GeoJSON LineString",
     overflow: "ok",
     leaflet: "ready",
-    captures: results.map(({ name, width, height }) => ({
-      name,
-      width,
-      height,
-    })),
+    captures: results,
   };
   await writeFile(
-    resolve(outputDir, "report.json"),
+    reportPath,
     JSON.stringify(report, null, 2) + "\n",
     "utf8",
   );
   console.log(
     "gis_visual_homologation=approved desktop=1440x900 mobile=390x844 overflow=ok leaflet=ready",
   );
-} catch (error) {
-  console.error(serverOutput);
-  throw error;
 } finally {
-  server.kill("SIGTERM");
+  try {
+    await browser?.close();
+  } finally {
+    await server.close();
+  }
 }
