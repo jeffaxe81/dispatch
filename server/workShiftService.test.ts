@@ -354,3 +354,24 @@ describe("executeOwnWorkShiftAction", () => {
     }));
   });
 });
+
+it("não grava sessão, auditoria ou espelho da equipe quando o fim antecede o início", async () => {
+  const { store, createSession, updateSession, appendEvent, mirrorTeam } = makeStore({
+    id: 10,
+    startedAt: new Date("2026-09-04T08:00:00.000Z"),
+    pausedAt: null,
+    endedAt: null,
+    status: "active",
+    pausedSeconds: 0,
+  });
+  await expect(executeOwnWorkShiftAction(store, {
+    userId: 7,
+    teamId: 3,
+    action: "end",
+    now: new Date("2026-09-04T07:59:59.000Z"),
+  })).rejects.toThrow("Cronologia da jornada inválida");
+  expect(createSession).not.toHaveBeenCalled();
+  expect(updateSession).not.toHaveBeenCalled();
+  expect(appendEvent).not.toHaveBeenCalled();
+  expect(mirrorTeam).not.toHaveBeenCalled();
+});

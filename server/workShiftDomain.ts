@@ -1,4 +1,4 @@
-import type { WorkShiftAction, WorkShiftEventType, WorkShiftStatus } from "../shared/workShifts";
+import { WORK_SHIFT_ACTIONS, type WorkShiftAction, type WorkShiftEventType, type WorkShiftStatus } from "../shared/workShifts";
 
 export type OpenWorkShiftSnapshot = {
   id: number;
@@ -53,6 +53,10 @@ export type WorkShiftTransitionPlan =
       legacyPatch: WorkShiftLegacyPatch;
     };
 
+function timestamp(value: Date) {
+  return value instanceof Date ? value.getTime() : NaN;
+}
+
 function elapsedSeconds(from: Date, to: Date) {
   return Math.max(0, Math.floor((to.getTime() - from.getTime()) / 1000));
 }
@@ -62,6 +66,10 @@ export function resolveWorkShiftTransition(
   action: WorkShiftAction,
   now = new Date(),
 ): WorkShiftTransitionPlan {
+  if (!WORK_SHIFT_ACTIONS.includes(action)) throw new Error("Ação de jornada inválida.");
+  const nowMs = timestamp(now);
+  if (!Number.isFinite(nowMs)) throw new Error("Horário da operação inválido.");
+
   if (action === "start") {
     if (current) throw new Error("A jornada já está em andamento.");
     return {
@@ -85,6 +93,23 @@ export function resolveWorkShiftTransition(
   }
 
   if (!current) throw new Error("Inicie a jornada antes desta operação.");
+
+  if ((current.status !== "active" && current.status !== "paused") ||
+      current.endedAt !== null ||
+      (current.status === "paused" ? current.pausedAt === null : current.pausedAt !== null)) {
+    throw new Error("A jornada possui estado inconsistente.");
+  }
+
+  const startMs = timestamp(current.startedAt);
+  const pauseMs = current.pausedAt === null ? null : timestamp(current.pausedAt);
+  if (!Number.isFinite(startMs) || nowMs < startMs ||
+      (pauseMs !== null && (!Number.isFinite(pauseMs) || pauseMs < startMs || nowMs < pauseMs))) {
+    throw new Error("Cronologia da jornada inválida.");
+  }
+
+  if (!Number.isSafeInteger(current.pausedSeconds) || current.pausedSeconds < 0) {
+    throw new Error("Tempo acumulado de pausa inválido.");
+  }
 
   if (action === "pause") {
     if (current.status !== "active") throw new Error("A jornada já está em pausa.");
