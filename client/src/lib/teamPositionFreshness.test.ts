@@ -39,3 +39,11 @@ describe("AXED-F058 — alerta de localização desatualizada", () => {
     ], now, 5)).toEqual({ current: 1, stale: 1, unknown: 1, unavailable: 1 });
   });
 });
+
+it.each(["", " ", "\t"])("não interpreta coordenada vazia %j como zero", value => {
+  expect(evaluateTeamPositionFreshness({ ...base, lastLatitude: value }, now, 5)).toBe("unavailable");
+  expect(evaluateTeamPositionFreshness({ ...base, lastLongitude: value }, now, 5)).toBe("unavailable");
+});
+it("preserva coordenada zero explícita", () => {
+  expect(evaluateTeamPositionFreshness({ ...base, lastLatitude: "0", lastLongitude: "0" }, now, 5)).toBe("current");
+});
