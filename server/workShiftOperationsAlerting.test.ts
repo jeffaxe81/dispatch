@@ -94,3 +94,22 @@ describe("D-007D operational alerting", () => {
     expect(escalated).toEqual([1]);
   });
 });
+
+describe("F13 — isolamento de notificações", () => {
+  it.each([
+    { tenantId: 8 },
+    { userId: 43 },
+    { dedupeKey: "other-pendency" },
+  ])("não publica quando a pendência devolvida diverge do escopo: %j", async overrides => {
+    const published: unknown[] = [];
+    const service = createWorkShiftOperationsAlerting({
+      upsertPendingFromAnomaly: async () => pending(overrides),
+      publishInternalAlert: async input => { published.push(input); },
+      publishExternalAlert: async input => { published.push(input); },
+      listEscalationCandidates: async () => [],
+      markEscalationLevel: async () => true,
+    });
+    await expect(service.processWorkShiftAnomaly(anomaly)).rejects.toThrow(/escopo/);
+    expect(published).toEqual([]);
+  });
+});
