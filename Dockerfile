@@ -7,7 +7,7 @@ ENV PATH=$PNPM_HOME:$PATH
 RUN corepack enable
 
 FROM base AS dependencies
-COPY package.json pnpm-lock.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 
 FROM dependencies AS migration
@@ -21,7 +21,7 @@ RUN pnpm build
 
 FROM base AS production-dependencies
 ENV NODE_ENV=production
-COPY package.json pnpm-lock.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --prod --frozen-lockfile
 
 FROM node:24-bookworm-slim AS runtime
@@ -29,6 +29,8 @@ WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=production-dependencies /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY package.json ./package.json
+COPY --chmod=0644 package.json ./package.json
+RUN chmod -R a+rX /app/dist
 EXPOSE 3000
+USER node
 CMD ["node", "dist/index.js"]

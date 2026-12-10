@@ -25,6 +25,14 @@ describe("empacotamento Docker para produção", () => {
     expect(dockerfile).not.toContain("node:22-bookworm-slim");
   });
 
+  it("mantém o workspace nos dois estágios de instalação e executa o runtime sem root", () => {
+    expect(dockerfile.match(/COPY package\.json pnpm-lock\.yaml pnpm-workspace\.yaml \.\//g)).toHaveLength(2);
+    const runtime = dockerfile.slice(dockerfile.indexOf(" AS runtime"));
+    expect(runtime).toContain("USER node");
+    expect(runtime).toContain('CMD ["node", "dist/index.js"]');
+    expect(compose.services?.app?.build?.target).toBe("runtime");
+  });
+
   it("expõe um alvo de migração explícito e reproduzível", () => {
     expect(manifest.scripts?.["db:migrate"]).toBe("drizzle-kit migrate");
     expect(dockerfile).toContain("AS migration");
