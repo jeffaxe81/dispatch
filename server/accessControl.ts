@@ -215,11 +215,11 @@ export async function assertIntegrationApprovalAdministrator(user: CurrentUser, 
 
   if (organizationId !== undefined) {
     if (hasAdministratorAssignmentForOrganization(snapshot.assignments, organizationId)) return;
-    if (snapshot.assignments.length === 0 && user.operationalRole === "administrador") return;
+    if (!snapshot.hasHistoricDynamicRole && snapshot.assignments.length === 0 && user.operationalRole === "administrador") return;
     throw new TRPCError({ code: "FORBIDDEN", message: "O Administrador não possui escopo para a organização da integração." });
   }
 
-  if (user.operationalRole === "administrador") return;
+  if (!snapshot.hasHistoricDynamicRole && snapshot.assignments.length === 0 && user.operationalRole === "administrador") return;
   if (hasAdministratorAssignment(snapshot.assignments)) return;
   throw new TRPCError({ code: "FORBIDDEN", message: "A pré-aprovação de integrações produtivas é permitida somente ao perfil Administrador." });
 }
