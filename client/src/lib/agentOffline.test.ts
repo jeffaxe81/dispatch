@@ -86,3 +86,18 @@ it("não aceita IDs duplicados na leitura nem na gravação do snapshot", () => 
   expect(storage.getItem(key)).toBeNull();
   expect(() => saveLastAuthorizedAssignments(storage, scope, duplicated, 110)).toThrow(/Lista offline inválida/);
 });
+
+describe("F09/F10 — paridade de gravação offline", () => {
+  it.each([-1, NaN, Infinity, 1000.5, Number.MAX_SAFE_INTEGER])("rejeita relógio inválido %s antes de persistir", now => {
+    const s = memory();
+    expect(() => saveLastAuthorizedAssignments(s, scope, rows, now)).toThrow(/Relógio/);
+    expect(s.raw.size).toBe(0);
+  });
+  it("não persiste campos adicionais do escopo recebido", () => {
+    const s = memory();
+    const extendedScope = { ...scope, token: "NUNCA_PERSISTIR" };
+    saveLastAuthorizedAssignments(s, extendedScope, rows, 1000);
+    expect(s.getItem(agentOfflineKey(scope, "list"))).not.toContain("NUNCA_PERSISTIR");
+    expect(loadLastAuthorizedAssignments(s, scope, 1001)).toHaveLength(1);
+  });
+});
