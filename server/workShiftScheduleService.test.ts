@@ -156,3 +156,37 @@ describe("work shift schedule service", () => {
     }, outOfScopeActor)).rejects.toThrow("Escala fora do escopo organizacional autorizado.");
   });
 });
+
+it("ignora convocação futura ou encerrada mesmo quando o banco a retorna na janela de busca", async () => {
+  const service = createWorkShiftScheduleService(createMemoryStore());
+  const actor = { userId: 1, organizationId: 1, organizationalUnitId: null, permissions: ["*"] };
+  const assignment = await service.createAssignment({
+    scheduleId: 10, userId: 7, teamId: null,
+    effectiveFrom: new Date("2026-09-01T00:00:00Z"), effectiveUntil: null,
+  }, actor);
+  await service.createException({
+    assignmentId: assignment.id, exceptionType: "extra_call", reason: "Reforço autorizado",
+    startsAt: new Date("2026-09-05T12:00:00Z"), endsAt: new Date("2026-09-05T13:00:00Z"),
+  }, actor);
+  await expect(service.resolveForUser(7, new Date("2026-09-05T11:59:59Z")))
+    .resolves.toMatchObject({ source: "none", inPlannedWindow: false });
+  await expect(service.resolveForUser(7, new Date("2026-09-05T12:00:00Z")))
+    .resolves.toMatchObject({ source: "exception", inPlannedWindow: true });
+  await expect(service.resolveForUser(7, new Date("2026-09-05T13:00:00Z")))
+    .resolves.toMatchObject({ source: "none", inPlannedWindow: false });
+});
+
+it("consulta apenas escalas vigentes, mesmo se o vínculo ainda estiver ativo", async () => {
+  const start = new Date("2026-09-04T12:00:00Z");
+  const end = new Date("2026-09-04T20:00:00Z");
+  const store = createMemoryStore();
+  store.findScheduleById = async () => ({ ...schedule, effectiveFrom: start, effectiveUntil: end });
+  const service = createWorkShiftScheduleService(store);
+  await service.createAssignment({
+    scheduleId: 10, userId: 7, teamId: null,
+    effectiveFrom: new Date("2026-09-01T00:00:00Z"), effectiveUntil: null,
+  }, { userId: 1, organizationId: 1, organizationalUnitId: null, permissions: ["*"] });
+  await expect(service.resolveForUser(7, new Date("2026-09-04T11:59:59Z"))).resolves.toBeNull();
+  await expect(service.resolveForUser(7, start)).resolves.toMatchObject({ source: "schedule" });
+  await expect(service.resolveForUser(7, end)).resolves.toBeNull();
+});

@@ -168,13 +168,19 @@ export function createWorkShiftScheduleService(store: WorkShiftScheduleStore) {
       if (!assignment) return null;
 
       const schedule = await store.findScheduleById(assignment.scheduleId);
-      if (!schedule || !schedule.active) return null;
+      if (!schedule || !schedule.active ||
+          instant < schedule.effectiveFrom ||
+          (schedule.effectiveUntil !== null && instant >= schedule.effectiveUntil)) return null;
 
       const baseWindow = resolvePlannedShift(schedule, instant);
       const searchFrom = new Date(instant.getTime() - 48 * 60 * 60_000);
       const searchUntil = new Date(instant.getTime() + 48 * 60 * 60_000);
       const exceptions = await store.findExceptions(assignment.id, searchFrom, searchUntil);
-      const resolved = applyScheduleExceptions(baseWindow, exceptions);
+      const relevantExceptions = exceptions.filter(exception => {
+        if (exception.exceptionType !== "replacement_shift" && exception.exceptionType !== "extra_call") return true;
+        return exception.startsAt <= instant && instant < exception.endsAt;
+      });
+      const resolved = applyScheduleExceptions(baseWindow, relevantExceptions);
 
       return {
         assignmentId: assignment.id,

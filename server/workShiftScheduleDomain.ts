@@ -85,8 +85,8 @@ function parseStartTime(value: string) {
   return { hour, minute };
 }
 
-function previousCalendarDate(year: number, month: number, day: number) {
-  const previous = new Date(Date.UTC(year, month - 1, day) - 86_400_000);
+function earlierCalendarDate(year: number, month: number, day: number, daysBack: number) {
+  const previous = new Date(Date.UTC(year, month - 1, day - daysBack));
   return {
     year: previous.getUTCFullYear(),
     month: previous.getUTCMonth() + 1,
@@ -118,24 +118,30 @@ function resolveFixed(schedule: WorkShiftScheduleSnapshot, instant: Date): Plann
   assertValidTimezone(schedule.timezone);
 
   const current = localParts(instant, schedule.timezone);
-  const today = { year: current.year, month: current.month, day: current.day };
-  const yesterday = previousCalendarDate(current.year, current.month, current.day);
-
-  return fixedCandidate(schedule, instant, today) ?? fixedCandidate(schedule, instant, yesterday) ?? NONE;
+  // The most recent start for each configured weekday is sufficient:
+  // all starts share the same duration, and the weekday pattern repeats.
+  for (let daysBack = 0; daysBack <= 7; daysBack += 1) {
+    const date = earlierCalendarDate(current.year, current.month, current.day, daysBack);
+    const candidate = fixedCandidate(schedule, instant, date);
+    if (candidate) return candidate;
+  }
+  return NONE;
 }
 
 function resolve12x36(schedule: WorkShiftScheduleSnapshot, instant: Date): PlannedShiftWindow {
   assertValidTimezone(schedule.timezone);
   if (!schedule.cycleAnchorAt) throw new Error("cycleAnchorAt é obrigatório para escala 12x36");
+  const anchorMs = schedule.cycleAnchorAt.getTime();
+  if (!Number.isFinite(anchorMs)) throw new Error("cycleAnchorAt inválido para escala 12x36");
   if (schedule.cycleWorkMinutes !== 720) throw new Error("cycleWorkMinutes deve ser 720 na escala 12x36");
   if (schedule.cycleRestMinutes !== 2160) throw new Error("cycleRestMinutes deve ser 2160 na escala 12x36");
   if (schedule.plannedDurationMinutes !== 720) throw new Error("plannedDurationMinutes deve ser 720 na escala 12x36");
 
   const workMs = 720 * 60_000;
   const cycleMs = (720 + 2160) * 60_000;
-  const delta = instant.getTime() - schedule.cycleAnchorAt.getTime();
+  const delta = instant.getTime() - anchorMs;
   const cycleIndex = Math.floor(delta / cycleMs);
-  const plannedStartAt = new Date(schedule.cycleAnchorAt.getTime() + cycleIndex * cycleMs);
+  const plannedStartAt = new Date(anchorMs + cycleIndex * cycleMs);
   const plannedEndAt = new Date(plannedStartAt.getTime() + workMs);
 
   if (instant < plannedStartAt || instant >= plannedEndAt) return NONE;
@@ -158,6 +164,8 @@ export function resolvePlannedShift(schedule: WorkShiftScheduleSnapshot, instant
       return resolve12x36(schedule, instant);
     case "custom_cycle":
       throw new Error("custom_cycle ainda não é suportado na D-007B inicial");
+    default:
+      throw new Error("Tipo de escala inválido.");
   }
 }
 
