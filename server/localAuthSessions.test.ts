@@ -47,3 +47,30 @@ describe("persistent local JWT session validation", () => {
     expect(sessionRegistryAllows(identity, row, new Date("2026-11-07T12:00:00Z"))).toBe(false);
   });
 });
+
+
+describe("F01 session registry regression", () => {
+  it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects invalid user identity %s even when registry matches",
+    userId => {
+      expect(sessionRegistryAllows(
+        { ...identity, userId },
+        { userId, expiresAt: identity.expiresAt, revokedAt: null },
+        now,
+      )).toBe(false);
+    },
+  );
+
+  it("rejects invalid expiry and invalid validation clock", () => {
+    const row = { userId: identity.userId, expiresAt: identity.expiresAt, revokedAt: null };
+    expect(sessionRegistryAllows({ ...identity, expiresAt: new Date(NaN) }, row, now)).toBe(false);
+    expect(sessionRegistryAllows(identity, row, new Date(NaN))).toBe(false);
+  });
+
+  it("rejects replay of a revoked session across repeated registry checks", () => {
+    const row = { userId: identity.userId, expiresAt: identity.expiresAt, revokedAt: now };
+    for (let i = 0; i < 10; i++) {
+      expect(sessionRegistryAllows(identity, row, new Date(now.getTime() + i))).toBe(false);
+    }
+  });
+});
