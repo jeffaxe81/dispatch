@@ -79,6 +79,16 @@ describe("empacotamento Docker para produção", () => {
     expect(stage).toContain('CMD ["--help"]');
   });
 
+  it("homologa a imagem de recuperação somente na integração e sem rede durante a execução", () => {
+    const job = YAML.parse(qualityWorkflow).jobs["integration-recovery-image"];
+    expect(job.if).toBe("github.ref == 'refs/heads/integration/master-30-frentes'");
+    const command = job.steps[1].run;
+    expect(command).toContain("docker build --target recovery");
+    expect(command).toContain("--network none --read-only --cap-drop ALL");
+    expect(command).toContain("mysqldump --version");
+    expect(command).toContain("invalid-command");
+  });
+
   it("mantém os nomes explícitos de constraints dentro do limite de 64 caracteres do MySQL", () => {
     const migrationDir = path.join(root, "drizzle");
     const offenders = fs

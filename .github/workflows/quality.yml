@@ -33,6 +33,36 @@ jobs:
           printf 'Runner OS: %s\n' "$RUNNER_OS"
           bash --version | head -n 1
 
+  integration-recovery-image:
+    name: Homologação isolada da imagem de recuperação
+    if: github.ref == 'refs/heads/integration/master-30-frentes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Obter candidato exato
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Compilar e verificar recuperação sem serviços externos
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          image="axe-dispatch-recovery-ci:${GITHUB_SHA}"
+          trap 'docker image rm "$image" >/dev/null 2>&1 || true' EXIT
+          docker build --target recovery --tag "$image" .
+          test "$(docker image inspect --format '{{.Config.User}}' "$image")" = "1000:1000"
+          opts=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m --tmpfs /var/lib/mysql:rw,noexec,nosuid,nodev,size=16m)
+          docker run "${opts[@]}" "$image" --help | grep -F "AXE Dispatch recovery administration"
+          docker run "${opts[@]}" --entrypoint /bin/sh "$image" -ec 'test "$(id -u)" = 1000; mysql --version; mysqldump --version; ! command -v mysqlsh'
+          set +e
+          docker run "${opts[@]}" "$image" invalid-command
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+
   quality:
     name: Instalação, testes e build
     runs-on: ubuntu-latest
