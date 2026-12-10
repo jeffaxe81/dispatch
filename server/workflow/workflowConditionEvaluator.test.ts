@@ -143,3 +143,20 @@ describe("D-012G no-code condition evaluator", () => {
     }).success).toBe(false);
   });
 });
+
+describe("F14/F18 — limite antes do parser", () => {
+  it("rejeita profundidade excessiva mesmo no ramo não avaliado", async () => {
+    const { evaluateWorkflowCondition, MAX_WORKFLOW_CONDITION_DEPTH } = await loadEvaluator();
+    let deep: unknown = { field: "input.enabled", operator: "present" };
+    for (let i = 0; i <= MAX_WORKFLOW_CONDITION_DEPTH; i++) deep = { all: [deep] };
+    expect(() => evaluateWorkflowCondition({ any: [
+      { field: "input.enabled", operator: "present" }, deep,
+    ] }, context)).toThrow(/profundidade/i);
+  });
+  it("rejeita estrutura cíclica antes do parser recursivo", async () => {
+    const { evaluateWorkflowCondition } = await loadEvaluator();
+    const cyclic: { all: unknown[] } = { all: [] };
+    cyclic.all.push(cyclic);
+    expect(() => evaluateWorkflowCondition(cyclic, context)).toThrow(/profundidade/i);
+  });
+});
