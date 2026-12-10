@@ -143,7 +143,15 @@ export async function loginWithLocalCredentials(input: { username: string; passw
     }).where(and(eq(users.id, user.id), eq(users.passwordHash, user.passwordHash), eq(users.active, true)));
     throw invalidCredentials;
   }
-  await db.update(users).set({ failedLoginAttempts: 0, lockedUntil: null, lastSignedIn: new Date() }).where(eq(users.id, user.id));
+  const [updated] = await db.update(users)
+    .set({ failedLoginAttempts: 0, lockedUntil: null, lastSignedIn: new Date() })
+    .where(and(
+      eq(users.id, user.id),
+      eq(users.active, true),
+      eq(users.passwordHash, user.passwordHash),
+      sql`(${users.lockedUntil} IS NULL OR ${users.lockedUntil} <= CURRENT_TIMESTAMP)`,
+    ));
+  if (updated.affectedRows !== 1) throw invalidCredentials;
   return user;
 }
 
