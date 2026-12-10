@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getDb } from "./db";
 import { registerLocalAuthSession } from "./localAuthSessions";
 
@@ -53,7 +53,30 @@ function fakeDatabase(row: CredentialRow | undefined, failInsert = false) {
 }
 
 describe("atomic local JWT session registration", () => {
-  beforeEach(() => vi.mocked(getDb).mockReset());
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-06T09:00:00.000Z"));
+    vi.mocked(getDb).mockReset();
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("rejects invalid session identities before touching the database", async () => {
+    for (const invalid of [
+      { ...identity, userId: 0 },
+      { ...identity, userId: Number.MAX_SAFE_INTEGER + 1 },
+      { ...identity, expiresAt: new Date(NaN) },
+    ]) {
+      await expect(registerLocalAuthSession(invalid, "verified-hash")).rejects.toThrow(/Identidade/);
+    }
+    expect(getDb).not.toHaveBeenCalled();
+  });
+
+  it("rejects sessions that expire before registration completes", async () => {
+    const trace = fakeDatabase({ active: true, passwordHash: "verified-hash", lockedUntil: null });
+    vi.setSystemTime(identity.expiresAt);
+    await expect(registerLocalAuthSession(identity, "verified-hash")).rejects.toThrow(/Sessão expirada/);
+    expect(trace).toEqual(["transaction:start", "lock:update"]);
+  });
 
   it("locks the account row before inserting the session within a transaction", async () => {
     const trace = fakeDatabase({ active: true, passwordHash: "verified-hash", lockedUntil: null });
