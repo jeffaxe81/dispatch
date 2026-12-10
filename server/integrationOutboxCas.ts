@@ -215,6 +215,7 @@ export function buildIntegrationOutboxResolution(
 ): IntegrationOutboxSnapshot {
   validateIntegrationOutboxSnapshot(current);
   assertEpoch(input.nowEpochMs, "relógio");
+  if (input.nowEpochMs === null) throw new Error("Relógio inválido.");
   if (current.status !== "leased") throw new Error("Somente lease ativo pode ser resolvido.");
   requiredText(input.leaseToken, "Lease token", 160);
   if (input.leaseToken !== current.leaseToken) {
@@ -328,6 +329,7 @@ export function createIntegrationOutboxMySqlStorage(db: IntegrationDb) {
       assertInteger(input.deliveryId, "ID da entrega");
       assertInteger(input.expectedVersion, "Versão", 0);
       assertEpoch(input.nowEpochMs, "relógio CAS");
+      if (input.nowEpochMs === null) throw new Error("Relógio CAS inválido.");
       if (input.current.organizationId !== input.organizationId
         || input.next.organizationId !== input.organizationId
         || input.current.deliveryId !== input.deliveryId
@@ -348,6 +350,11 @@ export function createIntegrationOutboxMySqlStorage(db: IntegrationDb) {
         }
       } else if (current.leaseExpiresAtMs === null || current.leaseExpiresAtMs <= input.nowEpochMs) {
         throw new Error("Lease expirado não pode confirmar transição CAS.");
+      }
+      if (current.status === "leased" && next.status === "pending") {
+        if (current.attempts >= current.maxAttempts) throw new Error("Limite de tentativas esgotado: retry proibido.");
+        if (next.nextAttemptAtMs === null || next.nextAttemptAtMs <= input.nowEpochMs)
+          throw new Error("Próxima tentativa deve ocorrer no futuro.");
       }
       const eligibilityCondition = current.status === "pending"
         ? or(
