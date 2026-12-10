@@ -6,7 +6,7 @@ import { getDb } from "./db";
 import { recordDeniedPermission } from "./deniedPermissionAudit";
 import { ENV } from "./_core/env";
 import { managedProfileUnavailable, requiresManagedProfile } from "./managedProfilePolicy";
-import { filterCanonicalGlobalPermissions, isCanonicalGlobalScope } from "./accessPolicies";
+import { filterCanonicalGlobalPermissions, isCanonicalGlobalScope, isRoleScopeAssignmentValid } from "./accessPolicies";
 import { filterRolePermissionCodes, isReservedHomologationCode, mustUseDynamicAuthorization } from "../shared/homologationProfiles";
 
 export type PermissionCode = string;
@@ -66,7 +66,11 @@ export function evaluateTeamScope(assignments: AccessAssignment[], team: { organ
   if (activeOrganizationId !== undefined && activeOrganizationId !== null && team.organizationId !== activeOrganizationId) return false;
   return assignments.some(assignment => {
     if (assignment.defaultScope === "global") return isCanonicalGlobalScope(assignment);
-    if (assignment.teamId === team.id) return true;
+    if (!isRoleScopeAssignmentValid(assignment)) return false;
+    if (assignment.organizationId !== null && assignment.organizationId !== team.organizationId) return false;
+    if (assignment.teamId === team.id) {
+      return assignment.organizationalUnitId === null || assignment.organizationalUnitId === team.organizationalUnitId;
+    }
     if (assignment.defaultScope === "organizacao") return assignment.organizationId !== null && assignment.organizationId === team.organizationId;
     if (["unidade", "departamento", "grupo"].includes(assignment.defaultScope)) {
       return assignment.organizationId === team.organizationId && assignment.organizationalUnitId !== null && assignment.organizationalUnitId === team.organizationalUnitId;
