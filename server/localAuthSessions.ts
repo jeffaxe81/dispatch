@@ -97,6 +97,9 @@ export async function registerLocalAuthSession(
   expectedPasswordHash: string,
 ): Promise<void> {
   const hash = hashLocalSessionId(identity.jti);
+  if (!Number.isSafeInteger(identity.userId) || identity.userId <= 0 ||
+      !(identity.expiresAt instanceof Date) || !Number.isFinite(identity.expiresAt.getTime()))
+    throw new Error("Identidade de sessão inválida.");
   if (!expectedPasswordHash || typeof expectedPasswordHash !== "string")
     throw new Error("Credenciais de sessão inválidas.");
   const db = await requireSessionDb();
@@ -112,8 +115,11 @@ export async function registerLocalAuthSession(
       .where(eq(users.id, identity.userId))
       .limit(1)
       .for("update"))[0];
-    if (!credentialSnapshotMatches(current, expectedPasswordHash))
+    const now = new Date();
+    if (!credentialSnapshotMatches(current, expectedPasswordHash, now))
       throw new Error("Credenciais alteradas durante a autenticação. Entre novamente.");
+    if (identity.expiresAt.getTime() <= now.getTime())
+      throw new Error("Sessão expirada durante a autenticação. Entre novamente.");
     await tx.insert(localAuthSessions).values({
       sessionHash: hash,
       userId: identity.userId,
