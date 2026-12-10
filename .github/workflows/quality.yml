@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main, "feat/d012i-*", "feat/d012j-*"]
   push:
-    branches: [main, "feat/d012j-*"]
+    branches: [main, "feat/d012j-*", "integration/master-30-frentes"]
   workflow_dispatch: {}
 
 permissions:
