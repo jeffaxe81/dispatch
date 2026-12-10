@@ -148,3 +148,13 @@ describe("decisão de permissões RBAC", () => {
     expect(hasAdministratorAssignmentForOrganization(tenantAdmin as any, 0)).toBe(false);
   });
 });
+
+describe("F02 — contas inativas", () => {
+  it("nega permissões efetivas legadas e dinâmicas, inclusive catálogo vazio", () => {
+    for (const hasDynamicAssignments of [false, true]) {
+      for (const catalog of [[], ["system.configure", "users.edit"]]) {
+        expect(resolveEffectivePermissions({ active: false, operationalRole: "administrador", hasDynamicAssignments, dynamicPermissions: ["system.configure", "users.edit"] }, catalog)).toEqual([]);
+      }
+    }
+  });
+});
