@@ -39,6 +39,23 @@ describe("empacotamento Docker para produção", () => {
     expect(dockerfile).toContain('CMD ["pnpm", "db:migrate"]');
   });
 
+  it("mantém migração sem root e cache Corepack acessível ao executor", () => {
+    const migration = dockerfile.split("FROM dependencies AS migration")[1].split("\nFROM ")[0];
+    expect(dockerfile).toContain("ENV COREPACK_HOME=/opt/corepack");
+    expect(migration).toContain("chown -R node:node /opt/corepack");
+    expect(migration).toContain("USER node");
+    expect(migration).toContain('CMD ["pnpm", "db:migrate"]');
+  });
+
+  it("separa o build da CLI de recuperação e remove gerenciadores do runtime", () => {
+    const recovery = dockerfile.split("FROM dependencies AS recovery-build")[1].split("\nFROM ")[0];
+    expect(recovery).toContain("pnpm exec esbuild server/recovery/cli.ts");
+    expect(recovery).toContain("--outfile=/app/recovery-dist/cli.mjs");
+    const runtime = dockerfile.split("FROM node:24-bookworm-slim AS runtime")[1];
+    expect(runtime).toContain("RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack");
+    expect(runtime).toContain('CMD ["node", "dist/index.js"]');
+  });
+
   it("mantém os nomes explícitos de constraints dentro do limite de 64 caracteres do MySQL", () => {
     const migrationDir = path.join(root, "drizzle");
     const offenders = fs
