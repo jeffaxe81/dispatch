@@ -158,3 +158,28 @@ describe("F02 — contas inativas", () => {
     }
   });
 });
+
+describe("F03 — consistência de escopo multi-tenant", () => {
+  const team = { id: 7, organizationId: 10, organizationalUnitId: 20 };
+  const grant = { roleCode: "agente_campo", defaultScope: "equipe" as const, organizationId: 10, organizationalUnitId: 20, teamId: 7 };
+
+  it("preserva o acesso de equipe com vínculos consistentes e o grant legado sem vínculos opcionais", () => {
+    expect(evaluateTeamScope([grant], team, 10)).toBe(true);
+    expect(evaluateTeamScope([{ ...grant, organizationId: null, organizationalUnitId: null }], team, 10)).toBe(true);
+  });
+
+  it("nega vínculo de outra organização mesmo quando o ID da equipe coincide", () => {
+    expect(evaluateTeamScope([{ ...grant, organizationId: 11 }], team, 10)).toBe(false);
+    expect(evaluateTeamScope([{ ...grant, organizationId: 11 }], team)).toBe(false);
+  });
+
+  it("nega vínculo de outra unidade mesmo quando o ID da equipe coincide", () => {
+    expect(evaluateTeamScope([{ ...grant, organizationalUnitId: 21 }], team, 10)).toBe(false);
+  });
+
+  it("nega identificadores de escopo inválidos e preserva a fronteira do tenant ativo", () => {
+    expect(evaluateTeamScope([{ ...grant, organizationId: 0 }], team)).toBe(false);
+    expect(evaluateTeamScope([{ ...grant, organizationalUnitId: -1 }], team)).toBe(false);
+    expect(evaluateTeamScope([grant], team, 11)).toBe(false);
+  });
+});
