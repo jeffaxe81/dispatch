@@ -63,6 +63,13 @@ export function createEmbeddedApplicationCspMiddleware(
       "Content-Security-Policy",
       mergeEmbeddedApplicationFrameSrcCsp(currentPolicy, applications),
     );
+    response.setHeader(
+      "Content-Security-Policy-Report-Only",
+      mergeEmbeddedApplicationFrameSrcCsp(
+        "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'self';",
+        applications,
+      ),
+    );
     next();
   };
 }
