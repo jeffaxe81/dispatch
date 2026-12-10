@@ -1,6 +1,6 @@
 import express, { type Express } from "express";
 import type { Server } from "node:http";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const dependencyMocks = vi.hoisted(() => ({
   getDb: vi.fn(),
@@ -63,6 +63,10 @@ function createChecks(
     ...overrides,
   };
 }
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
 
 afterEach(async () => {
   await Promise.all(
