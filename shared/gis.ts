@@ -51,5 +51,5 @@ export function haversineDistanceMeters(origin: GeoPoint, destination: GeoPoint)
   const a = Math.sin(deltaLat / 2) ** 2
     + Math.cos(lat1) * Math.cos(lat2) * Math.sin(deltaLon / 2) ** 2;
 
-  return 2 * earthRadiusMeters * Math.asin(Math.sqrt(a));
+  return 2 * earthRadiusMeters * Math.asin(Math.sqrt(Math.max(0, Math.min(1, a))));
 }
