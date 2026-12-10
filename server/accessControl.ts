@@ -136,7 +136,7 @@ export async function getEffectiveAccess(user: CurrentUser) {
     hasDynamicAssignments: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole) || requiresManagedProfile({ role: user.role, openId: user.openId, ownerOpenId: ENV.ownerOpenId, hasAssignmentHistory: snapshot.hasAssignmentHistory }),
     dynamicPermissions: snapshot.permissions };
   const permissions = resolveEffectivePermissions(input, catalog.map(row => row.code));
-  return { permissions, assignments: snapshot.assignments, usesDynamicRoles: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole) || requiresManagedProfile({ role: user.role, openId: user.openId, ownerOpenId: ENV.ownerOpenId, hasAssignmentHistory: snapshot.hasAssignmentHistory }), isSuperAdministrator: user.role === "admin" || user.openId === ENV.ownerOpenId || hasSuperAdministratorAssignment(snapshot.assignments) };
+  return { permissions, assignments: snapshot.assignments, usesDynamicRoles: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole) || requiresManagedProfile({ role: user.role, openId: user.openId, ownerOpenId: ENV.ownerOpenId, hasAssignmentHistory: snapshot.hasAssignmentHistory }), isSuperAdministrator: user.active && (user.role === "admin" || user.openId === ENV.ownerOpenId || hasSuperAdministratorAssignment(snapshot.assignments)) };
 }
 
 export async function assertPermission(user: CurrentUser, permission: PermissionCode) {
@@ -202,6 +202,7 @@ export async function assertAdminAccess(user: CurrentUser) {
 }
 
 export async function assertSuperAdministrator(user: CurrentUser) {
+  if (!user.active) throw new TRPCError({ code: "FORBIDDEN", message: "Usuário operacional inativo." });
   if (user.role === "admin" || user.openId === ENV.ownerOpenId) return;
   const snapshot = await getAccessSnapshot(user.id);
   if (hasSuperAdministratorAssignment(snapshot.assignments)) return;
