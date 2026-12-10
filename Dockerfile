@@ -1,4 +1,6 @@
 # syntax=docker/dockerfile:1
+# Candidate base; use a verified registry digest for release homologation.
+ARG RECOVERY_MYSQL_BASE=mysql:8.4
 
 FROM node:24-bookworm-slim AS base
 WORKDIR /app
@@ -30,6 +32,30 @@ RUN pnpm install --prod --frozen-lockfile
 FROM dependencies AS recovery-build
 COPY . .
 RUN pnpm exec esbuild server/recovery/cli.ts --platform=node --packages=external --bundle --format=esm --outfile=/app/recovery-dist/cli.mjs
+
+FROM ${RECOVERY_MYSQL_BASE} AS recovery
+USER root
+RUN set -eux; rpm -e --test mysql-shell; rpm -e mysql-shell; \
+    if rpm -q mysql-shell; then exit 1; fi; \
+    rm -f /usr/local/bin/gosu; \
+    if test -d /usr/lib/mysqlsh; then \
+      find /usr/lib/mysqlsh -type f -name '*.pyc' -path '*/__pycache__/*' -exec sh -ec 'for f do if rpm -qf "$f" >/dev/null 2>&1; then exit 1; fi; rm -- "$f"; done' sh {} +; \
+      find /usr/lib/mysqlsh -depth -type d -empty -delete; \
+    fi; \
+    test ! -e /usr/lib/mysqlsh; test ! -e /usr/local/bin/gosu; \
+    if command -v mysqlsh; then exit 1; fi; \
+    mysql --version; mysqldump --version
+COPY --from=migration /usr/local/bin/node /usr/local/bin/node
+WORKDIR /work
+COPY --from=production-dependencies /app/node_modules ./node_modules
+COPY --from=recovery-build /app/recovery-dist/cli.mjs ./cli.mjs
+COPY --chmod=0644 package.json ./package.json
+COPY drizzle ./drizzle
+RUN chmod -R a+rX /work/drizzle && chmod 0644 /work/cli.mjs
+ENV NODE_ENV=production HOME=/tmp TMPDIR=/tmp
+USER 1000:1000
+ENTRYPOINT ["/usr/local/bin/node", "/work/cli.mjs"]
+CMD ["--help"]
 
 FROM node:24-bookworm-slim AS runtime
 WORKDIR /app

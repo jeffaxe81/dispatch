@@ -56,6 +56,29 @@ describe("empacotamento Docker para produção", () => {
     expect(runtime).toContain('CMD ["node", "dist/index.js"]');
   });
 
+  it("mantém o executor de recuperação isolado e sob demanda", () => {
+    const recovery = compose.services?.recovery;
+    expect(recovery.profiles).toEqual(["recovery"]);
+    expect(recovery.build.target).toBe("recovery");
+    expect(recovery.command).toEqual(["--help"]);
+    expect(recovery.restart).toBe("no");
+    expect(recovery.read_only).toBe(true);
+    expect(recovery.cap_drop).toEqual(["ALL"]);
+    expect(recovery.security_opt).toContain("no-new-privileges:true");
+    expect(recovery.ports).toBeUndefined();
+    expect(recovery.depends_on).toBeUndefined();
+    expect(recovery.env_file).toEqual([{ path: "${RECOVERY_ENV_FILE:-.env.recovery}", required: false }]);
+    expect(recovery.tmpfs).toEqual([
+      "/tmp:rw,noexec,nosuid,nodev,size=128m",
+      "/var/lib/mysql:rw,noexec,nosuid,nodev,size=16m",
+    ]);
+    const stage = dockerfile.split("FROM ${RECOVERY_MYSQL_BASE} AS recovery")[1].split("\nFROM ")[0];
+    expect(stage).toContain("USER 1000:1000");
+    expect(stage).toContain("rpm -e --test mysql-shell");
+    expect(stage).toContain('ENTRYPOINT ["/usr/local/bin/node", "/work/cli.mjs"]');
+    expect(stage).toContain('CMD ["--help"]');
+  });
+
   it("mantém os nomes explícitos de constraints dentro do limite de 64 caracteres do MySQL", () => {
     const migrationDir = path.join(root, "drizzle");
     const offenders = fs

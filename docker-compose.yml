@@ -69,6 +69,28 @@ services:
       retries: 3
       start_period: 20s
 
+  recovery:
+    profiles: ["recovery"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: recovery
+      args:
+        RECOVERY_MYSQL_BASE: ${RECOVERY_MYSQL_BASE:-mysql:8.4}
+    restart: "no"
+    command: ["--help"]
+    env_file:
+      - path: ${RECOVERY_ENV_FILE:-.env.recovery}
+        required: false
+    networks:
+      - dispatch-net
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+      - /var/lib/mysql:rw,noexec,nosuid,nodev,size=16m
+
 volumes:
   dispatch_mysql_data:
 
