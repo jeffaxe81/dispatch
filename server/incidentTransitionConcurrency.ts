@@ -16,7 +16,8 @@ export function assertCurrentIncidentTransition(
       message: "A ocorrência foi alterada por outra sessão. Recarregue a fila antes de tentar novamente.",
     });
   }
-  if (!INCIDENT_TRANSITIONS[currentStatus].includes(nextStatus)) {
+  if (!Object.prototype.hasOwnProperty.call(INCIDENT_TRANSITIONS, currentStatus) ||
+      !INCIDENT_TRANSITIONS[currentStatus].includes(nextStatus)) {
     throw new TRPCError({
       code: "CONFLICT",
       message: "A situação atual da ocorrência não permite essa transição. Recarregue os dados.",
