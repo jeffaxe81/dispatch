@@ -32,8 +32,8 @@ export function agentOfflineKey(scope: AgentOfflineScope, type: "list" | "note",
     "." + type + (type === "note" ? "." + incidentId : "");
 }
 function write<T>(storage: StoragePort, key: string, scope: AgentOfflineScope, payload: T, now: number) {
-  if (!Number.isFinite(now) || now < 0) throw new Error("Relógio inválido.");
-  const value: Envelope<T> = { version: 1, scope, createdAt: now, expiresAt: now + AGENT_OFFLINE_TTL_MS, payload };
+  if (!Number.isSafeInteger(now) || now < 0 || now > Number.MAX_SAFE_INTEGER - AGENT_OFFLINE_TTL_MS) throw new Error("Relógio inválido.");
+  const value: Envelope<T> = { version: 1, scope: { userId: scope.userId, organizationId: scope.organizationId, teamId: scope.teamId }, createdAt: now, expiresAt: now + AGENT_OFFLINE_TTL_MS, payload };
   storage.setItem(key, JSON.stringify(value));
 }
 function read<T>(storage: StoragePort, key: string, scope: AgentOfflineScope, validator: (value: unknown) => value is T, now: number): Envelope<T> | null {
@@ -48,7 +48,8 @@ function read<T>(storage: StoragePort, key: string, scope: AgentOfflineScope, va
     if (e.version !== 1 || !e.scope || !validScope(e.scope) ||
       e.scope.userId !== scope.userId || e.scope.organizationId !== scope.organizationId || e.scope.teamId !== scope.teamId ||
       typeof e.createdAt !== "number" || typeof e.expiresAt !== "number" ||
-      !Number.isFinite(now) || e.createdAt > now || e.expiresAt !== e.createdAt + AGENT_OFFLINE_TTL_MS ||
+      !Number.isSafeInteger(e.createdAt) || e.createdAt < 0 || !Number.isSafeInteger(e.expiresAt) ||
+      !Number.isSafeInteger(now) || now < 0 || e.createdAt > now || e.expiresAt !== e.createdAt + AGENT_OFFLINE_TTL_MS ||
       now >= e.expiresAt || !validator(e.payload)) throw new Error("Cache expirado ou não autorizado.");
     return e as Envelope<T>;
   } catch {
