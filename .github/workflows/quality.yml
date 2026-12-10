@@ -5,7 +5,12 @@ on:
     branches: [main, "feat/d012i-*", "feat/d012j-*"]
   push:
     branches: [main, "feat/d012j-*", "integration/master-30-frentes"]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      reconcile_r7:
+        description: 'Gerar proposta R7 de lockfile sem publicar alterações'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,6 +37,80 @@ jobs:
           printf 'Runner inicializado para SHA %s\n' "$GITHUB_SHA"
           printf 'Runner OS: %s\n' "$RUNNER_OS"
           bash --version | head -n 1
+
+  integration-r7-lockfile:
+    name: Gerar proposta de dependências R7
+    if: github.ref == 'refs/heads/integration/master-30-frentes' && github.event_name == 'workflow_dispatch' && inputs.reconcile_r7 == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Obter candidato sem credenciais persistentes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Preparar Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Gerar proposta limitada às versões históricas confirmadas no registro
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          corepack enable
+          test "$(corepack pnpm --version)" = 10.4.1
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import {execFileSync} from 'node:child_process';
+          const targets = {katex:'0.18.2', qs:'6.16.1'};
+          const p = JSON.parse(fs.readFileSync('package.json','utf8'));
+          const ws = fs.readFileSync('pnpm-workspace.yaml','utf8');
+          if (JSON.stringify(p.pnpm?.overrides ?? {}) !== '{}' || /^\s*overrides\s*:/m.test(ws)) throw Error('Overrides existentes: reconciliar antes de prosseguir');
+          for (const [name, version] of Object.entries(targets)) {
+            const actual = JSON.parse(execFileSync('npm',['view',`${name}@${version}`,'version','--json','--registry=https://registry.npmjs.org/'],{encoding:'utf8',timeout:60000}));
+            if (actual !== version) throw Error(`Versão indisponível: ${name}`);
+            for (const group of ['dependencies','devDependencies','optionalDependencies']) {
+              if (Object.hasOwn(p[group] ?? {},name)) p[group][name]=version;
+            }
+          }
+          p.pnpm ??= {};
+          p.pnpm.overrides = targets;
+          fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n');
+          fs.writeFileSync('pnpm-workspace.yaml',ws.trimEnd()+'\n\noverrides:\n'+Object.entries(targets).map(([k,v])=>`  ${k}: "${v}"`).join('\n')+'\n');
+          JS
+          corepack pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile
+          git diff --check
+          test "$(git diff --name-only | LC_ALL=C sort | paste -sd, -)" = "package.json,pnpm-lock.yaml,pnpm-workspace.yaml"
+          mkdir -p "$RUNNER_TEMP/r7-proposal"
+          git diff --binary -- package.json pnpm-lock.yaml pnpm-workspace.yaml > "$RUNNER_TEMP/r7-proposal/r7-proposal.patch"
+          printf "%s\n" "$GITHUB_SHA" > "$RUNNER_TEMP/r7-proposal/base.sha"
+          sha256sum package.json pnpm-lock.yaml pnpm-workspace.yaml > "$RUNNER_TEMP/r7-proposal/dependency-files.sha256"
+      - name: Testar instalação e contratos da proposta
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          corepack pnpm install --frozen-lockfile
+          sha256sum -c "$RUNNER_TEMP/r7-proposal/dependency-files.sha256"
+          corepack pnpm exec vitest run --config vitest.config.ts server/dependencyConfig.test.ts
+          corepack pnpm check
+          corepack pnpm test:unit
+          corepack pnpm build
+          corepack pnpm audit --prod
+          corepack pnpm audit
+          sha256sum -c "$RUNNER_TEMP/r7-proposal/dependency-files.sha256"
+          printf "VALIDATED\n" > "$RUNNER_TEMP/r7-proposal/status.txt"
+      - name: Publicar somente proposta validada
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r7-proposal-${{ github.sha }}
+          path: ${{ runner.temp }}/r7-proposal/
+          if-no-files-found: error
+          retention-days: 7
 
   integration-recovery-image:
     name: Homologação isolada da imagem de recuperação
