@@ -23,6 +23,9 @@ export function sessionRegistryAllows(
   now = new Date(),
 ): boolean {
   return Boolean(
+    Number.isSafeInteger(identity.userId) && identity.userId > 0 &&
+    Number.isFinite(now.getTime()) &&
+    Number.isFinite(identity.expiresAt.getTime()) &&
     row &&
     row.userId === identity.userId &&
     row.revokedAt === null &&
