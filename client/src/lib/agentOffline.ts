@@ -57,13 +57,15 @@ function read<T>(storage: StoragePort, key: string, scope: AgentOfflineScope, va
   }
 }
 function validList(value: unknown): value is AgentOfflineAssignment[] {
-  return Array.isArray(value) && value.length <= MAX_SNAPSHOT && value.every(validAssignment);
+  return Array.isArray(value) && value.length <= MAX_SNAPSHOT && value.every(validAssignment) &&
+    new Set(value.map(item => item.id)).size === value.length;
+}
+function redactAssignment({ id, code, category, status }: AgentOfflineAssignment): AgentOfflineAssignment {
+  return { id, code, category, status };
 }
 /** F041: capture only explicitly authorized, redacted rows after a successful server query. */
 export function saveLastAuthorizedAssignments(storage: StoragePort, scope: AgentOfflineScope, rows: AgentOfflineAssignment[], now = Date.now()) {
-  const safe = rows.slice(0, MAX_SNAPSHOT).map(item => ({
-    id: item.id, code: item.code, category: item.category, status: item.status,
-  }));
+  const safe = rows.slice(0, MAX_SNAPSHOT).map(redactAssignment);
   if (!validList(safe)) throw new Error("Lista offline inválida.");
   write(storage, agentOfflineKey(scope, "list"), scope, safe, now);
 }
@@ -73,7 +75,7 @@ export function loadLastAuthorizedAssignments(storage: StoragePort, scope: Agent
 /** Return the original deadline so the UI can erase already-open snapshots on expiry. */
 export function loadAuthorizedAssignmentSnapshot(storage: StoragePort, scope: AgentOfflineScope, now = Date.now()): { rows: AgentOfflineAssignment[]; expiresAt: number } | null {
   const envelope = read(storage, agentOfflineKey(scope, "list"), scope, validList, now);
-  return envelope ? { rows: envelope.payload, expiresAt: envelope.expiresAt } : null;
+  return envelope ? { rows: envelope.payload.map(redactAssignment), expiresAt: envelope.expiresAt } : null;
 }
 /** F042: manual in-tab note draft, never a server event or a queued mutation. */
 export function saveAgentNoteDraft(storage: StoragePort, scope: AgentOfflineScope, incidentId: number, note: string, now = Date.now()) {
