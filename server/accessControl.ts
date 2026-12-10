@@ -55,6 +55,7 @@ export function evaluatePermission(input: { active: boolean; operationalRole: Op
 }
 
 export function resolveEffectivePermissions(input: { active: boolean; operationalRole: OperationalRole; hasDynamicAssignments: boolean; dynamicPermissions: Iterable<PermissionCode> }, catalog: Iterable<PermissionCode>) {
+  if (!input.active) return [];
   const catalogCodes = Array.from(catalog);
   if (catalogCodes.length > 0) return catalogCodes.filter(code => evaluatePermission(input, code));
   if (input.hasDynamicAssignments) return Array.from(new Set(input.dynamicPermissions));
