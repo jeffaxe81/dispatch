@@ -73,4 +73,11 @@ describe("F01 session registry regression", () => {
       expect(sessionRegistryAllows(identity, row, new Date(now.getTime() + i))).toBe(false);
     }
   });
+
+  it("rejects invalid persisted expiry and accepts only the exact expiry boundary", () => {
+    const row = { userId: identity.userId, expiresAt: identity.expiresAt, revokedAt: null };
+    expect(sessionRegistryAllows(identity, { ...row, expiresAt: new Date(NaN) }, now)).toBe(false);
+    expect(sessionRegistryAllows(identity, row, new Date(identity.expiresAt.getTime() - 1))).toBe(true);
+    expect(sessionRegistryAllows(identity, row, new Date(identity.expiresAt.getTime() + 1))).toBe(false);
+  });
 });
