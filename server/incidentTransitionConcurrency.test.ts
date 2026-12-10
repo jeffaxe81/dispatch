@@ -82,3 +82,14 @@ describe("AXED-F020 — CAS monotônico contra ABA",()=>{
     }
   });
 });
+
+describe("F04 — estados persistidos inválidos", () => {
+  it.each(["desconhecido", "__proto__", "constructor", "toString"])("nega estado %s como conflito operacional", status => {
+    expect(() => assertCurrentIncidentTransition(status as never, "triagem")).toThrow(TRPCError);
+    try {
+      assertCurrentIncidentTransition(status as never, "triagem");
+    } catch (error) {
+      expect((error as TRPCError).code).toBe("CONFLICT");
+    }
+  });
+});
