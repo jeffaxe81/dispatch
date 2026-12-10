@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Request } from "express";
 import { COOKIE_NAME } from "@shared/const";
-import { registerLocalAuthSession, revokeLocalAuthSession } from "./localAuthSessions";
+import { isLocalAuthSessionActive, registerLocalAuthSession, revokeLocalAuthSession } from "./localAuthSessions";
 
 // Tests keep the database write isolated while exercising real JWT signing.
 vi.mock("./localAuthSessions", () => ({
@@ -9,7 +9,7 @@ vi.mock("./localAuthSessions", () => ({
   isLocalAuthSessionActive: vi.fn(async () => true),
   revokeLocalAuthSession: vi.fn(async () => {}),
 }));
-import { createLocalSessionToken, hashLocalPassword, nextLoginFailure, normalizeUsername, revokeLocalSessionFromRequest, verifyLocalPassword, verifyLocalSessionToken } from "./localAuth";
+import { authenticateLocalRequest, createLocalSessionToken, hashLocalPassword, nextLoginFailure, normalizeUsername, revokeLocalSessionFromRequest, verifyLocalPassword, verifyLocalSessionToken } from "./localAuth";
 import { getMenuItems } from "../client/src/components/DashboardLayout";
 
 describe("autenticação local", () => {
@@ -90,6 +90,21 @@ describe("autenticação local", () => {
   it("nega identificadores de usuário incorretos antes de assinar", async () => {
     await expect(createLocalSessionToken(0, verifiedHash)).rejects.toThrow("Usuário inválido");
     await expect(createLocalSessionToken(Number.MAX_SAFE_INTEGER + 1, verifiedHash)).rejects.toThrow("Usuário inválido");
+  });
+
+
+  it("nega autenticação HTTP quando a sessão foi revogada", async () => {
+    const token = await createLocalSessionToken(42, verifiedHash);
+    const req = { headers: { cookie: `${COOKIE_NAME}=${token}` } } as unknown as Request;
+    vi.mocked(isLocalAuthSessionActive).mockResolvedValueOnce(false);
+    await expect(authenticateLocalRequest(req)).resolves.toBeNull();
+  });
+
+  it("não autentica quando o registro persistente está indisponível", async () => {
+    const token = await createLocalSessionToken(42, verifiedHash);
+    const req = { headers: { cookie: `${COOKIE_NAME}=${token}` } } as unknown as Request;
+    vi.mocked(isLocalAuthSessionActive).mockRejectedValueOnce(new Error("DB indisponível"));
+    await expect(authenticateLocalRequest(req)).rejects.toThrow("DB indisponível");
   });
 
   it("mantém a navegação adequada para administrador, despachador e agente", () => {
