@@ -32,6 +32,12 @@ async function startServer() {
   if (ENV.isProduction) validateRuntimeEnv();
   await ensureLocalAdministrator();
   const app = express();
+  app.disable("x-powered-by");
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    next();
+  });
   const healthRegistry = createOperationalHealthRegistry();
   const recoveryRuntime = createD011b1RecoveryRuntime({
     audit: event => {
