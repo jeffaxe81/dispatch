@@ -151,3 +151,10 @@ describe("Gate passivo de release AXE Dispatch", () => {
     expect(json).not.toContain("github.com");
   });
 });
+
+it("rejeita relógio inválido sem lançar exceção nem aceitar evidências de release", () => {
+  expect(evaluateDispatchReadiness(withEvidence(original()), new Date(NaN))).toMatchObject({
+    decision: "NO_GO", production_approved: false, manifest_valid: false,
+    evidenced_gates: 0, real_environment_progress_percent: 0,
+  });
+});
