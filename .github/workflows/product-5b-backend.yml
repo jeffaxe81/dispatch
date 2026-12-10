@@ -41,8 +41,8 @@ jobs:
       CAMPAIGN_PARTITION: '0'
       CAMPAIGN_ITERATIONS: '100000'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
       - name: Install dependencies
@@ -75,8 +75,8 @@ jobs:
       CAMPAIGN_PARTITION: ${{ matrix.partition }}
       CAMPAIGN_ITERATIONS: '100000000'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
       - name: Install dependencies
@@ -86,7 +86,7 @@ jobs:
       - name: Execute counted production policy checks
         run: corepack pnpm test:10b:shard
       - name: Retain reproducible evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: campaign-backend-${{ matrix.group }}-${{ matrix.partition }}
           path: artifacts/campaign-10b/backend-${{ matrix.group }}-${{ matrix.partition }}.json
@@ -98,11 +98,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: campaign-backend-*
           merge-multiple: true

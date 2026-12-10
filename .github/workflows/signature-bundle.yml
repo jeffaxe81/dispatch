@@ -18,11 +18,14 @@ on:
       - scripts/test-signature-bundle.test.mjs
       - .github/workflows/signature-bundle.yml
 
+permissions:
+  contents: read
+
 jobs:
   static-validation:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Verify module contract
         run: node --test scripts/test-signature-bundle.test.mjs
       - name: Validate Compose standalone and combined
@@ -39,7 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Prepare ephemeral Compose project
         run: |
           cp .env.example .env
