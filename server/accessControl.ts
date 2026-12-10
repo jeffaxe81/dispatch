@@ -54,6 +54,7 @@ export function evaluatePermission(input: { active: boolean; operationalRole: Op
 }
 
 export function resolveEffectivePermissions(input: { active: boolean; operationalRole: OperationalRole; hasDynamicAssignments: boolean; dynamicPermissions: Iterable<PermissionCode> }, catalog: Iterable<PermissionCode>) {
+  if (!input.active) return [];
   const catalogCodes = Array.from(catalog);
   if (catalogCodes.length > 0) return catalogCodes.filter(code => evaluatePermission(input, code));
   if (input.hasDynamicAssignments) return Array.from(new Set(input.dynamicPermissions));
@@ -133,7 +134,7 @@ export async function getEffectiveAccess(user: CurrentUser) {
     hasDynamicAssignments: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole),
     dynamicPermissions: snapshot.permissions };
   const permissions = resolveEffectivePermissions(input, catalog.map(row => row.code));
-  return { permissions, assignments: snapshot.assignments, usesDynamicRoles: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole), isSuperAdministrator: user.role === "admin" || user.openId === ENV.ownerOpenId || hasSuperAdministratorAssignment(snapshot.assignments) };
+  return { permissions, assignments: snapshot.assignments, usesDynamicRoles: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole), isSuperAdministrator: user.active && (user.role === "admin" || user.openId === ENV.ownerOpenId || hasSuperAdministratorAssignment(snapshot.assignments)) };
 }
 
 export async function assertPermission(user: CurrentUser, permission: PermissionCode) {
@@ -199,6 +200,7 @@ export async function assertAdminAccess(user: CurrentUser) {
 }
 
 export async function assertSuperAdministrator(user: CurrentUser) {
+  if (!user.active) throw new TRPCError({ code: "FORBIDDEN", message: "Usuário operacional inativo." });
   if (user.role === "admin" || user.openId === ENV.ownerOpenId) return;
   const snapshot = await getAccessSnapshot(user.id);
   if (hasSuperAdministratorAssignment(snapshot.assignments)) return;
