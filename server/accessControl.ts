@@ -65,7 +65,9 @@ export function evaluateTeamScope(assignments: AccessAssignment[], team: { organ
   if (activeOrganizationId !== undefined && activeOrganizationId !== null && team.organizationId !== activeOrganizationId) return false;
   return assignments.some(assignment => {
     if (assignment.defaultScope === "global") return isCanonicalGlobalScope(assignment);
-    if (assignment.teamId === team.id) return true;
+    if (assignment.organizationId !== null && assignment.organizationId !== team.organizationId) return false;
+    if (assignment.organizationalUnitId !== null && assignment.organizationalUnitId !== team.organizationalUnitId) return false;
+    if (assignment.teamId !== null) return assignment.teamId === team.id;
     if (assignment.defaultScope === "organizacao") return assignment.organizationId !== null && assignment.organizationId === team.organizationId;
     if (["unidade", "departamento", "grupo"].includes(assignment.defaultScope)) {
       return assignment.organizationId === team.organizationId && assignment.organizationalUnitId !== null && assignment.organizationalUnitId === team.organizationalUnitId;
