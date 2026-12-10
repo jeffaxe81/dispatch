@@ -216,3 +216,48 @@ describe("D-012J J16 — outbox tenant-scoped com CAS/fencing", () => {
     expect(patches).toHaveLength(0);
   });
 });
+
+describe("F06 — relógio e política de retry na persistência", () => {
+  const claim = () => buildIntegrationOutboxClaim(hydrateIntegrationOutbox(row), {
+    nowEpochMs: NOW, workerId: "w", leaseToken: "opaque", leaseDurationMs: 1000,
+  });
+
+  it("rejeita relógio nulo na resolução e na persistência CAS", async () => {
+    const leased = claim();
+    const next = buildIntegrationOutboxResolution(leased, {
+      nowEpochMs: NOW + 100, leaseToken: "opaque", outcome: "delivered",
+    });
+    expect(() => buildIntegrationOutboxResolution(leased, {
+      nowEpochMs: null as never, leaseToken: "opaque", outcome: "delivered",
+    })).toThrow(/relógio/i);
+    const { store, patches } = fakeDb();
+    await expect(store.compareAndSwap({
+      organizationId: 9, deliveryId: 44, expectedVersion: 1, nowEpochMs: null as never,
+      current: leased, next,
+    })).rejects.toThrow(/relógio/i);
+    expect(patches).toHaveLength(0);
+  });
+
+  it("não permite retry esgotado ou sem agendamento futuro mesmo contornando o planner", async () => {
+    const leased = claim();
+    const now = NOW + 100;
+    const retry = buildIntegrationOutboxResolution(leased, {
+      nowEpochMs: now, leaseToken: "opaque", outcome: "retry",
+      failureKind: "timeout", nextAttemptAtMs: now + 100,
+    });
+    const { store, patches } = fakeDb();
+    const base = { organizationId: 9, deliveryId: 44, expectedVersion: 1, nowEpochMs: now };
+    await expect(store.compareAndSwap({
+      ...base, current: { ...leased, attempts: leased.maxAttempts },
+      next: { ...retry, attempts: leased.maxAttempts },
+    })).rejects.toThrow(/tentativas/i);
+    for (const nextAttemptAtMs of [null, now - 1, now]) {
+      await expect(store.compareAndSwap({
+        ...base, current: leased, next: { ...retry, nextAttemptAtMs },
+      })).rejects.toThrow(/futuro/i);
+    }
+    expect(patches).toHaveLength(0);
+    expect(await store.compareAndSwap({ ...base, current: leased, next: retry })).toBe(true);
+    expect(patches).toHaveLength(1);
+  });
+});
