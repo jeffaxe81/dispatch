@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { mustUseDynamicAuthorization } from "../shared/homologationProfiles";
-import { evaluatePermission, evaluateTeamScope, hasAdministratorAssignment, hasAdministratorAssignmentForOrganization, hasSuperAdministratorAssignment, requiresExplicitTeamSelection, resolveEffectivePermissions } from "./accessControl";
+import { evaluatePermission, evaluateTeamScope, hasBaseSuperAdministratorAccess, hasAdministratorAssignment, hasAdministratorAssignmentForOrganization, hasSuperAdministratorAssignment, requiresExplicitTeamSelection, resolveEffectivePermissions } from "./accessControl";
 
 describe("R003 — access.me must not show legacy grants after QA expiry", () => {
   const catalog = ["system.configure", "occurrences.create", "audit.view"];
@@ -181,5 +181,33 @@ describe("F03 — consistência de escopo multi-tenant", () => {
     expect(evaluateTeamScope([{ ...grant, organizationId: 0 }], team)).toBe(false);
     expect(evaluateTeamScope([{ ...grant, organizationalUnitId: -1 }], team)).toBe(false);
     expect(evaluateTeamScope([grant], team, 11)).toBe(false);
+  });
+});
+
+describe("F02/F03 — recuperação administrativa e escopos inválidos", () => {
+  it("exige conta ativa e proprietário explicitamente configurado", () => {
+    const user = { active: true, role: "user" as const, openId: "" };
+    expect(hasBaseSuperAdministratorAccess(user, "")).toBe(false);
+    expect(hasBaseSuperAdministratorAccess({ ...user, openId: "owner" }, "owner")).toBe(true);
+    expect(hasBaseSuperAdministratorAccess({ ...user, openId: "other" }, "owner")).toBe(false);
+    expect(hasBaseSuperAdministratorAccess({ ...user, role: "admin" }, "")).toBe(true);
+    expect(hasBaseSuperAdministratorAccess({ ...user, active: false, role: "admin" }, "")).toBe(false);
+    expect(hasBaseSuperAdministratorAccess({ ...user, active: false, openId: "owner" }, "owner")).toBe(false);
+  });
+
+  it("rejeita escopos administrativos estruturalmente inválidos", () => {
+    const grant = { roleCode: "administrador", defaultScope: "organizacao" as const, organizationId: 10, organizationalUnitId: null, teamId: null };
+    expect(hasAdministratorAssignment([grant])).toBe(true);
+    expect(hasAdministratorAssignmentForOrganization([grant], 10)).toBe(true);
+    for (const malformed of [
+      { ...grant, organizationId: null },
+      { ...grant, teamId: -1 },
+      { ...grant, defaultScope: "unidade" as const },
+      { ...grant, defaultScope: "equipe" as const },
+    ]) {
+      expect(hasAdministratorAssignment([malformed])).toBe(false);
+      expect(hasAdministratorAssignmentForOrganization([malformed], 10)).toBe(false);
+    }
+    expect(hasAdministratorAssignmentForOrganization([{ ...grant, organizationId: Number.MAX_SAFE_INTEGER + 1 }], Number.MAX_SAFE_INTEGER + 1)).toBe(false);
   });
 });
