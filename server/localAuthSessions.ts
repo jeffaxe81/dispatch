@@ -23,6 +23,9 @@ export function sessionRegistryAllows(
   now = new Date(),
 ): boolean {
   return Boolean(
+    Number.isSafeInteger(identity.userId) && identity.userId > 0 &&
+    Number.isFinite(now.getTime()) &&
+    Number.isFinite(identity.expiresAt.getTime()) &&
     row &&
     row.userId === identity.userId &&
     row.revokedAt === null &&
@@ -111,6 +114,8 @@ export async function registerLocalAuthSession(
       .for("update"))[0];
     if (!credentialSnapshotMatches(current, expectedPasswordHash))
       throw new Error("Credenciais alteradas durante a autenticação. Entre novamente.");
+    if (!Number.isFinite(identity.expiresAt.getTime()) || identity.expiresAt.getTime() <= Date.now())
+      throw new Error("Sessão expirada antes do registro. Entre novamente.");
     await tx.insert(localAuthSessions).values({
       sessionHash: hash,
       userId: identity.userId,
