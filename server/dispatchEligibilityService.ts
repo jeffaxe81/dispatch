@@ -73,6 +73,9 @@ export function resolveDispatchMemberEligibility(
     if (input.session.status === "ended") {
       return toMemberEligibility(input, false, "SHIFT_ENDED");
     }
+    if (input.session.status !== "active") {
+      return toMemberEligibility(input, false, "NO_ACTIVE_WORK_SHIFT");
+    }
     return toMemberEligibility(input, true);
   }
 
