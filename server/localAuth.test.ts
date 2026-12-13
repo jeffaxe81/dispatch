@@ -116,3 +116,16 @@ describe("autenticação local", () => {
     expect(fieldAgent).not.toContain("Central");
   });
 });
+
+ describe("M10 password verification bounds", () => {
+  it("rejects an otherwise valid hash with trailing fields", async () => {
+    const password = "senha-local-segura";
+    const hash = await hashLocalPassword(password);
+    await expect(verifyLocalPassword(password, hash + "$extra")).resolves.toBe(false);
+    await expect(verifyLocalPassword(password, hash)).resolves.toBe(true);
+  });
+  it.each([11,257])("rejects password length %i", async length => {
+    const hash = await hashLocalPassword("senha-local-segura");
+    await expect(verifyLocalPassword("a".repeat(length), hash)).resolves.toBe(false);
+  });
+});
