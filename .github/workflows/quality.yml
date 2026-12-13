@@ -36,7 +36,7 @@ jobs:
           set -euo pipefail
           printf 'Runner inicializado para SHA %s\n' "$GITHUB_SHA"
           printf 'Runner OS: %s\n' "$RUNNER_OS"
-          bash --version | head -n 1
+          printf 'Bash version: %s\n' "$BASH_VERSION"
 
   integration-r7-lockfile:
     name: Gerar proposta de dependências R7
