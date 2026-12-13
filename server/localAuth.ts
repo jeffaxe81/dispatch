@@ -40,8 +40,9 @@ export async function hashLocalPassword(password: string, salt = randomBytes(16)
 }
 
 export async function verifyLocalPassword(password: string, encoded: string) {
-  const [algorithm, salt, digest] = encoded.split("$");
-  if (algorithm !== "scrypt" || !salt || !digest) return false;
+  if (!validateLocalPassword(password)) return false;
+  const [algorithm, salt, digest, ...extra] = encoded.split("$");
+  if (algorithm !== "scrypt" || !salt || !digest || extra.length !== 0) return false;
   const derived = (await scrypt(password, salt, 64)) as Buffer;
   const expected = Buffer.from(digest, "base64url");
   return expected.length === derived.length && timingSafeEqual(expected, derived);
