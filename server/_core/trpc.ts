@@ -43,6 +43,10 @@ export const adminProcedure = t.procedure.use(
       throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
     }
 
+    if (currentHomologationRuntimeEnabled()) {
+      await assertHomologationRouteAccess(ctx.user.id, opts.path);
+    }
+
     return next({
       ctx: {
         ...ctx,
