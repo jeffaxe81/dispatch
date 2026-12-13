@@ -53,3 +53,20 @@ describe("P0 — QA route fence before legacy operational handlers",()=>{
     await expect(assertHomologationRouteAccess(4,"incidents.get")).rejects.toMatchObject({code:"FORBIDDEN"});
   });
 });
+
+
+describe("RBAC — integração com middleware tRPC", () => {
+  beforeEach(() => vi.resetAllMocks());
+
+  it("nega rota administrativa fora da allowlist mesmo com perfil legado admin", async () => {
+    give("homolog_observador", ["occurrences.view"]);
+    await expect(assertHomologationRouteAccess(4, "access.assignRole"))
+      .rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+
+  it("propaga falha de consulta sem liberar acesso", async () => {
+    snapshot.mockRejectedValueOnce(new Error("database unavailable"));
+    await expect(assertHomologationRouteAccess(4, "incidents.list"))
+      .rejects.toThrow("database unavailable");
+  });
+});
