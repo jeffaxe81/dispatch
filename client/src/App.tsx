@@ -45,7 +45,7 @@ import Home from "./pages/Home";
 function FieldRestrictedRoute({ component: Component }: { component: React.ComponentType }) {
   const { user, loading } = useAuth();
   const access = trpc.access.me.useQuery(undefined, { retry: false });
-  if (loading || access.isLoading) return null;
+  if (loading || access.isLoading) return <p role="status">Carregando permissões…</p>;
   if (isFieldAgent(user?.operationalRole, access.data?.assignments)) return <Redirect to="/agente" />;
   return <Component />;
 }
