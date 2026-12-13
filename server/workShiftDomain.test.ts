@@ -62,4 +62,17 @@ describe("work shift domain", () => {
     expect(() => resolveWorkShiftTransition(active, "start", startAt)).toThrow("já está em andamento");
     expect(() => resolveWorkShiftTransition(active, "resume", startAt)).toThrow("não está em pausa");
   });
+  it.each(["pause", "resume", "end"] as const)("rejeita %s sem sessão aberta", action => {
+    expect(() => resolveWorkShiftTransition(null, action, startAt)).toThrow("Inicie a jornada");
+  });
+
+  it("rejeita ação desconhecida sem encerrar sessão", () => {
+    expect(() => resolveWorkShiftTransition(active, "invalid" as never, startAt)).toThrow("Ação de jornada inválida");
+  });
+
+  it("rejeita início duplicado e pausa repetida em sessão pausada", () => {
+    const paused = { ...active, status: "paused" as const, pausedAt: startAt };
+    expect(() => resolveWorkShiftTransition(paused, "start", startAt)).toThrow("já está em andamento");
+    expect(() => resolveWorkShiftTransition(paused, "pause", startAt)).toThrow("já está em pausa");
+  });
 });
