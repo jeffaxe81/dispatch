@@ -62,6 +62,9 @@ export function resolveWorkShiftTransition(
   action: WorkShiftAction,
   now = new Date(),
 ): WorkShiftTransitionPlan {
+  if (action !== "start" && action !== "pause" && action !== "resume" && action !== "end") {
+    throw new Error("Ação de jornada inválida.");
+  }
   if (action === "start") {
     if (current) throw new Error("A jornada já está em andamento.");
     return {
