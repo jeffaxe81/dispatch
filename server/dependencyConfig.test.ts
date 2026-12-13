@@ -22,4 +22,22 @@ describe("configuração reproduzível de dependências", () => {
   it("autoriza somente o script de instalação necessário ao build", () => {
     expect(manifest.pnpm?.onlyBuiltDependencies).toEqual(["esbuild"]);
   });
+
+  it("mantém todos os specifiers diretos sincronizados com o importer raiz", () => {
+    const importer = lockfile.importers["."];
+    for (const group of ["dependencies", "devDependencies", "optionalDependencies"]) {
+      const declared = manifest[group] ?? {};
+      const locked = Object.fromEntries(
+        Object.entries(importer[group] ?? {}).map(([name, entry]) => [
+          name, (entry as { specifier: string }).specifier,
+        ]),
+      );
+      expect(locked).toEqual(declared);
+    }
+  });
+
+  it("mantém o formato de lockfile esperado pelo pnpm fixado", () => {
+    expect(String(lockfile.lockfileVersion)).toBe("9.0");
+    expect(workspace.packages).toEqual(["."]);
+  });
 });
