@@ -109,7 +109,7 @@ async function validatePackageRoot(packageRoot: string): Promise<void> {
   }
 }
 
-async function writeOperationReport(
+export async function writeOperationReport(
   packageRoot: string,
   name: "restore" | "verify",
   report: unknown
