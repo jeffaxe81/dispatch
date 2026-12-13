@@ -30,6 +30,9 @@ const storageReferenceSchema = z.strictObject({
 function isSafeRelativeArtifactPath(value: string): boolean {
   if (
     value.length === 0 ||
+    value.includes("\\") ||
+    value.includes("\0") ||
+    /^[A-Za-z]:/.test(value) ||
     posix.isAbsolute(value) ||
     win32.isAbsolute(value)
   ) {
