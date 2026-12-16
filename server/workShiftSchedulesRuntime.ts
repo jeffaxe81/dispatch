@@ -110,13 +110,17 @@ export const workShiftSchedulesRouterDependencies: WorkShiftSchedulesRouterDepen
     const db = await requireScheduleDb();
     return db.transaction(async tx => {
       // Serialize assignment creation on the same user row, even when no assignment exists yet.
-      const [user] = await tx.select({ id: users.id }).from(users)
+      const [user] = await tx.select({ id: users.id, active: users.active, teamId: users.teamId }).from(users)
         .where(eq(users.id, input.userId)).limit(1).for("update");
       if (!user) throw new Error("Usuário não encontrado.");
+      if (!user.active) throw new Error("Usuário inativo.");
       const store = createWorkShiftScheduleDbStore(tx);
       const schedule = await store.findScheduleById(input.scheduleId);
       if (!schedule || !schedule.active) throw new Error("Escala não encontrada ou inativa.");
       assertActorScope(actor, schedule.organizationId, schedule.organizationalUnitId);
+      if (input.teamId !== null && user.teamId !== input.teamId) {
+        throw new Error("Equipe informada não corresponde ao vínculo atual do usuário.");
+      }
       if (input.teamId !== null) {
         const [team] = await tx.select({ organizationId: teams.organizationId, organizationalUnitId: teams.organizationalUnitId, active: teams.active })
           .from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update");
