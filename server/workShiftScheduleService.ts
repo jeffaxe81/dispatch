@@ -151,6 +151,9 @@ export function createWorkShiftScheduleService(store: WorkShiftScheduleStore) {
       if (!schedule || !schedule.active) throw new Error("Escala não encontrada ou inativa.");
       assertScheduleScope(schedule, actor);
 
+      const existing = await store.findExceptions(assignment.id, input.startsAt, input.endsAt);
+      if (existing.length > 0) throw new Error("Já existe uma exceção de escala sobreposta para esta associação.");
+
       return store.insertException({
         assignmentId: input.assignmentId,
         exceptionType: input.exceptionType,
