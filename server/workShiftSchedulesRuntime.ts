@@ -1,4 +1,5 @@
 import { and, eq } from "drizzle-orm";
+import { users } from "../drizzle/schema";
 import { workShiftSchedules } from "../drizzle/workShiftSchema";
 import { getEffectiveAccess } from "./accessControl";
 import { getDb } from "./db";
@@ -106,7 +107,13 @@ export const workShiftSchedulesRouterDependencies: WorkShiftSchedulesRouterDepen
 
   async assignSchedule(input, actor) {
     const db = await requireScheduleDb();
-    return createWorkShiftScheduleService(createWorkShiftScheduleDbStore(db)).createAssignment(input, actor);
+    return db.transaction(async tx => {
+      // Serialize assignment creation on the same user row, even when no assignment exists yet.
+      const [user] = await tx.select({ id: users.id }).from(users)
+        .where(eq(users.id, input.userId)).limit(1).for("update");
+      if (!user) throw new Error("Usuário não encontrado.");
+      return createWorkShiftScheduleService(createWorkShiftScheduleDbStore(tx)).createAssignment(input, actor);
+    });
   },
 
   async addException(input, actor) {
