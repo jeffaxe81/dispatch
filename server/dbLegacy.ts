@@ -1176,12 +1176,15 @@ export async function controlOwnWorkShift(input: {
   const db = await requireDb();
   return db.transaction(async tx => {
     const lockedUser = await tx
-      .select({ id: users.id })
+      .select({ id: users.id, active: users.active, teamId: users.teamId })
       .from(users)
       .where(eq(users.id, input.userId))
       .limit(1)
       .for("update");
     if (!lockedUser[0]) throw new Error("Usuário não encontrado.");
+    if (!lockedUser[0].active || lockedUser[0].teamId !== input.teamId) {
+      throw new Error("Usuário inativo ou vínculo de equipe alterado.");
+    }
 
     const store: WorkShiftStore = {
       async getOpenSession(userId) {
