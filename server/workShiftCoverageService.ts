@@ -290,6 +290,7 @@ export function listWorkShiftCoverage(input: {
   const rows: WorkShiftCoverageRow[] = [];
 
   for (const assignment of input.assignments) {
+    if (!assignment.active || !assignment.schedule.active) continue;
     const base = enumerateBaseWindows(assignment, input.from, input.until);
     const windows = applyExceptions(assignment, base, input.exceptions, input.from, input.until);
     for (const window of windows) {
