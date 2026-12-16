@@ -119,6 +119,11 @@ export function createWorkShiftScheduleService(store: WorkShiftScheduleStore) {
       if (!schedule || !schedule.active) throw new Error("Escala não encontrada ou inativa.");
       assertScheduleScope(schedule, actor);
 
+      if (input.effectiveFrom < schedule.effectiveFrom ||
+          (schedule.effectiveUntil !== null && (input.effectiveUntil === null || input.effectiveUntil > schedule.effectiveUntil))) {
+        throw new Error("Vigência da associação fora da vigência da escala.");
+      }
+
       const overlapUntil = input.effectiveUntil ?? new Date("9999-12-31T23:59:59.999Z");
       const overlaps = await store.findAssignmentsForUser(input.userId, input.effectiveFrom, overlapUntil);
       if (overlaps.length > 0) throw new WorkShiftAssignmentOverlapError();
