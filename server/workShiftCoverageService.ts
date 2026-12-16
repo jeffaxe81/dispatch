@@ -179,7 +179,7 @@ function enumerate12x36(assignment: WorkShiftCoverageAssignment, from: Date, unt
 function enumerateFixed(assignment: WorkShiftCoverageAssignment, from: Date, until: Date): PlannedWindow[] {
   const schedule = assignment.schedule;
   if (!schedule.weekdays?.length) throw new Error("Escala fixa deve informar weekdays.");
-  if (schedule.plannedDurationMinutes <= 0) throw new Error("plannedDurationMinutes deve ser positivo.");
+  if (!Number.isSafeInteger(schedule.plannedDurationMinutes) || schedule.plannedDurationMinutes <= 0) throw new Error("plannedDurationMinutes deve ser positivo.");
   const { hour, minute } = parseTime(schedule.startTimeLocal);
   const seenDates = new Set<string>();
   const windows: PlannedWindow[] = [];
