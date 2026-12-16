@@ -24,6 +24,13 @@ export function createDispatchEligibilityRuntime(dependencies: DispatchEligibili
     async evaluateCandidates(candidates: CandidateTeamPoint[], instant: Date) {
       if (Number.isNaN(instant.getTime())) throw new Error("instant inválido");
 
+      const seenTeams = new Set<number>();
+      for (const candidate of candidates) {
+        if (!Number.isSafeInteger(candidate.teamId) || candidate.teamId <= 0 || seenTeams.has(candidate.teamId)) {
+          throw new Error("Equipe candidata inválida ou duplicada.");
+        }
+        seenTeams.add(candidate.teamId);
+      }
       const teams = await Promise.all(candidates.map(async candidate => {
         const members = await dependencies.loadTeamMembers(candidate.teamId);
         const evaluatedMembers = await Promise.all(members.map(async member => {
