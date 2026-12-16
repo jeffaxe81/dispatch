@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { users } from "../drizzle/schema";
+import { teams, users } from "../drizzle/schema";
 import { workShiftAssignments, workShiftSchedules } from "../drizzle/workShiftSchema";
 import { getEffectiveAccess } from "./accessControl";
 import { getDb } from "./db";
@@ -112,7 +112,19 @@ export const workShiftSchedulesRouterDependencies: WorkShiftSchedulesRouterDepen
       const [user] = await tx.select({ id: users.id }).from(users)
         .where(eq(users.id, input.userId)).limit(1).for("update");
       if (!user) throw new Error("Usuário não encontrado.");
-      return createWorkShiftScheduleService(createWorkShiftScheduleDbStore(tx)).createAssignment(input, actor);
+      const store = createWorkShiftScheduleDbStore(tx);
+      const schedule = await store.findScheduleById(input.scheduleId);
+      if (!schedule || !schedule.active) throw new Error("Escala não encontrada ou inativa.");
+      assertActorScope(actor, schedule.organizationId, schedule.organizationalUnitId);
+      if (input.teamId !== null) {
+        const [team] = await tx.select({ organizationId: teams.organizationId, organizationalUnitId: teams.organizationalUnitId, active: teams.active })
+          .from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update");
+        if (!team || !team.active || team.organizationId !== schedule.organizationId ||
+            (schedule.organizationalUnitId !== null && team.organizationalUnitId !== schedule.organizationalUnitId)) {
+          throw new Error("Equipe inativa ou fora do escopo da escala.");
+        }
+      }
+      return createWorkShiftScheduleService(store).createAssignment(input, actor);
     });
   },
 
