@@ -62,6 +62,7 @@ export function resolveWorkShiftTransition(
   action: WorkShiftAction,
   now = new Date(),
 ): WorkShiftTransitionPlan {
+  if (!Number.isFinite(now.getTime())) throw new Error("Instante de jornada inválido.");
   if (action !== "start" && action !== "pause" && action !== "resume" && action !== "end") {
     throw new Error("Ação de jornada inválida.");
   }
