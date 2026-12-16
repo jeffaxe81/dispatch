@@ -27,6 +27,17 @@ export function createDispatchEligibilityRuntime(dependencies: DispatchEligibili
       const teams = await Promise.all(candidates.map(async candidate => {
         const members = await dependencies.loadTeamMembers(candidate.teamId);
         const evaluatedMembers = await Promise.all(members.map(async member => {
+          // Do not load operational details for inactive or out-of-scope members.
+          if (!member.active || member.teamId !== candidate.teamId) {
+            return resolveDispatchMemberEligibility({
+              userId: member.userId,
+              teamId: candidate.teamId,
+              active: member.active,
+              isTeamMember: member.teamId === candidate.teamId,
+              planning: null,
+              session: null,
+            });
+          }
           const planning = await dependencies.resolvePlanning(member.userId, instant);
           const session = await dependencies.loadCurrentSession(member.userId);
           return resolveDispatchMemberEligibility({
