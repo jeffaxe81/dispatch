@@ -242,6 +242,7 @@ function applyExceptions(
     if (exception.exceptionType !== "extra_call") continue;
     if (!overlaps(exception.startsAt, exception.endsAt, from, until)) continue;
     if (!assignmentWindowOverlaps(assignment, exception.startsAt, exception.endsAt)) continue;
+    if (!scheduleWindowOverlaps(assignment.schedule, exception.startsAt, exception.endsAt)) continue;
     output.push({ plannedStartAt: exception.startsAt, plannedEndAt: exception.endsAt, source: "exception" });
   }
 
