@@ -24,8 +24,11 @@ describe("workflow de qualidade do GitHub", () => {
   it("valida PRs empilhadas D-012I/J e push da série J, mantendo execução manual", () => {
     expect(workflow.on).toEqual({
       pull_request: { branches: ["main", "feat/d012i-*", "feat/d012j-*"] },
-      push: { branches: ["main", "feat/d012j-*"] },
-      workflow_dispatch: {},
+      push: { branches: ["main", "feat/d012j-*", "integration/master-30-frentes"] },
+      workflow_dispatch: { inputs: { reconcile_r7: {
+        description: "Gerar proposta R7 de lockfile sem publicar alterações",
+        type: "boolean", default: false,
+      } } },
     });
   });
 
@@ -52,6 +55,7 @@ describe("workflow de qualidade do GitHub", () => {
     const checkout = actionSteps[0];
     expect(checkout.with).toEqual({
       ref: "${{ github.sha }}",
+      "persist-credentials": false,
     });
 
     const setupNode = actionSteps[1];
@@ -68,23 +72,24 @@ describe("workflow de qualidade do GitHub", () => {
       .filter((step: { run?: string }) => step.run)
       .map((step: { run: string }) => step.run);
 
-    expect(commands).toHaveLength(10);
-    expect(commands.slice(0, 6)).toEqual([
+    expect(commands).toHaveLength(11);
+    expect(commands.slice(0, 7)).toEqual([
       "corepack enable",
       "corepack pnpm install --frozen-lockfile",
+      "git diff --exit-code -- package.json pnpm-lock.yaml pnpm-workspace.yaml",
       "corepack pnpm security:check",
       "corepack pnpm check",
       "corepack pnpm test",
       "corepack pnpm readiness:dispatch",
     ]);
-    expect(commands[6]).toContain("node --test scripts/quality/phase-handoff-audit.nodecheck.mjs");
-    expect(commands[6]).toContain("node scripts/quality/phase-handoff-audit.mjs");
-    expect(commands.slice(7, 9)).toEqual([
+    expect(commands[7]).toContain("node --test scripts/quality/phase-handoff-audit.nodecheck.mjs");
+    expect(commands[7]).toContain("node scripts/quality/phase-handoff-audit.mjs");
+    expect(commands.slice(8, 10)).toEqual([
       "node --test scripts/inventory-external-preflight.test.mjs",
       "corepack pnpm build",
     ]);
-    expect(commands[9]).toContain("docker compose config");
-    expect(commands[9]).toContain("docker compose build app migrate");
+    expect(commands[10]).toContain("docker compose config");
+    expect(commands[10]).toContain("docker compose build app migrate");
   });
 
   it("não usa segredos, integração, escrita ou entrega", () => {
