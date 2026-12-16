@@ -119,7 +119,7 @@ export async function listIncidentsForTenant(tenantId: number, input: IncidentLi
     db.select({ incident: incidents, teamCode: teams.code, teamName: teams.name, vehiclePrefix: vehicles.prefix })
       .from(incidents)
       .innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
-      .leftJoin(teams, eq(incidents.assignedTeamId, teams.id))
+      .leftJoin(teams, and(eq(incidents.assignedTeamId, teams.id), eq(teams.organizationId, tenantId)))
       .leftJoin(vehicles, eq(incidents.assignedVehicleId, vehicles.id))
       .where(where)
       .orderBy(...incidentListOrder(input.sortOrder))
@@ -136,7 +136,7 @@ export async function getIncidentForTenant(tenantId: number, incidentId: number)
   return (await db.select({ incident: incidents, teamCode: teams.code, teamName: teams.name, vehiclePrefix: vehicles.prefix })
     .from(incidents)
     .innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
-    .leftJoin(teams, eq(incidents.assignedTeamId, teams.id))
+    .leftJoin(teams, and(eq(incidents.assignedTeamId, teams.id), eq(teams.organizationId, tenantId)))
     .leftJoin(vehicles, eq(incidents.assignedVehicleId, vehicles.id))
     .where(and(eq(incidents.id, incidentId), eq(incidentTenantScopes.organizationId, tenantId)))
     .limit(1))[0];
@@ -242,7 +242,7 @@ export async function getOperationalReportForTenant(tenantId: number, input: Ope
     return db.select({ incident: incidents, teamCode: teams.code, teamName: teams.name })
       .from(incidents)
       .innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
-      .leftJoin(teams, eq(incidents.assignedTeamId, teams.id))
+      .leftJoin(teams, and(eq(incidents.assignedTeamId, teams.id), eq(teams.organizationId, tenantId)))
       .where(and(...filters)).orderBy(desc(incidents.createdAt));
   };
   const rows = await loadRows(input);
