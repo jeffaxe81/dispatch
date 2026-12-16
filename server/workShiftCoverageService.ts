@@ -296,6 +296,9 @@ export function listWorkShiftCoverage(input: {
     const base = enumerateBaseWindows(assignment, input.from, input.until);
     const windows = applyExceptions(assignment, base, input.exceptions, input.from, input.until);
     for (const window of windows) {
+      if (!overlaps(window.plannedStartAt, window.plannedEndAt, input.from, input.until) ||
+          !assignmentWindowOverlaps(assignment, window.plannedStartAt, window.plannedEndAt) ||
+          !scheduleWindowOverlaps(assignment.schedule, window.plannedStartAt, window.plannedEndAt)) continue;
       if (window.plannedStartAt > now) continue;
       const session = matchSession(assignment, window, input.sessions);
       rows.push({
