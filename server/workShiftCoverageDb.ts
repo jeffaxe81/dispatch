@@ -83,6 +83,7 @@ export async function loadWorkShiftCoverageData(
     .from(workShiftSessions)
     .where(and(
       inArray(workShiftSessions.userId, userIds),
+      inArray(workShiftSessions.scheduleAssignmentId, assignmentIds),
       lt(workShiftSessions.startedAt, input.until),
       or(
         isNull(workShiftSessions.endedAt),
