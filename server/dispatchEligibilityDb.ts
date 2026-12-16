@@ -39,7 +39,7 @@ export function createDispatchEligibilityDbDependencies(
           .select({ id: workShiftSessions.id, status: workShiftSessions.status })
           .from(workShiftSessions)
           .where(eq(workShiftSessions.userId, userId))
-          .orderBy(desc(workShiftSessions.startedAt))
+          .orderBy(desc(workShiftSessions.startedAt), desc(workShiftSessions.id))
           .limit(1)
       )[0];
 
