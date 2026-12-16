@@ -1,6 +1,6 @@
-import { isCanonicalGlobalScope } from "./accessPolicies";
-import { and, eq } from "drizzle-orm";
-import { teams, users } from "../drizzle/schema";
+import { isCanonicalGlobalScope, isRoleScopeAssignmentValid } from "./accessPolicies";
+import { and, eq, gt, isNull, or } from "drizzle-orm";
+import { accessRoles, teams, users, userRoleAssignments } from "../drizzle/schema";
 import { workShiftAssignments, workShiftSchedules } from "../drizzle/workShiftSchema";
 import { getEffectiveAccess } from "./accessControl";
 import { getDb } from "./db";
@@ -127,6 +127,25 @@ export const workShiftSchedulesRouterDependencies: WorkShiftSchedulesRouterDepen
         if (!team || !team.active || team.organizationId !== schedule.organizationId ||
             (schedule.organizationalUnitId !== null && team.organizationalUnitId !== schedule.organizationalUnitId)) {
           throw new Error("Equipe inativa ou fora do escopo da escala.");
+        }
+      }
+      if (input.teamId === null) {
+        const grants = await tx.select({
+          defaultScope: accessRoles.defaultScope,
+          organizationId: userRoleAssignments.organizationId,
+          organizationalUnitId: userRoleAssignments.organizationalUnitId,
+          teamId: userRoleAssignments.teamId,
+        }).from(userRoleAssignments)
+          .innerJoin(accessRoles, eq(accessRoles.id, userRoleAssignments.roleId))
+          .where(and(eq(userRoleAssignments.userId, user.id),
+            eq(userRoleAssignments.active, true), eq(accessRoles.active, true),
+            or(isNull(userRoleAssignments.expiresAt), gt(userRoleAssignments.expiresAt, new Date()))))
+          .for("update");
+        if (!grants.some(grant => isRoleScopeAssignmentValid(grant) &&
+            grant.organizationId === schedule.organizationId &&
+            grant.teamId === null &&
+            (grant.organizationalUnitId === null || grant.organizationalUnitId === schedule.organizationalUnitId))) {
+          throw new Error("Usuário sem atribuição organizacional compatível com a escala.");
         }
       }
       return createWorkShiftScheduleService(store).createAssignment(input, actor);
