@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { users } from "../drizzle/schema";
-import { workShiftSchedules } from "../drizzle/workShiftSchema";
+import { workShiftAssignments, workShiftSchedules } from "../drizzle/workShiftSchema";
 import { getEffectiveAccess } from "./accessControl";
 import { getDb } from "./db";
 import { requireActiveTenant } from "./tenantOperational";
@@ -118,7 +118,12 @@ export const workShiftSchedulesRouterDependencies: WorkShiftSchedulesRouterDepen
 
   async addException(input, actor) {
     const db = await requireScheduleDb();
-    return createWorkShiftScheduleService(createWorkShiftScheduleDbStore(db)).createException(input, actor);
+    return db.transaction(async tx => {
+      const [assignment] = await tx.select({ id: workShiftAssignments.id }).from(workShiftAssignments)
+        .where(eq(workShiftAssignments.id, input.assignmentId)).limit(1).for("update");
+      if (!assignment) throw new Error("Associação de escala não encontrada.");
+      return createWorkShiftScheduleService(createWorkShiftScheduleDbStore(tx)).createException(input, actor);
+    });
   },
 
   async resolveForUser(input, actor) {
