@@ -287,6 +287,7 @@ export function listWorkShiftCoverage(input: {
 }): WorkShiftCoverageRow[] {
   assertRange(input.from, input.until);
   const now = input.now ?? new Date();
+  if (!Number.isFinite(now.getTime())) throw new Error("Instante de cobertura inválido.");
   const rows: WorkShiftCoverageRow[] = [];
 
   for (const assignment of input.assignments) {
