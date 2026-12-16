@@ -1,3 +1,4 @@
+import { isCanonicalGlobalScope } from "./accessPolicies";
 import { and, eq } from "drizzle-orm";
 import { teams, users } from "../drizzle/schema";
 import { workShiftAssignments, workShiftSchedules } from "../drizzle/workShiftSchema";
@@ -33,7 +34,7 @@ async function requireScheduleDb() {
 async function resolveActor(user: Parameters<typeof getEffectiveAccess>[0]): Promise<WorkShiftScheduleActor> {
   const access = await getEffectiveAccess(user);
   const legacyAdministrator = !access.usesDynamicRoles && user.operationalRole === "administrador";
-  const globalAssignment = access.assignments.some(assignment => assignment.defaultScope === "global");
+  const globalAssignment = access.assignments.some(isCanonicalGlobalScope);
 
   if (access.isSuperAdministrator || legacyAdministrator || globalAssignment) {
     return { userId: user.id, organizationId: null, organizationalUnitId: null, permissions: ["*"] };
