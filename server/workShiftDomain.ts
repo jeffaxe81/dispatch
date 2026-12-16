@@ -89,6 +89,11 @@ export function resolveWorkShiftTransition(
   }
 
   if (!current) throw new Error("Inicie a jornada antes desta operação.");
+  if (!Number.isFinite(current.startedAt.getTime()) || current.startedAt > now ||
+      !Number.isSafeInteger(current.pausedSeconds) || current.pausedSeconds < 0 ||
+      (current.pausedAt !== null && (!Number.isFinite(current.pausedAt.getTime()) || current.pausedAt < current.startedAt || current.pausedAt > now))) {
+    throw new Error("Estado temporal da jornada inconsistente.");
+  }
 
   if (action === "pause") {
     if (current.status !== "active") throw new Error("A jornada já está em pausa.");
