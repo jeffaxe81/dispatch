@@ -43,9 +43,10 @@ export async function verifyLocalPassword(password: string, encoded: string) {
   if (!validateLocalPassword(password)) return false;
   const [algorithm, salt, digest, ...extra] = encoded.split("$");
   if (algorithm !== "scrypt" || !salt || !digest || extra.length !== 0) return false;
-  const derived = (await scrypt(password, salt, 64)) as Buffer;
   const expected = Buffer.from(digest, "base64url");
-  return expected.length === derived.length && timingSafeEqual(expected, derived);
+  if (expected.length !== 64 || expected.toString("base64url") !== digest) return false;
+  const derived = (await scrypt(password, salt, 64)) as Buffer;
+  return timingSafeEqual(expected, derived);
 }
 
 export function nextLoginFailure(currentAttempts: number, now = new Date()) {
