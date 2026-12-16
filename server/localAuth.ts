@@ -142,7 +142,12 @@ export async function loginWithLocalCredentials(input: { username: string; passw
     await db.update(users).set({
       lockedUntil: sql`CASE WHEN ${users.failedLoginAttempts} + 1 >= ${MAX_FAILED_ATTEMPTS} THEN GREATEST(COALESCE(${users.lockedUntil}, CURRENT_TIMESTAMP), DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 15 MINUTE)) ELSE ${users.lockedUntil} END`,
       failedLoginAttempts: sql`LEAST(${users.failedLoginAttempts} + 1, ${MAX_FAILED_ATTEMPTS})`,
-    }).where(and(eq(users.id, user.id), eq(users.passwordHash, user.passwordHash), eq(users.active, true)));
+    }).where(and(
+      eq(users.id, user.id),
+      eq(users.passwordHash, user.passwordHash),
+      eq(users.active, true),
+      sql`(${users.lockedUntil} IS NULL OR ${users.lockedUntil} <= CURRENT_TIMESTAMP)`,
+    ));
     throw invalidCredentials;
   }
   const [updated] = await db.update(users)
