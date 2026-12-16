@@ -149,7 +149,7 @@ function scheduleWindowOverlaps(schedule: WorkShiftCoverageSchedule, start: Date
 
 function enumerate12x36(assignment: WorkShiftCoverageAssignment, from: Date, until: Date): PlannedWindow[] {
   const schedule = assignment.schedule;
-  if (!schedule.cycleAnchorAt) throw new Error("cycleAnchorAt é obrigatório para escala 12x36");
+  if (!schedule.cycleAnchorAt || !Number.isFinite(schedule.cycleAnchorAt.getTime())) throw new Error("cycleAnchorAt válido é obrigatório para escala 12x36");
   if (schedule.plannedDurationMinutes !== 720 || schedule.cycleWorkMinutes !== 720 || schedule.cycleRestMinutes !== 2160) {
     throw new Error("Escala 12x36 deve usar 720 minutos de trabalho e 2160 minutos de descanso.");
   }
