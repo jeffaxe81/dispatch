@@ -172,6 +172,8 @@ export async function revokeAllLocalAuthSessions(userId: number): Promise<void> 
 
 /** Only expired records may be expunged, never active revocations. */
 export async function purgeExpiredLocalAuthSessions(now = new Date()): Promise<void> {
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime()) || now.getTime() > Date.now())
+    throw new Error("Limite de expiração inválido.");
   const db = await requireSessionDb();
   await db.delete(localAuthSessions).where(lt(localAuthSessions.expiresAt, now));
 }
