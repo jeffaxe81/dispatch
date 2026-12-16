@@ -85,6 +85,7 @@ export function credentialSnapshotMatches(
   now = new Date(),
 ): boolean {
   return Boolean(
+    Number.isFinite(now.getTime()) &&
     snapshot?.active &&
     snapshot.passwordHash &&
     snapshot.passwordHash === expectedPasswordHash &&
