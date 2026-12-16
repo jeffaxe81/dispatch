@@ -13,9 +13,15 @@ export type IncidentStageSummary = {total: number; observed: number; averageMinu
  * A stage without audited entry is unknown and excluded from the mean.
  */
 export function normalizeIncidentStageSummary(row: {total: unknown; observed: unknown; averageMinutes: unknown}): IncidentStageSummary {
-  const total = Number(row.total);
-  const observed = Number(row.observed);
-  const average = row.averageMinutes === null || row.averageMinutes === undefined ? null : Number(row.averageMinutes);
+  const numeric = (value: unknown): number => {
+    if (typeof value === "number") return value;
+    // MySQL may return COUNT and DECIMAL aggregates as decimal strings.
+    if (typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value)) return Number(value);
+    return NaN;
+  };
+  const total = numeric(row.total);
+  const observed = numeric(row.observed);
+  const average = row.averageMinutes === null ? null : numeric(row.averageMinutes);
   if (!Number.isSafeInteger(total) || !Number.isSafeInteger(observed) || total < 0 || observed < 0 || observed > total ||
     (average !== null && (!Number.isFinite(average) || average < 0)) ||
     (observed === 0 && average !== null) || (observed > 0 && average === null)) {
