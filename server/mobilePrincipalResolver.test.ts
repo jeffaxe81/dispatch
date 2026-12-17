@@ -1,5 +1,5 @@
 import {describe,it,expect,vi} from "vitest";
-import {resolveMobileLabPrincipal,type MobilePrincipalDependencies} from "./mobilePrincipalResolver";
+import {resolveMobileLabFieldAccess,resolveMobileLabPrincipal,type MobilePrincipalDependencies} from "./mobilePrincipalResolver";
 
 const identity={id:31,openId:"lab-agent",role:"user" as const,operationalRole:"agente" as const,teamId:55,active:true};
 const deviceId="DEVICE_TEST_UUID_ABC_12345";
@@ -38,5 +38,23 @@ describe("candidate DB-derived native principal",()=>{
     await expect(resolveMobileLabPrincipal(0,44,deviceId,deps)).rejects.toThrow();
     await expect(resolveMobileLabPrincipal(31,44,"bad",deps)).rejects.toThrow();
     expect(deps.readUser).not.toHaveBeenCalled();
+  });
+});
+
+describe("native field permissions",()=>{
+  it("requires transition and evaluates closure independently",async()=>{
+    const deps=fixture();
+    const result=await resolveMobileLabFieldAccess(31,44,deviceId,deps);
+    expect(result.principal.teamId).toBe(55);
+    expect(result.canClose).toBe(true);
+    expect(deps.teamPermission).toHaveBeenCalledWith(identity,55,"occurrences.transition",44);
+    expect(deps.teamPermission).toHaveBeenCalledWith(identity,55,"occurrences.close",44);
+  });
+  it("never infers closure permission from transition permission",async()=>{
+    const deps=fixture();
+    deps.teamPermission=vi.fn(async(_user,_team,permission)=>{if(permission==="occurrences.close")throw Error("denied");});
+    expect((await resolveMobileLabFieldAccess(31,44,deviceId,deps)).canClose).toBe(false);
+    deps.teamPermission=vi.fn(async(_user,_team,permission)=>{if(permission==="occurrences.transition")throw Error("denied");});
+    await expect(resolveMobileLabFieldAccess(31,44,deviceId,deps)).rejects.toThrow();
   });
 });
