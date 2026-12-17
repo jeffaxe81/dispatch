@@ -202,7 +202,7 @@ const tenantOverrides = router({
         return transitionIncident({ ...input, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     assign: operationalProcedure
-      .input(z.object({ incidentId: z.number().int().positive(), teamId: z.number().int().positive(), vehicleId: z.number().int().positive().optional(), estimatedArrivalMinutes: z.number().int().min(1).max(720).optional() }))
+      .input(z.object({ incidentId: z.number().int().positive(), teamId: z.number().int().positive(), vehicleId: z.number().int().positive().optional(), estimatedArrivalMinutes: z.number().int().min(1).max(720).optional(), expectedStatusRevision: z.number().int().positive().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "dispatch.create");
         const tenantId = await tenantFor(ctx);
@@ -210,8 +210,9 @@ const tenantOverrides = router({
         await assertTeamTenant(tenantId, input.teamId);
         await assertTeamScope(ctx.user, input.teamId, "dispatch.create", tenantId);
         if (input.vehicleId) await assertVehicleTenant(tenantId, input.vehicleId);
+        if (input.expectedStatusRevision !== undefined) assertExpectedIncidentStatusRevision(incident.statusRevision, input.expectedStatusRevision);
         if (!(incident.status === "triagem" || incident.status === "aguardando_despacho")) throw new TRPCError({ code: "BAD_REQUEST", message: "A ocorrência não está disponível para despacho." });
-        return assignTeamToIncident({ ...input, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return assignTeamToIncident({ ...input, expectedStatusRevision: input.expectedStatusRevision ?? incident.statusRevision, expectedTenantId: tenantId, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     respondToAssignment: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), accepted: z.boolean(), note: z.string().trim().max(1000).optional(), expectedStatusRevision: z.number().int().positive().optional() }))

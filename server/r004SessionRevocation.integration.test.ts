@@ -841,6 +841,12 @@ async function pwaCase() {
       code: "users.view", resource: "users", action: "view",
     }).$returningId())[0];
     await db.insert(rolePermissions).values({ roleId: adminRole.id, permissionId: usersView.id });
+    const [existingDispatchCreate]=await db.select({id:accessPermissions.id}).from(accessPermissions)
+      .where(eq(accessPermissions.code,"dispatch.create")).limit(1);
+    const dispatchCreate=existingDispatchCreate??(await db.insert(accessPermissions).values({
+      code:"dispatch.create",resource:"dispatch",action:"create",
+    }).$returningId())[0];
+    await db.insert(rolePermissions).values({roleId:adminRole.id,permissionId:dispatchCreate.id});
     if (process.env.AXE_V8_BROWSER_MODULE) {
       for (const code of ["roles.view", "roles.assign", "teams.view"]) {
         const [existing] = await db.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,code)).limit(1);
@@ -855,6 +861,83 @@ async function pwaCase() {
     expect(adminLogin.status).toBe(200);
     const adminCookie = adminLogin.setCookie?.split(";")[0];
     if (!adminCookie || !adminCookie.startsWith(COOKIE_NAME + "=")) throw new Error("Test admin cookie missing");
+
+    // Two independent HTTP workers compete for ONE occurrence with two
+    // different eligible teams. A losing or replayed request must never
+    // create a second assignment, event or audit row.
+    const [raceA]=await db.insert(teams).values({
+      code:"r004-ra-"+suffix,name:"Synthetic race A",agency:"Test only",organizationId:orgA.id,
+    }).$returningId();
+    const [raceB]=await db.insert(teams).values({
+      code:"r004-rb-"+suffix,name:"Synthetic race B",agency:"Test only",organizationId:orgA.id,
+    }).$returningId();
+    const [foreignTeam]=await db.insert(teams).values({
+      code:"r004-rf-"+suffix,name:"Synthetic foreign race team",agency:"Test only",organizationId:orgB.id,
+    }).$returningId();
+    const createRaceIncident=()=>createIncidentForTenant(orgA.id,{
+      actorUserId:agent.id,session:dispatchSession,category:"Synthetic dispatch race",priority:"media",origin:"central",
+      description:"Synthetic dispatch rollback fixture",address:"Synthetic address",latitude:-27,longitude:-48,
+    });
+    const race=await createRaceIncident();
+    const sendAssign=(node:Probe,incidentId:number,teamId:number,expectedStatusRevision:number)=>centralRequest(node,"incidents.assign",{
+      cookie:adminCookie,tenant:String(orgA.id),mutation:true,input:{incidentId,teamId,expectedStatusRevision},
+    });
+    expect((await sendAssign(a,race.id,foreignTeam.id,race.statusRevision)).status).toBe(403);
+    // Also test the real write boundary independently of earlier router checks.
+    await expect(assignTeamToIncident({
+      incidentId:race.id,teamId:foreignTeam.id,actorUserId:agent.id,session:dispatchSession,
+      expectedTenantId:orgA.id,expectedStatusRevision:race.statusRevision,
+    })).rejects.toMatchObject({code:"FORBIDDEN"});
+    const raceResults=await Promise.all([
+      sendAssign(a,race.id,raceA.id,race.statusRevision),
+      sendAssign(b,race.id,raceB.id,race.statusRevision),
+    ]);
+    expect(raceResults.map(result=>result.status).sort((x,y)=>x-y)).toEqual([200,409]);
+    const [winner]=await db.select().from(incidents).where(eq(incidents.id,race.id));
+    expect(winner).toMatchObject({status:"despachada",statusRevision:race.statusRevision+1});
+    const winningTeam=winner.assignedTeamId;
+    expect([raceA.id,raceB.id]).toContain(winningTeam);
+    const loser=winningTeam===raceA.id?raceB.id:raceA.id;
+    expect((await sendAssign(b,race.id,loser,race.statusRevision)).status).toBe(409);
+    expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,race.id)))
+      .toEqual([expect.objectContaining({teamId:winningTeam,status:"pendente"})]);
+    expect(await db.select().from(incidentEvents).where(and(
+      eq(incidentEvents.incidentId,race.id),eq(incidentEvents.eventType,"team_dispatched"),
+    ))).toHaveLength(1);
+    expect(await db.select().from(auditLogs).where(and(
+      eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,race.id),eq(auditLogs.action,"team_assigned"),
+    ))).toHaveLength(1);
+    const [losingTeam]=await db.select().from(teams).where(eq(teams.id,loser));
+    expect(losingTeam.status).toBe("disponivel");
+
+    // Inject a failure into the incident audit INSERT, AFTER assignment/team/
+    // incident and event writes. The entire transaction must roll back.
+    const rollback=await createRaceIncident();
+    expect(Number.isSafeInteger(rollback.id)).toBe(true);
+    await connection!.query(
+      `ALTER TABLE audit_logs ADD CONSTRAINT r004_dispatch_rollback CHECK (resource_type <> 'incident' OR action <> 'team_assigned' OR resource_id <> ${rollback.id})`
+    );
+    try {
+      expect((await sendAssign(a,rollback.id,loser,rollback.statusRevision)).status).toBe(500);
+      const [unchanged]=await db.select().from(incidents).where(eq(incidents.id,rollback.id));
+      expect(unchanged).toMatchObject({status:rollback.status,statusRevision:rollback.statusRevision,assignedTeamId:null});
+      expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,rollback.id))).toHaveLength(0);
+      expect(await db.select().from(incidentEvents).where(and(
+        eq(incidentEvents.incidentId,rollback.id),eq(incidentEvents.eventType,"team_dispatched"),
+      ))).toHaveLength(0);
+      expect(await db.select().from(auditLogs).where(and(
+        eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,rollback.id),eq(auditLogs.action,"team_assigned"),
+      ))).toHaveLength(0);
+      const [untouchedTeam]=await db.select().from(teams).where(eq(teams.id,loser));
+      expect(untouchedTeam.status).toBe("disponivel");
+    } finally {
+      await connection!.query("ALTER TABLE audit_logs DROP CHECK r004_dispatch_rollback");
+    }
+    // An explicitly retried revision is legal only after the earlier rollback.
+    expect((await sendAssign(b,rollback.id,loser,rollback.statusRevision)).status).toBe(200);
+    expect((await sendAssign(a,rollback.id,loser,rollback.statusRevision)).status).toBe(409);
+    expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,rollback.id))).toHaveLength(1);
+
     const allUsers = await centralRequest(b, "administration.users", { cookie: adminCookie });
     expect(allUsers.status).toBe(200);
     const pagedUsers = await centralRequest(b, "access.users", {

@@ -121,3 +121,33 @@ describe("dispatch response CAS and deterministic redispatch selection", () => {
     expect(agent).toContain("accepted: false, expectedStatusRevision: incident.statusRevision");
   });
 });
+
+describe("dispatch CAS across competing teams",()=>{
+  it("checks tenant, team and revision inside the same transaction before assignment/event/audit inserts",()=>{
+    const source=fs.readFileSync(path.resolve(import.meta.dirname,"dbLegacy.ts"),"utf8");
+    const start=source.indexOf("export async function assignTeamToIncident(");
+    const end=source.indexOf("export async function respondToAssignment(",start);
+    const chunk=source.slice(start,end);
+    const lock=chunk.indexOf('from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update")');
+    const scope=chunk.indexOf("await assertIncidentWriteTenant(");
+    const teamLock=chunk.indexOf('from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update")');
+    const cas=chunk.indexOf("assertExpectedIncidentStatusRevision(before.statusRevision, input.expectedStatusRevision)");
+    expect(lock).toBeGreaterThan(-1);
+    expect(scope).toBeGreaterThan(lock);
+    expect(teamLock).toBeGreaterThan(scope);
+    expect(cas).toBeGreaterThan(teamLock);
+    expect(chunk.indexOf("tx.insert(incidentAssignments)")).toBeGreaterThan(cas);
+    expect(chunk.indexOf("tx.insert(incidentEvents)")).toBeGreaterThan(cas);
+    expect(chunk.indexOf("tx.insert(auditLogs)")).toBeGreaterThan(cas);
+  });
+  it("passes a revision from both routers and the Central dispatch dialog",()=>{
+    for(const name of ["routers.ts","tenantAwareAppRouter.ts"]){
+      const src=fs.readFileSync(path.resolve(import.meta.dirname,name),"utf8");
+      const assign=src.slice(src.indexOf("assign: operationalProcedure"),src.indexOf("respondToAssignment: operationalProcedure"));
+      expect(assign).toContain("expectedStatusRevision: z.number().int().positive().optional()");
+      expect(assign).toContain("expectedStatusRevision: input.expectedStatusRevision ?? incident.statusRevision");
+    }
+    const ui=fs.readFileSync(path.resolve(import.meta.dirname,"../client/src/pages/IncidentDetailPage.tsx"),"utf8");
+    expect(ui).toContain("assign.mutate({ incidentId, teamId: Number(teamId), expectedStatusRevision: incident.statusRevision })");
+  });
+});

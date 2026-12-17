@@ -42,7 +42,7 @@ import {
 } from "../drizzle/schema";
 import { workShiftEvents, workShiftSessions } from "../drizzle/workShiftSchema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
-import { incidentTenantScopes } from "../drizzle/tenantScopeSchema";
+import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
 import { EVIDENCE_RESERVATION_STALE_MINUTES, evidenceRecoveryReason } from "./evidenceReconciliation";
 import { assertOperationalSessionAtWriteBoundary, hashLocalSessionId, type LocalSessionIdentity } from "./localAuthSessions";
@@ -748,7 +748,7 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
   });
 }
 
-export async function assignTeamToIncident(input: { incidentId: number; teamId: number; vehicleId?: number; actorUserId: number; estimatedArrivalMinutes?: number; session: LocalSessionIdentity }) {
+export async function assignTeamToIncident(input: { incidentId: number; teamId: number; vehicleId?: number; actorUserId: number; estimatedArrivalMinutes?: number; expectedStatusRevision?: number; expectedTenantId?: number; session: LocalSessionIdentity }) {
   const db = await requireDb();
   return db.transaction(async tx => {
     // Guard the actual write boundary, not just the earlier tRPC read.
@@ -767,10 +767,25 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
         .limit(1).for("update"))[0],
     });
     const before = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update"))[0];
-    const team = (await tx.select().from(teams).where(eq(teams.id, input.teamId)).limit(1))[0];
-    if (!before) throw new Error("Ocorrência não encontrada.");
-    if (!team || !team.active || team.status === "indisponivel") throw new Error("Equipe indisponível para despacho.");
-    if (before.status !== "triagem" && before.status !== "aguardando_despacho") throw new Error("Ocorrência alterada antes do despacho. Atualize os dados.");
+    if (!before) throw new TRPCError({code:"NOT_FOUND",message:"Ocorrência não encontrada."});
+    // Keep the canonical tenant mapping and destination team locked through
+    // the assignment, status update, history and audit. Do not rely on an
+    // earlier router read if the team or incident moved between tenants.
+    await assertIncidentWriteTenant(tx, input.incidentId, input.expectedTenantId);
+    const team = (await tx.select().from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update"))[0];
+    if (!team || (input.expectedTenantId !== undefined && team.organizationId !== input.expectedTenantId))
+      throw new TRPCError({code:"FORBIDDEN",message:"Equipe fora da organização autorizada."});
+    if (input.vehicleId !== undefined && input.expectedTenantId !== undefined) {
+      const [vehicleScope] = await tx.select({organizationId:vehicleTenantScopes.organizationId})
+        .from(vehicleTenantScopes).where(eq(vehicleTenantScopes.vehicleId,input.vehicleId)).limit(1).for("update");
+      if (vehicleScope?.organizationId !== input.expectedTenantId)
+        throw new TRPCError({code:"FORBIDDEN",message:"Viatura fora da organização autorizada."});
+    }
+    if (!team.active || team.status === "indisponivel")
+      throw new TRPCError({code:"CONFLICT",message:"Equipe indisponível para despacho. Atualize os dados."});
+    assertExpectedIncidentStatusRevision(before.statusRevision, input.expectedStatusRevision);
+    if (before.status !== "triagem" && before.status !== "aguardando_despacho")
+      throw new TRPCError({code:"CONFLICT",message:"Ocorrência alterada antes do despacho. Atualize os dados."});
     const now = new Date();
     const [assignment] = await tx.insert(incidentAssignments).values({
       incidentId: input.incidentId,
