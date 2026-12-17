@@ -127,12 +127,15 @@ function runMobileJava(dir:string,port:number,certPath:string,input:unknown):Pro
  * the native session's MySQL transaction. Synthetic identity only. */
 async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof actor>,
   fix:{latitude:number;longitude:number;accuracyMeters:number;capturedAtMs:number},now:number,
-  expectedSnapshot:Awaited<ReturnType<typeof readCandidateFieldSnapshot>>){
+  expectedSnapshot:Awaited<ReturnType<typeof readCandidateFieldSnapshot>>,
+  runCommands:(send:(incidentId:number,action:string,revision:number,credential?:string)=>Promise<string>,
+    readSnapshot:(credential:string)=>Promise<string>)=>Promise<void>){
 
   isolatedUrl();
   const dir=mkdtempSync(join(tmpdir(),"axe-gps-tls-"));
   const path="/api/mobile/v1/gps";
   const snapshotPath="/api/mobile/v1/field-snapshot";
+  const commandPath="/api/mobile/v1/incident-command";
   try{
     const keyPath=join(dir,"key.pem"),certPath=join(dir,"cert.pem");
     execFileSync("openssl",["req","-x509","-newkey","rsa:2048","-nodes","-days","1",
@@ -160,7 +163,7 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
             "content-length":size,"connection":"close"});
           res.end(response);return;
         }
-        if(req.url!==path||req.method!=="POST"||
+        if((req.url!==path&&req.url!==commandPath)||req.method!=="POST"||
           req.headers["content-type"]!==NATIVE_EXCHANGE_CONTENT_TYPE||
           req.headers["content-encoding"]!==undefined||
           req.headersDistinct.authorization?.length!==1)throw Error("GPS request denied");
@@ -168,7 +171,9 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
         if(typeof auth!=="string"||auth.length!==50||!auth.startsWith("Bearer "))throw Error("GPS request denied");
         body=await readNativeExchangeBody(req,req.headers["content-length"]);
         const raw=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(body);
-        const result=await recordNativeLabPosition(auth.slice(7),principal,JSON.parse(raw),now);
+        const result=req.url===commandPath
+          ?await executeNativeLabIncidentCommand(auth.slice(7),principal,JSON.parse(raw),now+1)
+          :await recordNativeLabPosition(auth.slice(7),principal,JSON.parse(raw),now);
         const response=JSON.stringify(result);
         res.writeHead(200,{"content-type":NATIVE_EXCHANGE_CONTENT_TYPE,"cache-control":"no-store",
           "content-length":Buffer.byteLength(response),"connection":"close"});
@@ -218,6 +223,20 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
       assert.equal(await call(handle),"PASS");
       await assert.rejects(call(handle));
       console.log("PASS: pinned Mobile Java GPS over TLS to Central MySQL, replay denied",MOBILE_JAVA_SOURCE_COMMIT);
+      const send=(incidentId:number,action:string,revision:number,credential=handle)=>new Promise<string>((resolve,reject)=>{
+        const child=spawn("java",["-cp",dir,"com.axesistemas.axedespacho.AxeNativeIncidentLabClient",
+          "https://127.0.0.1:"+addr.port+commandPath,certPath],{stdio:["pipe","pipe","ignore"]});
+        const timer=setTimeout(()=>{child.kill("SIGKILL");reject(Error("Incident command Java timeout"));},30_000);
+        const chunks:Buffer[]=[];let size=0;
+        child.stdout.on("data",(chunk:Buffer)=>{size+=chunk.length;if(size>64){child.kill("SIGKILL");reject(Error("Command response too large"));}else chunks.push(chunk);});
+        child.stdin.on("error",()=>{child.kill("SIGKILL");reject(Error("Command input failed"));});
+        child.on("error",()=>{clearTimeout(timer);reject(Error("Command Java process failed"));});
+        child.on("close",code=>{clearTimeout(timer);if(code!==0){reject(Error("Command Java request denied"));return;}
+          resolve(Buffer.concat(chunks).toString("ascii"));});
+        child.stdin.end([credential,incidentId,action,revision].join("\n"));
+      });
+      await runCommands(send,readSnapshot);
+      console.log("PASS: six pinned Mobile Java commands over TLS; revision and synchronized snapshot verified",MOBILE_JAVA_SOURCE_COMMIT);
     }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
   }finally{rmSync(dir,{recursive:true,force:true});}
 }
@@ -382,7 +401,38 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       assert.deepEqual(authenticated,snapshot);
       phase="native-gps-write";
       const fix={latitude:-27.6,longitude:-48.6,accuracyMeters:12,capturedAtMs:now+2};
-      await gpsOverIsolatedHttps(session.handle,fixturePrincipal,fix,now+2,authenticated);
+      await gpsOverIsolatedHttps(session.handle,fixturePrincipal,fix,now+2,authenticated,async(send,readSnapshot)=>{
+        phase="native-incident-commands";
+        // Create two pending assignments without disturbing the snapshot fixtures
+        // already verified above. All writes remain in the disposable database.
+        for(const id of incidentIds.slice(2,4)){
+          await conn.execute("UPDATE incidents SET incident_status='despachada',status_revision=1 WHERE id=?",[id]);
+          await conn.execute("INSERT INTO incident_assignments (incident_id,team_id,dispatched_by_user_id,assignment_status) VALUES (?,?,?,'pendente')",
+            [id,binding.teamId,binding.userId]);
+        }
+        const cmd=send;
+        await assert.rejects(cmd(incidentIds[2],"accept",1,"A".repeat(43)));
+        await assert.rejects(cmd(incidentIds[52],"start",1));
+        await assert.rejects(cmd(incidentIds[2],"accept",2));
+        const accepted=await Promise.allSettled([cmd(incidentIds[2],"accept",1),cmd(incidentIds[2],"accept",1)]);
+        assert.equal(accepted.filter(x=>x.status==="fulfilled").length,1);
+        assert.equal(await cmd(incidentIds[2],"start",2),"PASS");
+        assert.equal(await cmd(incidentIds[2],"pause",3),"PASS");
+        assert.equal(await cmd(incidentIds[2],"resume",4),"PASS");
+        await assert.rejects(cmd(incidentIds[2],"pause",3));
+        assert.equal(await cmd(incidentIds[2],"close",5),"PASS");
+        assert.equal(await cmd(incidentIds[3],"decline",1),"PASS");
+        const [states]=await conn.execute<RowDataPacket[]>(
+          "SELECT incident_status,status_revision,assigned_team_id FROM incidents WHERE id IN (?,?) ORDER BY id",
+          [incidentIds[2],incidentIds[3]]);
+        assert.equal(states[0]?.incident_status,"concluida");
+        assert.equal(Number(states[0]?.status_revision),6);
+        assert.equal(states[1]?.incident_status,"aguardando_despacho");
+        assert.equal(states[1]?.assigned_team_id,null);
+        const refreshed=await readCandidateFieldSnapshot(binding);
+        assert.ok(!refreshed.rows.some(row=>row.incident.id===incidentIds[3]));
+        assert.equal(await readSnapshot(session.handle),createHash("sha256").update(JSON.stringify(refreshed),"utf8").digest("hex"));
+      });
       await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,fix,now+3));
       await assert.rejects(recordNativeLabPosition(session.handle,{...fixturePrincipal,organizationId:orgs[1]},
         {...fix,capturedAtMs:now+3},now+3));
@@ -392,34 +442,6 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       assert.equal(Number(gps[0]?.last_latitude),fix.latitude);
       assert.equal(Number(gps[0]?.last_longitude),fix.longitude);
 
-      phase="native-incident-commands";
-      // Create two pending assignments without disturbing the snapshot fixtures
-      // already verified above. All writes remain in the disposable database.
-      for(const id of incidentIds.slice(2,4)){
-        await conn.execute("UPDATE incidents SET incident_status='despachada',status_revision=1 WHERE id=?",[id]);
-        await conn.execute("INSERT INTO incident_assignments (incident_id,team_id,dispatched_by_user_id,assignment_status) VALUES (?,?,?,'pendente')",
-          [id,binding.teamId,binding.userId]);
-      }
-      const cmd=(incidentId:number,action:string,revision:number)=>executeNativeLabIncidentCommand(
-        session.handle,fixturePrincipal,{incidentId,action,revision,note:"Synthetic lab command"},now+3);
-      await assert.rejects(cmd(incidentIds[52],"start",1));
-      await assert.rejects(cmd(incidentIds[2],"accept",2));
-      const accepted=await Promise.allSettled([cmd(incidentIds[2],"accept",1),cmd(incidentIds[2],"accept",1)]);
-      assert.equal(accepted.filter(x=>x.status==="fulfilled").length,1);
-      assert.equal((await cmd(incidentIds[2],"start",2)).status,"em_atendimento");
-      assert.equal((await cmd(incidentIds[2],"pause",3)).status,"pausada");
-      assert.equal((await cmd(incidentIds[2],"resume",4)).status,"em_atendimento");
-      await assert.rejects(cmd(incidentIds[2],"pause",3));
-      assert.equal((await cmd(incidentIds[2],"close",5)).status,"concluida");
-      assert.equal((await cmd(incidentIds[3],"decline",1)).status,"aguardando_despacho");
-      const [states]=await conn.execute<RowDataPacket[]>(
-        "SELECT incident_status,status_revision,assigned_team_id FROM incidents WHERE id IN (?,?) ORDER BY id",
-        [incidentIds[2],incidentIds[3]]);
-      assert.equal(states[0]?.incident_status,"concluida");
-      assert.equal(Number(states[0]?.status_revision),6);
-      assert.equal(states[1]?.incident_status,"aguardando_despacho");
-      assert.equal(states[1]?.assigned_team_id,null);
-      console.log("PASS: six native lab incident commands; stale revision, replay and cross-team denial.");
       await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,orgs[1],binding.deviceId,deps));
       // Revoke between query and return: the snapshot must never escape.
       await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,{
@@ -432,7 +454,8 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,deps));
       await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,
         {...fix,capturedAtMs:now+4},now+4));
-      await assert.rejects(cmd(incidentIds[0],"start",1));
+      await assert.rejects(executeNativeLabIncidentCommand(session.handle,fixturePrincipal,
+        {incidentId:incidentIds[0],action:"start",revision:1,note:"Synthetic lab command"},now+4));
     }finally{
       await conn.execute("DELETE FROM team_locations WHERE team_id=?",[binding.teamId]);
       await conn.execute("DELETE FROM audit_logs WHERE resource_type='team' AND resource_id=? AND action='location_received'",[binding.teamId]);
