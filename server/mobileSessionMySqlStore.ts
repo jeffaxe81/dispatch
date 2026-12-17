@@ -69,6 +69,14 @@ export function createMySqlMobileSessionStore():MobileSessionRotationStore {
       });
     },
     async rotate(oldHash:string,replacement:MobileSessionRow,now:number):Promise<void> {
+      // Defense in depth for direct repository callers: reject malformed
+      // hashes and time values before acquiring any database locks.
+      const validHash=(value:unknown):value is string=>typeof value==="string"&&/^[0-9a-f]{64}$/.test(value);
+      if(!validHash(oldHash)||!validHash(replacement.sessionHash)||!validHash(replacement.deviceHash)||
+         !Number.isSafeInteger(now)||now<=0||!Number.isSafeInteger(replacement.expiresAtMs)||
+         replacement.expiresAtMs<=now||replacement.issuedAtMs!==now||
+         replacement.revokedAtMs!==null||replacement.sessionHash===oldHash)
+        throw new Error("Rotação móvel recusada.");
       const db=await requiredDatabase();
       await db.transaction(async tx=>{
         // All rotation, logout and device revocation contend on the same device row.

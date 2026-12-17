@@ -7,6 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { gpsCapturePayloadHash } from "../../server/teamLocationCapture";
 import { mobileDeviceFingerprint, mobileDeviceProofMessage } from "../../server/mobileDeviceProof";
 import { exchangeMobileCodeWithDeviceProof, rotateMobileSessionWithDeviceProof } from "../../server/mobileBoundSessionService";
 import mysql, { type Connection, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
@@ -96,6 +97,41 @@ async function assertMigration(conn:Connection) {
   assert.equal(columns.find(x=>x.COLUMN_NAME==="revoked_at_ms")?.IS_NULLABLE,"YES");
 }
 
+/** Physical unique-index regression, not an HTTP authorization test. */
+async function assertGpsCaptureUniqueness(observer:Connection,other:Connection):Promise<void> {
+  const fixture=randomUUID().replaceAll("-","");
+  let teamId:number|undefined,userId:number|undefined;
+  try {
+    const [team]=await observer.execute<ResultSetHeader>(
+      "INSERT INTO teams(code,name,agency) VALUES (?,?,?)",[fixture,"Synthetic GPS team","CI"]);
+    teamId=team.insertId;
+    const [user]=await observer.execute<ResultSetHeader>(
+      "INSERT INTO users(openId,teamId) VALUES (?,?)",["gps_"+fixture,teamId]);
+    userId=user.insertId;
+    const captureId=randomUUID();
+    const capturedAt=new Date();
+    const payloadHash=gpsCapturePayloadHash({latitude:-27.6,longitude:-48.6,capturedAt});
+    const sql="INSERT INTO team_locations(team_id,user_id,latitude,longitude,captured_at,capture_id,capture_scope_org_id,capture_payload_hash) VALUES (?,?,?,?,?,?,?,?)";
+    const values=(scope:number)=>[team.insertId,user.insertId,-27.6,-48.6,capturedAt,captureId,scope,payloadHash];
+    const both=await Promise.allSettled([observer.execute(sql,values(44)),other.execute(sql,values(44))]);
+    assert.equal(both.filter(x=>x.status==="fulfilled").length,1);
+    const denied=both.find(x=>x.status==="rejected");
+    assert.ok(denied?.status==="rejected"&&denied.reason?.code==="ER_DUP_ENTRY");
+    // Same ID in another historical organization scope must not collide.
+    await observer.execute(sql,values(45));
+    const [rows]=await observer.execute<RowDataPacket[]>(
+      "SELECT capture_scope_org_id,capture_payload_hash FROM team_locations WHERE team_id=? AND user_id=? AND capture_id=? ORDER BY capture_scope_org_id",
+      [team.insertId,user.insertId,captureId]);
+    assert.deepEqual(rows.map(row=>Number(row.capture_scope_org_id)),[44,45]);
+    assert.ok(rows.every(row=>row.capture_payload_hash===payloadHash));
+    console.log("PASS: physical MySQL GPS unique capture index, concurrent duplicate rejection, historical organization scope.");
+  } finally {
+    if(teamId!==undefined)await observer.execute("DELETE FROM team_locations WHERE team_id=?",[teamId]);
+    if(userId!==undefined)await observer.execute("DELETE FROM users WHERE id=?",[userId]);
+    if(teamId!==undefined)await observer.execute("DELETE FROM teams WHERE id=?",[teamId]);
+  }
+}
+
 async function main():Promise<void> {
   const url=isolatedUrl();
   const observer=await mysql.createConnection(url);
@@ -122,6 +158,7 @@ async function main():Promise<void> {
     const [identity]=await observer.query<RowDataPacket[]>("SELECT DATABASE() AS db");
     assert.equal(identity[0]?.db,"dispatch_mobile_auth_ci");
     await assertMigration(observer);
+    await assertGpsCaptureUniqueness(observer,locker);
 
     for(const deviceHash of hashes) {
       const record:RegisteredMobileDevice={
@@ -291,9 +328,21 @@ async function main():Promise<void> {
     assert.equal(winners[0].expiresAtMs,rotating.expiresAtMs);
     await assert.rejects(verifyMobileSession(sessionStore,rotating.handle,bound,now+743));
     await verifyMobileSession(sessionStore,winners[0].handle,bound,now+743);
-    await revokeMobileSession(sessionStore,rotating.handle,now+744);
-    await assert.rejects(verifyMobileSession(sessionStore,winners[0].handle,bound,now+745));
-    await verifyMobileSession(sessionStore,independent.handle,bound,now+745);
+    const nextProof=proof("session-rotate",winners[0].handle,"-");
+    // A correct signature alone is insufficient when live RBAC is withdrawn.
+    for(const denied of [{userActive:false},{serverAuthorizesTeam:false},{serverAuthorizesOrganization:false}]){
+      await assert.rejects(rotateMobileSessionWithDeviceProof(sessionStore,winners[0].handle,
+        {...bound,...denied},nextProof,now+744));
+    }
+    await verifyMobileSession(sessionStore,winners[0].handle,bound,now+744);
+    const secondRotation=await rotateMobileSessionWithDeviceProof(sessionStore,winners[0].handle,bound,nextProof,now+745);
+    assert.equal(secondRotation.expiresAtMs,rotating.expiresAtMs);
+    await assert.rejects(verifyMobileSession(sessionStore,winners[0].handle,bound,now+746));
+    await verifyMobileSession(sessionStore,secondRotation.handle,bound,now+746);
+    // A tombstone from the first generation must revoke a second-generation successor.
+    await revokeMobileSession(sessionStore,rotating.handle,now+747);
+    await assert.rejects(verifyMobileSession(sessionStore,secondRotation.handle,bound,now+748));
+    await verifyMobileSession(sessionStore,independent.handle,bound,now+748);
     const logoutRace=await makeBoundSession(now+750);
     const [rotation,logout]=await Promise.allSettled([
       rotateMobileSessionWithDeviceProof(sessionStore,logoutRace.handle,bound,
@@ -307,7 +356,7 @@ async function main():Promise<void> {
     await verifyMobileSession(sessionStore,independent.handle,bound,now+761);
     await revokeRegisteredMobileDeviceHash(boundHash,now+762);
     await assert.rejects(verifyMobileSession(sessionStore,independent.handle,bound,now+763));
-    console.log("PASS: P-256 proof-bound PKCE, rotation 12-way race, rollback on duplicate insert, concurrent family logout and isolated independent session.");
+    console.log("PASS: P-256 proof-bound PKCE, rotation 12-way race, rollback on duplicate insert, multi-generation family logout, live RBAC withdrawal, concurrent family logout and isolated independent session.");
 
     // Critical two-physical-connection race: the first connection revokes
     // registration while a second backend transaction is trying to issue.
