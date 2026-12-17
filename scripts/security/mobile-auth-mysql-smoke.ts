@@ -434,6 +434,16 @@ async function main():Promise<void> {
     const [afterAtomic]=await observer.execute<RowDataPacket[]>(
       "SELECT COUNT(*) AS count FROM mobile_sessions WHERE device_hash=?", [firstHash]);
     assert.equal(Number(afterAtomic[0]?.count),2);
+    // Preserve the original concurrent redemption test on a separate grant.
+    const raceGrant=await issueMobileAuthorizationCode(codeStore,request,config,first,now+391);
+    const raceProof=await issueDeviceProofChallenge(proofs,{...scope,codeHash:deviceProofCodeHash(raceGrant.code)},now+392);
+    const raceInput={...credentials(raceGrant.code),nonce:raceProof.nonce,
+      signature:sign("sha256",deviceProofMessage(raceProof),key.privateKey).toString("base64url")};
+    const races=await Promise.allSettled(Array.from({length:12},()=>
+      issueAtomicProofBoundLabSession(raceInput,first,now+393)));
+    assert.equal(races.filter(x=>x.status==="fulfilled").length,1);
+    assert.equal(races.filter(x=>x.status==="rejected").length,11);
+
 
 
 
@@ -501,6 +511,7 @@ async function main():Promise<void> {
     assert.equal(await waiting,"denied","issued grants must be refused after revoked lock commits");
     await revokeRegisteredMobileDeviceHash(firstHash,now+802);
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,first,now+803));
+    await assert.rejects(verifyMobileSession(sessionStore,result.handle,first,now+803));
     const [firstSessions]=await observer.execute<RowDataPacket[]>(
       "SELECT revoked_at_ms FROM mobile_sessions WHERE device_hash=?",[firstHash]
     );
