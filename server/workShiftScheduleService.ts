@@ -156,6 +156,12 @@ export function createWorkShiftScheduleService(store: WorkShiftScheduleStore) {
       if (!schedule || !schedule.active) throw new Error("Escala não encontrada ou inativa.");
       assertScheduleScope(schedule, actor);
 
+      if (input.startsAt < assignment.effectiveFrom || input.startsAt < schedule.effectiveFrom ||
+          (assignment.effectiveUntil !== null && input.endsAt > assignment.effectiveUntil) ||
+          (schedule.effectiveUntil !== null && input.endsAt > schedule.effectiveUntil)) {
+        throw new Error("Vigência da exceção fora da associação ou escala.");
+      }
+
       const existing = await store.findExceptions(assignment.id, input.startsAt, input.endsAt);
       if (existing.length > 0) throw new Error("Já existe uma exceção de escala sobreposta para esta associação.");
 
