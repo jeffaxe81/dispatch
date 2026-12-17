@@ -15,7 +15,7 @@ import {runNativeExchangeStreamLab,NATIVE_EXCHANGE_PATH,NATIVE_EXCHANGE_CONTENT_
 import { randomUUID, generateKeyPairSync, sign, createHash } from "node:crypto";
 import {MOBILE_JAVA_SOURCES,MOBILE_JAVA_SOURCE_COMMIT} from "./mobile-native-java-fixture";
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
-import { readCandidateFieldSnapshot } from "../../server/mobileFieldSnapshot";
+import { readCandidateFieldSnapshot,readAuthenticatedLabFieldSnapshot } from "../../server/mobileFieldSnapshot";
 import { issueAtomicProofBoundLabSession } from "../../server/mobileAtomicProofExchange";
 import { createMySqlDeviceProofStore } from "../../server/mobileDeviceProofMySqlStore";
 import { deviceProofCodeHash, deviceProofMessage, issueDeviceProofChallenge, verifyAndConsumeDeviceProof } from "../../server/mobileDeviceProof";
@@ -34,7 +34,7 @@ import {
 } from "../../server/mobileDeviceMySqlRegistry";
 import {
   issueSessionAfterCodeRedemption,
-  verifyMobileSession,
+  verifyMobileSession,revokeMobileSession,
 } from "../../server/mobileSessionService";
 
 function isolatedUrl(): string {
@@ -264,6 +264,36 @@ async function checkFieldSnapshot(conn:Connection,now:number){
     assert.ok(!("requesterContact" in snapshot.rows[0].incident));
     assert.deepEqual(await readCandidateFieldSnapshot({...binding,organizationId:orgs[1]}),
       {rows:[],total:0,activeCount:0});
+    phase="authenticated-snapshot";
+    const fixturePrincipal={...actor(binding.deviceId),userId:binding.userId,
+      organizationId:binding.organizationId,teamId:binding.teamId};
+    const fixtureHash=hashMobileDeviceIdentifier(binding.deviceId);
+    const fixtureSessions=createMySqlMobileSessionStore();
+    const fixtureCodes=createMySqlMobileCodeStore();
+    try{
+      await registerApprovedMobileDevice({deviceHash:fixtureHash,userId:binding.userId,
+        organizationId:binding.organizationId,teamId:binding.teamId,registeredAtMs:now-1000,revokedAtMs:null});
+      const grant=await issueMobileAuthorizationCode(fixtureCodes,request,config,fixturePrincipal,now);
+      const session=await issueSessionAfterCodeRedemption(fixtureCodes,fixtureSessions,credentials(grant.code),fixturePrincipal,now+1);
+      const deps={store:fixtureSessions,resolve:async()=>fixturePrincipal,
+        read:readCandidateFieldSnapshot,now:()=>now+2};
+      const authenticated=await readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,deps);
+      assert.deepEqual(authenticated,snapshot);
+      await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,orgs[1],binding.deviceId,deps));
+      // Revoke between query and return: the snapshot must never escape.
+      await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,{
+        ...deps,read:async(scope)=>{
+          const rows=await readCandidateFieldSnapshot(scope);
+          await revokeMobileSession(fixtureSessions,session.handle,now+2);
+          return rows;
+        },
+      }));
+      await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,deps));
+    }finally{
+      await conn.execute("DELETE FROM mobile_sessions WHERE device_hash=?",[fixtureHash]);
+      await conn.execute("DELETE FROM mobile_authorization_codes WHERE device_hash=?",[fixtureHash]);
+      await conn.execute("DELETE FROM mobile_registered_devices WHERE device_hash=?",[fixtureHash]);
+    }
     phase="inactive-team";
     await conn.execute("UPDATE teams SET active=false WHERE id=?",[teamIds[0]]);
     assert.deepEqual(await readCandidateFieldSnapshot(binding),{rows:[],total:0,activeCount:0});
