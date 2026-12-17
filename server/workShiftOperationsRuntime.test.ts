@@ -2,14 +2,22 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import type { SQL } from "drizzle-orm";
 import type { TrpcContext } from "./_core/context";
+import { users } from "../drizzle/schema";
+import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
+import { workShiftPendingItems } from "../drizzle/workShiftSchema";
 
 const mocks = vi.hoisted(() => ({
   getDb: vi.fn(),
+  requireOperationalSessionIdentity: vi.fn(async () => ({ userId: 42, jti: "a".repeat(64), expiresAt: new Date("2099-01-01T00:00:00Z") })),
   requireActiveTenant: vi.fn(async () => 7),
   resolveWorkShiftOperationsViewScope: vi.fn(async () => ({ tenantId: 7, teamId: 3 })),
   resolveWorkShiftOperationsManageScope: vi.fn(async () => ({ tenantId: 7, teamId: 3 })),
 }));
 vi.mock("./db", () => ({ getDb: mocks.getDb }));
+vi.mock("./localAuth", async importOriginal => ({
+  ...(await importOriginal<typeof import("./localAuth")>()),
+  requireOperationalSessionIdentity: mocks.requireOperationalSessionIdentity,
+}));
 vi.mock("./tenantOperational", async importOriginal => ({
   ...(await importOriginal<typeof import("./tenantOperational")>()),
   requireActiveTenant: mocks.requireActiveTenant,
@@ -40,7 +48,7 @@ function context(): TrpcContext {
   };
 }
 
-function setup(options: { teamId?: number; tenantId?: number; currentVersion?: number; affectedRows?: number; nextVersion?: number; historyFails?: boolean } = {}) {
+function setup(options: { teamId?: number; tenantId?: number; currentVersion?: number; affectedRows?: number; nextVersion?: number; historyFails?: boolean; revoked?: boolean; inactive?: boolean } = {}) {
   const before = { ...initial, teamId: options.teamId ?? 3, tenantId: options.tenantId ?? 7, version: options.currentVersion ?? 4 };
   let reads = 0;
   const order: string[] = [];
@@ -66,8 +74,23 @@ function setup(options: { teamId?: number; tenantId?: number; currentVersion?: n
     order.push("history");
     if (options.historyFails) throw new Error("history unavailable");
   });
+  const authLocks: string[] = [];
   const tx = {
-    select: () => ({ from: () => ({ where: selectWhere }) }),
+    select: () => ({ from: (table: unknown) => {
+      if (table === workShiftPendingItems) return { where: selectWhere };
+      return { where: () => ({ limit: () => ({ for: async (mode: string) => {
+        expect(mode).toBe("update");
+        if (table === users) {
+          authLocks.push("user");
+          return [{id: 42, active: !options.inactive}];
+        }
+        if (table === localAuthSessions) {
+          authLocks.push("session");
+          return [{userId:42,expiresAt:new Date("2099-01-01T00:00:00Z"),revokedAt:options.revoked ? new Date() : null}];
+        }
+        throw new Error("unexpected table");
+      } }) }) };
+    } }),
     update: () => ({ set }),
     insert: () => ({ values: insert }),
   };
@@ -83,7 +106,7 @@ function setup(options: { teamId?: number; tenantId?: number; currentVersion?: n
     }
   });
   mocks.getDb.mockResolvedValue({ transaction });
-  return { order, selectWhere, updateWhere, set, insert, transaction, lock };
+  return { order, selectWhere, updateWhere, set, insert, transaction, lock, authLocks };
 }
 
 const input = { pendingId: 11, expectedVersion: 4, teamId: 999 };
@@ -102,6 +125,15 @@ describe("work shift pending mutations: tenant/team scope and atomic history", (
     expect(toParams(db.selectWhere.mock.calls[0][0])).toEqual([11, 7, 3]);
     expect(db.updateWhere).not.toHaveBeenCalled();
     expect(db.insert).not.toHaveBeenCalled();
+  });
+
+  it.each([{revoked:true},{inactive:true}])("rejects revocation at the transaction boundary: %j", async options => {
+    const db=setup(options);
+    await expect(caller().claim(input)).rejects.toMatchObject({code:"UNAUTHORIZED"});
+    expect(db.selectWhere).not.toHaveBeenCalled();
+    expect(db.updateWhere).not.toHaveBeenCalled();
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.order).toEqual(["begin","rollback"]);
   });
 
   it("does not disclose or mutate another tenant", async () => {
@@ -138,6 +170,7 @@ describe("work shift pending mutations: tenant/team scope and atomic history", (
     const db = setup();
     await expect(caller().claim(input)).resolves.toMatchObject({ id: 11, version: 5, status: "in_review" });
     expect(db.lock).toHaveBeenCalledTimes(2);
+    expect(db.authLocks).toEqual(["user","session"]);
     expect(db.transaction).toHaveBeenCalledOnce();
     expect(toParams(db.updateWhere.mock.calls[0][0])).toEqual([11, 7, 3, 4]);
     expect(db.insert).toHaveBeenCalledWith(expect.objectContaining({

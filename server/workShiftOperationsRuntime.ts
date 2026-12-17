@@ -2,6 +2,9 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { workShiftPendingHistory, workShiftPendingItems, workShiftSlaPolicies } from "../drizzle/workShiftSchema";
 import { getDb } from "./db";
+import { users } from "../drizzle/schema";
+import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
+import { assertOperationalSessionAtWriteBoundary, hashLocalSessionId, type LocalSessionIdentity } from "./localAuthSessions";
 import type { WorkShiftOperationsRouterDependencies } from "./workShiftOperationsRouter";
 import { transitionWorkShiftPending } from "./workShiftOperationsDomain";
 
@@ -16,6 +19,7 @@ type PendingMutation = {
   teamId?: number;
   pendingId: number;
   actorUserId: number;
+  session: LocalSessionIdentity;
   expectedVersion: number;
   status?: "open" | "in_review" | "waiting_information" | "resolved" | "no_adjustment_required";
   justification?: string;
@@ -32,6 +36,30 @@ function pendingConflict() {
 async function updatePending(input: PendingMutation) {
   const db = await requireDb();
   return db.transaction(async tx => {
+    // Keep logout, deactivation and role-change revocations serialized with the mutation.
+    // All guarded operational writes acquire the actor before the session, then the target.
+    try {
+      await assertOperationalSessionAtWriteBoundary({
+        identity: input.session,
+        actorUserId: input.actorUserId,
+        lockUser: async () => (await tx.select({ id: users.id, active: users.active })
+          .from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update"))[0],
+        lockSession: async () => (await tx.select({
+          userId: localAuthSessions.userId, expiresAt: localAuthSessions.expiresAt, revokedAt: localAuthSessions.revokedAt,
+        }).from(localAuthSessions).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
+          .limit(1).for("update"))[0],
+      });
+    } catch (error) {
+      if (error instanceof Error && [
+        "Sessão de operação inválida. Entre novamente.",
+        "Acesso operacional revogado. Entre novamente.",
+        "Sessão expirada ou revogada. Entre novamente.",
+        "Identificador da sessão inválido.",
+      ].includes(error.message)) {
+        throw new TRPCError({ code: "UNAUTHORIZED", message: "Sessão expirada ou revogada. Entre novamente." });
+      }
+      throw error;
+    }
     const scopeConditions = [
       eq(workShiftPendingItems.id, input.pendingId),
       eq(workShiftPendingItems.tenantId, input.tenantId),
