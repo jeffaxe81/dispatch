@@ -18,8 +18,8 @@ import {
 } from "./mobileAuthContract";
 
 export const MOBILE_SESSION_TTL_MS = 15 * 60_000;
-const HANDLE_RE = /^[A-Za-z0-9_-]{43}$/;
-const DEVICE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const HANDLE_RE = /^[A-Za-z0-9_-]{43}$(?![\s\S])/;
+const DEVICE_RE = /^[A-Za-z0-9_-]{16,128}$(?![\s\S])/;
 
 export type MobileSessionRow = {
   sessionHash: string;
@@ -101,9 +101,9 @@ export async function verifyMobileSession(
   now=Date.now(),
 ): Promise<NativeSessionBinding> {
   checkNow(now);
-  if (!HANDLE_RE.test(handle) || !DEVICE_RE.test(principal.deviceId))deny();
+  if (typeof handle!=="string" || typeof principal.deviceId!=="string" || !HANDLE_RE.test(handle) || !DEVICE_RE.test(principal.deviceId))deny();
   const record=await sessions.readActive(hash(handle),now);
-  if (!record || record.revokedAtMs!==null ||
+  if (!record || record.sessionHash!==hash(handle) || record.revokedAtMs!==null ||
       !Number.isSafeInteger(record.issuedAtMs) ||
       !Number.isSafeInteger(record.expiresAtMs) ||
       record.expiresAtMs<=now || record.issuedAtMs>now ||
@@ -125,7 +125,7 @@ export async function revokeMobileSession(
   sessions: MobileSessionStore,handle:string,now=Date.now(),
 ):Promise<void> {
   checkNow(now);
-  if(!HANDLE_RE.test(handle))deny();
+  if(typeof handle!=="string"||!HANDLE_RE.test(handle))deny();
   await sessions.revokeSession(hash(handle),now);
 }
 
@@ -133,6 +133,6 @@ export async function revokeMobileDeviceSessions(
   sessions: MobileSessionStore,deviceId:string,now=Date.now(),
 ):Promise<void> {
   checkNow(now);
-  if(!DEVICE_RE.test(deviceId))deny();
+  if(typeof deviceId!=="string"||!DEVICE_RE.test(deviceId))deny();
   await sessions.revokeDevice(hash(deviceId),now);
 }
