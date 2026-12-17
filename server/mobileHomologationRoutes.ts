@@ -102,6 +102,21 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
       res.status(404).json({error:"Not found"});return;
     }next();
   });
+  // Bounded process-local admission control for the loopback lab only.
+  // A shared durable limiter is required before any production exposure.
+  let labRequestBudget = 240;
+  let labWindowStart = Date.now();
+  router.use((_req,res,next)=>{
+    const now=Date.now();
+    if(now<labWindowStart||now-labWindowStart>=60_000){
+      labWindowStart=now;labRequestBudget=240;
+    }
+    if(labRequestBudget<=0){
+      res.setHeader("Retry-After",String(Math.max(1,Math.ceil((60_000-(now-labWindowStart))/1000))));
+      res.status(429).json({error:"Limite de homologação atingido."});return;
+    }
+    labRequestBudget--;next();
+  });
   router.use(express.json({limit:"16kb",strict:true}));
   const route=<T>(path:string,schema:z.ZodType<T>,browserOnly:boolean,fn:(req:Request,input:T)=>Promise<unknown>)=>{
     const handler=async(req:Request,res:Response)=>{
