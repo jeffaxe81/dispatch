@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { TRPCError } from "@trpc/server";
 import { and, eq, gt, isNull, lt } from "drizzle-orm";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { users } from "../drizzle/schema";
@@ -51,14 +52,14 @@ export async function assertOperationalSessionAtWriteBoundary(input: {
 }): Promise<void> {
   const { identity, actorUserId } = input;
   if (!Number.isSafeInteger(actorUserId) || actorUserId <= 0 || identity.userId !== actorUserId)
-    throw new Error("Sessão de operação inválida. Entre novamente.");
+    throw new TRPCError({code:"UNAUTHORIZED",message:"Sessão de operação inválida. Entre novamente."});
   hashLocalSessionId(identity.jti);
   const user = await input.lockUser();
   if (!user?.active || user.id !== actorUserId)
-    throw new Error("Acesso operacional revogado. Entre novamente.");
+    throw new TRPCError({code:"FORBIDDEN",message:"Acesso operacional revogado. Entre novamente."});
   const record = await input.lockSession();
   if (!sessionRegistryAllows(identity, record, input.now))
-    throw new Error("Sessão expirada ou revogada. Entre novamente.");
+    throw new TRPCError({code:"UNAUTHORIZED",message:"Sessão expirada ou revogada. Entre novamente."});
 }
 
 export function hashLocalSessionId(jti: string): string {

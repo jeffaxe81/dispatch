@@ -74,6 +74,15 @@ describe("guard against in-flight session and RBAC revocation", () => {
     expect(scenario.trace).toEqual(["lock:user", "lock:session"]);
   });
 
+  it("returns authoritative denial codes rather than a generic server error",async()=>{
+    const inactive=guardedScenario({user:{id:42,active:false}});
+    await expect(assertOperationalSessionAtWriteBoundary({identity,actorUserId:42,...inactive,now}))
+      .rejects.toMatchObject({code:"FORBIDDEN"});
+    const revoked=guardedScenario({session:undefined});
+    await expect(assertOperationalSessionAtWriteBoundary({identity,actorUserId:42,...revoked,now}))
+      .rejects.toMatchObject({code:"UNAUTHORIZED"});
+  });
+
   it("fails closed on expiry and datastore outages", async () => {
     const expired = guardedScenario();
     await expect(assertOperationalSessionAtWriteBoundary({

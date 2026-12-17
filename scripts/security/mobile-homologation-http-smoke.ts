@@ -8,9 +8,9 @@ import {rootRouter} from "../../server/rootRouter";
 import {createContext} from "../../server/_core/context";
 import {requireSameOriginTrpcMutation} from "../../server/_core/trpcCsrf";
 import {COOKIE_NAME} from "../../shared/const";
-import {users,teams,organizations,teamLocations,auditLogs,incidents,incidentAssignments,incidentEvents} from "../../drizzle/schema";
+import {users,teams,organizations,teamLocations,auditLogs,incidents,incidentAssignments,incidentEvents,organizationalUnits,accessRoles,accessPermissions,rolePermissions,userRoleAssignments} from "../../drizzle/schema";
 import {incidentTenantScopes} from "../../drizzle/tenantScopeSchema";
-import {getDb,respondToAssignment,transitionIncident} from "../../server/dbLegacy";
+import {getDb,respondToAssignment,transitionIncident,recordTeamLocation} from "../../server/dbLegacy";
 import {createLocalSessionToken,revokeLocalSessionFromRequest,verifyLocalSessionToken} from "../../server/localAuth";
 import {registerMobileHomologationRoutes} from "../../server/mobileHomologationRoutes";
 import {mobileHomologationEnabled} from "../../server/mobileHomologationGate";
@@ -62,6 +62,8 @@ async function main(){
   const codeVerifier="A".repeat(43),challenge=pkceS256Challenge(codeVerifier),state="L".repeat(43);
   const auth={deviceId,codeChallenge:challenge,state};
   let fixtureIncidentId:number|undefined,fixtureAssignmentId:number|undefined,otherOrganizationId:number|undefined;
+  let dynamicRoleId:number|undefined,dynamicAssignmentId:number|undefined,createdPermissionId:number|undefined;
+  const fixtureUnitIds:number[]=[];
   try{
     assert.equal((await post("/enroll/begin",{publicKeySpki})).status,403);
     assert.equal((await post("/enroll/begin",{publicKeySpki},agent,s,{"x-forwarded-for":"127.0.0.1"})).status,404);
@@ -209,6 +211,63 @@ async function main(){
     // ambiguous connection outcome. Only one history and audit row may exist.
     const replay=await Promise.all([gps(capture,s),gps(capture,s2)]);
     assert.deepEqual(replay,[200,200]);
+
+    // Real managed unit-scoped RBAC, introduced without a session rotation
+    // in this disposable fixture to reproduce a previously authorized write.
+    const [unitA]=await db.insert(organizationalUnits).values({organizationId,type:"unidade",code:label+"A",name:label+"A"});
+    fixtureUnitIds.push(unitA.insertId);
+    const [unitB]=await db.insert(organizationalUnits).values({organizationId,type:"unidade",code:label+"B",name:label+"B"});
+    fixtureUnitIds.push(unitB.insertId);
+    const [role]=await db.insert(accessRoles).values({code:label+"scope",name:label+"scope",defaultScope:"unidade"});
+    dynamicRoleId=role.insertId;
+    const [existingPermission]=await db.select().from(accessPermissions).where(eq(accessPermissions.code,"occurrences.transition"));
+    let permissionId=existingPermission?.id;
+    if(!permissionId){
+      const [created]=await db.insert(accessPermissions).values({code:"occurrences.transition",resource:"occurrences",action:"transition"});
+      permissionId=createdPermissionId=created.insertId;
+    }else{assert(existingPermission.active);}
+    await db.insert(rolePermissions).values({roleId:role.insertId,permissionId});
+    const [managed]=await db.insert(userRoleAssignments).values({userId,activeUserId:userId,roleId:role.insertId,
+      organizationId,organizationalUnitId:unitA.insertId,assignedByUserId:adminId});
+    dynamicAssignmentId=managed.insertId;
+    await db.update(teams).set({organizationalUnitId:unitA.insertId}).where(eq(teams.id,teamId));
+    const liveGps={...capture,userId,session,expectedTenantId:organizationId,expectedActor};
+    const pause={...transitionInput,nextStatus:"pausada" as const,expectedStatus:"em_atendimento" as const,expectedStatusRevision:9};
+    await recordTeamLocation(liveGps); // authorized idempotent duplicate
+    await db.update(teams).set({organizationalUnitId:unitB.insertId}).where(eq(teams.id,teamId));
+    try{
+      await assert.rejects(recordTeamLocation(liveGps),{code:"FORBIDDEN"});
+      await assert.rejects(recordTeamLocation({...liveGps,captureId:randomUUID()}),{code:"FORBIDDEN"});
+      await assert.rejects(transitionIncident(pause),{code:"FORBIDDEN"});
+      await assert.rejects(respondToAssignment(responseInput),{code:"FORBIDDEN"});
+    }finally{await db.update(teams).set({organizationalUnitId:unitA.insertId}).where(eq(teams.id,teamId));}
+    await db.update(userRoleAssignments).set({expiresAt:new Date(Date.now()-60000)}).where(eq(userRoleAssignments.id,managed.insertId));
+    try{
+      await assert.rejects(recordTeamLocation(liveGps),{code:"FORBIDDEN"});
+      await assert.rejects(transitionIncident(pause),{code:"FORBIDDEN"});
+    }finally{await db.update(userRoleAssignments).set({expiresAt:null}).where(eq(userRoleAssignments.id,managed.insertId));}
+    // Hold the same actor row that the operational transaction must lock.
+    // The queued GPS replay must observe the committed withdrawal, not the
+    // old router decision or the existing capture ID.
+    let withheld:Promise<string>|undefined;
+    await db.transaction(async tx=>{
+      await tx.select({id:users.id}).from(users).where(eq(users.id,userId)).limit(1).for("update");
+      await tx.update(userRoleAssignments).set({active:false,activeUserId:null}).where(eq(userRoleAssignments.id,managed.insertId));
+      let settled=false;
+      withheld=recordTeamLocation(liveGps).then(()=>{settled=true;return "accepted";},
+        (error:unknown)=>{settled=true;return (error as {code?:string}).code??"unknown";});
+      await new Promise(resolve=>setTimeout(resolve,100));
+      assert.equal(settled,false,"GPS must wait behind the actor lock");
+    });
+    assert.equal(await withheld,"FORBIDDEN");
+    await db.update(userRoleAssignments).set({active:true,activeUserId:userId}).where(eq(userRoleAssignments.id,managed.insertId));
+    // A unit-scoped current permission must still work over actual HTTP.
+    assert.equal(await gps(capture,s2),200);
+    assert.equal((await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId))).length,1);
+    const [unchanged]=await db.select().from(incidents).where(eq(incidents.id,incidentId));
+    assert.equal(unchanged.status,"em_atendimento");assert.equal(unchanged.statusRevision,9);
+    console.log("PASS: live dynamic unit scope, expiration, concurrent managed-role withdrawal and denied GPS replay");
+
     assert.equal(await gps({...capture,latitude:-27.5}),409);
     assert.equal(await gps({...capture,captureId:randomUUID()},s,organizationId+1000000),403);
     assert.equal(await gps({...capture,captureId:randomUUID()},s,organizationId,null),401);
@@ -290,8 +349,13 @@ async function main(){
     }
     await db.delete(teamLocations).where(eq(teamLocations.teamId,teamId));
     await db.delete(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
+    if(dynamicAssignmentId!==undefined)await db.delete(userRoleAssignments).where(eq(userRoleAssignments.id,dynamicAssignmentId));
+    if(dynamicRoleId!==undefined)await db.delete(accessRoles).where(eq(accessRoles.id,dynamicRoleId));
+    if(createdPermissionId!==undefined)await db.delete(accessPermissions).where(eq(accessPermissions.id,createdPermissionId));
     await db.delete(users).where(eq(users.id,userId));await db.delete(users).where(eq(users.id,adminId));
-    await db.delete(teams).where(eq(teams.id,teamId));await db.delete(organizations).where(eq(organizations.id,organizationId));
+    await db.delete(teams).where(eq(teams.id,teamId));
+    for(const unitId of fixtureUnitIds)await db.delete(organizationalUnits).where(eq(organizationalUnits.id,unitId));
+    await db.delete(organizations).where(eq(organizations.id,organizationId));
     if(otherOrganizationId!==undefined)await db.delete(organizations).where(eq(organizations.id,otherOrganizationId));
   }
 }

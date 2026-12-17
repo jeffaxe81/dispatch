@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { mustUseDynamicAuthorization } from "../shared/homologationProfiles";
-import { evaluatePermission, evaluateTeamScope, hasBaseSuperAdministratorAccess, hasAdministratorAssignment, hasAdministratorAssignmentForOrganization, hasSuperAdministratorAssignment, requiresExplicitTeamSelection, resolveEffectivePermissions, selectPermissionGrants } from "./accessControl";
+import { evaluatePermission, evaluateTeamScope, hasBaseSuperAdministratorAccess, hasAdministratorAssignment, hasAdministratorAssignmentForOrganization, hasSuperAdministratorAssignment, requiresExplicitTeamSelection, resolveEffectivePermissions, selectPermissionGrants, assertLockedMutationTarget, type LockedMutationPermissionScope } from "./accessControl";
 
 describe("R003 — access.me must not show legacy grants after QA expiry", () => {
   const catalog = ["system.configure", "occurrences.create", "audit.view"];
@@ -235,5 +235,27 @@ describe("T07 — não combina permissão e escopo de papéis distintos", () => 
     const qa = {...manage,roleCode:"homolog_executor"};
     expect(selectPermissionGrants([qa,{...manage,teamId:0}],manage.code,"production","false")).toEqual([]);
     expect(selectPermissionGrants([qa],manage.code,"homologation","true")).toEqual([qa]);
+  });
+});
+
+describe("locked dynamic mutation scope",()=>{
+  const now=Date.UTC(2026,11,17);
+  const team={id:9,organizationId:8,organizationalUnitId:4};
+  const unitGrant={code:"occurrences.transition",roleCode:"unit_field",defaultScope:"unidade" as const,
+    organizationId:8,organizationalUnitId:4,teamId:null,expiresAt:new Date(now+1000)};
+  const scope:LockedMutationPermissionScope={usesDynamicRoles:true,grants:[unitGrant]};
+  it("allows the locked unit only while the exact grant is live",()=>{
+    expect(()=>assertLockedMutationTarget(scope,team,8,now)).not.toThrow();
+    expect(()=>assertLockedMutationTarget(scope,{...team,organizationalUnitId:5},8,now)).toThrow(/Escopo/);
+    expect(()=>assertLockedMutationTarget(scope,team,8,now+1000)).toThrow(/expirado/);
+    expect(()=>assertLockedMutationTarget(scope,team,9,now)).toThrow(/empresa/);
+  });
+  it("never expands a team/unit grant to a teamless incident",()=>{
+    expect(()=>assertLockedMutationTarget(scope,undefined,8,now)).toThrow(/Escopo/);
+    const orgScope:LockedMutationPermissionScope={usesDynamicRoles:true,grants:[{...unitGrant,
+      defaultScope:"organizacao",organizationalUnitId:null}]};
+    expect(()=>assertLockedMutationTarget(orgScope,undefined,8,now)).not.toThrow();
+    expect(()=>assertLockedMutationTarget(orgScope,undefined,9,now)).toThrow(/Escopo/);
+    expect(()=>assertLockedMutationTarget({...orgScope,grants:[]},undefined,8,now)).toThrow(/Escopo/);
   });
 });

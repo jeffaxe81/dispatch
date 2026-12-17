@@ -69,7 +69,7 @@ export function resolveEffectivePermissions(input: { active: boolean; operationa
 export type AccessPermissionGrant = AccessAssignment & { code: PermissionCode };
 
 /** Keep the permission and scope from the very same active assignment. */
-export function selectPermissionGrants(rows: AccessPermissionGrant[], permission: PermissionCode, stage: unknown, enabled: unknown) {
+export function selectPermissionGrants<T extends AccessPermissionGrant>(rows: T[], permission: PermissionCode, stage: unknown, enabled: unknown) {
   return rows.filter(row => row.code === permission && isRoleScopeAssignmentValid(row) &&
     (homologationRuntimeEnabled(stage, enabled) || !isReservedHomologationCode(row.roleCode)));
 }
@@ -138,6 +138,70 @@ export async function getAccessSnapshot(userId: number) {
     permissionGrants: permissions as AccessPermissionGrant[],
     permissions: new Set(filterRolePermissionCodes(filterCanonicalGlobalPermissions(permissions).filter(isRoleScopeAssignmentValid),
       process.env.AXE_DEPLOYMENT_STAGE, process.env.AXE_HOMOLOGATION_ENABLED)) };
+}
+
+type PermissionTransaction=Parameters<Parameters<NonNullable<Awaited<ReturnType<typeof getDb>>>["transaction"]>[0]>[0];
+type ExpiringGrant=AccessPermissionGrant & {expiresAt:Date|null};
+export type LockedMutationPermissionScope={usesDynamicRoles:boolean;grants:ExpiringGrant[]};
+
+function isCurrentGrant(row:{expiresAt:Date|null},now:number):boolean {
+  return Number.isFinite(now)&&(row.expiresAt===null ||
+    (row.expiresAt instanceof Date&&Number.isFinite(row.expiresAt.getTime())&&row.expiresAt.getTime()>now));
+}
+
+/** Call only after locking the authenticated user and session in this same
+ * transaction. Locking reads see current rows (not a stale repeatable-read
+ * snapshot). Shared locks prevent role/grant changes during the mutation
+ * without serializing unrelated users that hold the same role.
+ */
+export async function getLockedMutationPermission(
+  tx:PermissionTransaction,user:CurrentUser,permission:PermissionCode,
+):Promise<LockedMutationPermissionScope>{
+  const history=await tx.select({roleCode:accessRoles.code,roleActive:accessRoles.active,
+    active:userRoleAssignments.active,expiresAt:userRoleAssignments.expiresAt})
+    .from(userRoleAssignments).innerJoin(accessRoles,eq(userRoleAssignments.roleId,accessRoles.id))
+    .where(eq(userRoleAssignments.userId,user.id)).for("share");
+  const rows=await tx.select({code:accessPermissions.code,roleCode:accessRoles.code,
+    defaultScope:accessRoles.defaultScope,organizationId:userRoleAssignments.organizationId,
+    organizationalUnitId:userRoleAssignments.organizationalUnitId,teamId:userRoleAssignments.teamId,
+    expiresAt:userRoleAssignments.expiresAt})
+    .from(userRoleAssignments).innerJoin(accessRoles,eq(userRoleAssignments.roleId,accessRoles.id))
+    .innerJoin(rolePermissions,eq(rolePermissions.roleId,accessRoles.id))
+    .innerJoin(accessPermissions,eq(rolePermissions.permissionId,accessPermissions.id))
+    .where(and(eq(userRoleAssignments.userId,user.id),eq(userRoleAssignments.active,true),
+      eq(accessRoles.active,true),eq(accessPermissions.active,true),eq(accessPermissions.code,permission))).for("share");
+  const now=Date.now();
+  const activeCount=history.filter(row=>row.active&&row.roleActive&&isCurrentGrant(row,now)).length;
+  const usesDynamicRoles=mustUseDynamicAuthorization(activeCount,history.some(row=>isReservedHomologationCode(row.roleCode)))||
+    requiresManagedProfile({role:user.role,openId:user.openId,ownerOpenId:ENV.ownerOpenId,hasAssignmentHistory:history.length>0});
+  const grants=selectPermissionGrants(rows.filter(row=>isCurrentGrant(row,now)),permission,
+    process.env.AXE_DEPLOYMENT_STAGE,process.env.AXE_HOMOLOGATION_ENABLED);
+  if(!evaluatePermission({active:user.active,operationalRole:user.operationalRole,
+      hasDynamicAssignments:usesDynamicRoles,dynamicPermissions:grants.map(grant=>grant.code)},permission) ||
+     (usesDynamicRoles&&grants.length===0))
+    throw new TRPCError({code:"FORBIDDEN",message:"Permissão operacional revogada, expirada ou sem escopo válido."});
+  // No external audit connection while the user row is locked.
+  return {usesDynamicRoles,grants};
+}
+
+/** Recheck expiration after waiting for target locks. A teamless incident
+ * only admits a canonical global grant or an unrestricted matching org grant;
+ * a narrower unit/team grant must not silently expand to the entire tenant.
+ */
+export function assertLockedMutationTarget(
+  scope:LockedMutationPermissionScope,
+  team:{id:number;organizationId:number|null;organizationalUnitId:number|null}|undefined,
+  activeOrganizationId?:number,now=Date.now(),
+):void{
+  if(team&&activeOrganizationId!==undefined&&team.organizationId!==activeOrganizationId)
+    throw new TRPCError({code:"FORBIDDEN",message:"Equipe fora da empresa autorizada."});
+  if(!scope.usesDynamicRoles)return;
+  const grants=scope.grants.filter(grant=>isCurrentGrant(grant,now));
+  const allowed=team?evaluateTeamScope(grants,team,activeOrganizationId):
+    grants.some(grant=>isCanonicalGlobalScope(grant) ||
+      (grant.defaultScope==="organizacao"&&activeOrganizationId!==undefined&&
+        grant.organizationId===activeOrganizationId&&grant.organizationalUnitId===null&&grant.teamId===null));
+  if(!allowed)throw new TRPCError({code:"FORBIDDEN",message:"Escopo operacional revogado, expirado ou incompatível com o destino."});
 }
 
 export async function hasPermission(user: CurrentUser, permission: PermissionCode) {

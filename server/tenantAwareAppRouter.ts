@@ -212,7 +212,7 @@ const tenantOverrides = router({
         if (input.vehicleId) await assertVehicleTenant(tenantId, input.vehicleId);
         if (input.expectedStatusRevision !== undefined) assertExpectedIncidentStatusRevision(incident.statusRevision, input.expectedStatusRevision);
         if (!(incident.status === "triagem" || incident.status === "aguardando_despacho")) throw new TRPCError({ code: "BAD_REQUEST", message: "A ocorrência não está disponível para despacho." });
-        return assignTeamToIncident({ ...input, expectedStatusRevision: input.expectedStatusRevision ?? incident.statusRevision, expectedTenantId: tenantId, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return assignTeamToIncident({ ...input, expectedStatusRevision: input.expectedStatusRevision ?? incident.statusRevision, expectedTenantId: tenantId, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     respondToAssignment: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), accepted: z.boolean(), note: z.string().trim().max(1000).optional(), expectedStatusRevision: z.number().int().positive().optional() }))
@@ -316,7 +316,7 @@ const tenantOverrides = router({
       // Reject stale/future GPS on the central itself before persisting it.
       assertRecentTeamLocation(input.capturedAt);
       assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
-      await recordTeamLocation({ ...input, userId: ctx.user.id, expectedTenantId: tenantId, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+      await recordTeamLocation({ ...input, userId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       return { success: true };
     }),
   }),

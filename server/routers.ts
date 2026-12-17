@@ -579,7 +579,7 @@ export const appRouter = router({
         if (!(incident.status === "triagem" || incident.status === "aguardando_despacho")) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "A ocorrência não está disponível para despacho." });
         }
-        return assignTeamToIncident({ ...input, expectedStatusRevision: input.expectedStatusRevision ?? incident.statusRevision, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return assignTeamToIncident({ ...input, expectedStatusRevision: input.expectedStatusRevision ?? incident.statusRevision, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     respondToAssignment: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), accepted: z.boolean(), note: z.string().trim().max(1000).optional(), expectedStatusRevision: z.number().int().positive().optional() }))
@@ -684,7 +684,7 @@ export const appRouter = router({
         assertOwnTeam(ctx.user, input.teamId);
         assertRecentTeamLocation(input.capturedAt);
         assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
-        await recordTeamLocation({ ...input, userId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        await recordTeamLocation({ ...input, userId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
   }),

@@ -69,6 +69,7 @@ import {
 import { parseOpenapiDocument } from "./openapi";
 import { storageGet, storagePut, storagePutReservedIncidentEvidence } from "./storage";
 import { assertCanAddIncidentEvidence, assertCanReadIncident, assertCanTransitionIncident, assertOwnTeam } from "./authorization";
+import type {LockedMutationPermissionScope} from "./accessControl";
 import { TRPCError } from "@trpc/server";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { GPS_CAPTURE_ID_RE, gpsCapturePayloadHash } from "./teamLocationCapture";
@@ -233,7 +234,7 @@ async function assertIncidentWriteTenant(
     throw new TRPCError({code:"FORBIDDEN",message:"Ocorrência fora da empresa autorizada."});
 }
 
-type IncidentWriteActor = Pick<User,"id"|"active"|"role"|"operationalRole"|"teamId">;
+type IncidentWriteActor = Pick<User,"id"|"active"|"openId"|"role"|"operationalRole"|"teamId">;
 type IncidentWriteActorSnapshot = Pick<IncidentWriteActor,"role"|"operationalRole"|"teamId">;
 
 // Role changes normally revoke the session; this additional snapshot check
@@ -249,11 +250,43 @@ async function assertIncidentWriteTeam(
   tx: Parameters<Parameters<NonNullable<Awaited<ReturnType<typeof getDb>>>["transaction"]>[0]>[0],
   teamId:number,expectedTenantId?:number,requireActive=true,
 ) {
-  const [team]=await tx.select({active:teams.active,organizationId:teams.organizationId})
+  const [team]=await tx.select({id:teams.id,active:teams.active,organizationId:teams.organizationId,organizationalUnitId:teams.organizationalUnitId})
     .from(teams).where(eq(teams.id,teamId)).limit(1).for("update");
   if(!team || (requireActive&&!team.active) ||
      (expectedTenantId!==undefined&&team.organizationId!==expectedTenantId))
     throw new TRPCError({code:"FORBIDDEN",message:"Equipe inativa ou fora da empresa autorizada."});
+  return team;
+}
+
+type MutationTx=Parameters<Parameters<NonNullable<Awaited<ReturnType<typeof getDb>>>["transaction"]>[0]>[0];
+type MutationTeam={id:number;organizationId:number|null;organizationalUnitId:number|null};
+// All operational routers provide the actor snapshot; tenant-aware calls
+// additionally provide the tenant. Preserve only the internal legacy
+// transaction smoke contract that deliberately has neither.
+async function lockMutationPermission(tx:MutationTx,actor:IncidentWriteActor,permission:string,
+  input:{expectedActor?:IncidentWriteActorSnapshot;expectedTenantId?:number},
+):Promise<LockedMutationPermissionScope|undefined>{
+  if(input.expectedActor===undefined&&input.expectedTenantId===undefined)return;
+  const {getLockedMutationPermission}=await import("./accessControl");
+  return getLockedMutationPermission(tx,actor,permission);
+}
+async function assertMutationTarget(tx:MutationTx,scope:LockedMutationPermissionScope|undefined,
+  team:MutationTeam|undefined,tenantId:number|undefined,session:LocalSessionIdentity,
+){
+  if(scope?.usesDynamicRoles&&team?.organizationalUnitId!=null){
+    const [unit]=await tx.select({active:organizationalUnits.active,organizationId:organizationalUnits.organizationId})
+      .from(organizationalUnits).where(eq(organizationalUnits.id,team.organizationalUnitId)).limit(1).for("share");
+    if(!unit?.active||unit.organizationId!==team.organizationId)
+      throw new TRPCError({code:"FORBIDDEN",message:"Vínculo da unidade organizacional indisponível ou incompatível."});
+  }
+  // The already-locked registry entry cannot be revoked concurrently, but
+  // time can advance while waiting for incident/team/unit locks.
+  if(!Number.isFinite(session.expiresAt.getTime())||session.expiresAt.getTime()<=Date.now())
+    throw new TRPCError({code:"UNAUTHORIZED",message:"Sessão expirada. Entre novamente."});
+  if(scope){
+    const {assertLockedMutationTarget}=await import("./accessControl");
+    assertLockedMutationTarget(scope,team,tenantId);
+  }
 }
 
 export async function createIncident(input: {
@@ -719,7 +752,7 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
   return db.transaction(async tx => {
     // Guard the actual write boundary, not just the earlier tRPC read.
     // User and session rows are locked in a consistent order until commit.
-    const actor=(await tx.select({id:users.id,active:users.active,role:users.role,
+    const actor=(await tx.select({id:users.id,active:users.active,openId:users.openId,role:users.role,
       operationalRole:users.operationalRole,teamId:users.teamId})
       .from(users).where(eq(users.id,input.actorUserId)).limit(1).for("update"))[0];
     await assertOperationalSessionAtWriteBoundary({
@@ -735,18 +768,20 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
         .limit(1).for("update"))[0],
     });
     const liveActor=assertIncidentWriteActor(actor,input.expectedActor);
+    const scope=await lockMutationPermission(tx,liveActor,input.nextStatus==="concluida"?"occurrences.close":"occurrences.transition",input);
     const before = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update"))[0];
     if (!before) throw new TRPCError({code:"NOT_FOUND",message:"Ocorrência não encontrada."});
     await assertIncidentWriteTenant(tx,input.incidentId,input.expectedTenantId);
     if(input.expectedAssignedTeamId!==undefined && before.assignedTeamId!==input.expectedAssignedTeamId)
       throw new TRPCError({code:"CONFLICT",message:"Equipe da ocorrência alterada. Atualize os dados."});
     assertCanTransitionIncident(liveActor,before,input.nextStatus);
-    if(before.assignedTeamId!==null)
-      await assertIncidentWriteTeam(tx,before.assignedTeamId,input.expectedTenantId,liveActor.operationalRole==="agente");
+    const team=before.assignedTeamId!==null?
+      await assertIncidentWriteTeam(tx,before.assignedTeamId,input.expectedTenantId,liveActor.operationalRole==="agente"):undefined;
     assertCurrentIncidentTransition(before.status, input.nextStatus, input.expectedStatus);
     assertExpectedIncidentStatusRevision(before.statusRevision, input.expectedStatusRevision);
     // F030: gate happens inside the same incident-row-lock transaction, before changes/events/audit.
     if (input.nextStatus === "concluida") await assertRequiredIncidentClosureForms(tx, before.id, before.category);
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     const now = new Date();
     const patch: Partial<typeof incidents.$inferInsert> = { status: input.nextStatus, updatedAt: now };
     if (input.nextStatus === "aceita") patch.acceptedAt = now;
@@ -781,16 +816,18 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
   });
 }
 
-export async function assignTeamToIncident(input: { incidentId: number; teamId: number; vehicleId?: number; actorUserId: number; estimatedArrivalMinutes?: number; expectedStatusRevision?: number; expectedTenantId?: number; session: LocalSessionIdentity }) {
+export async function assignTeamToIncident(input: { incidentId: number; teamId: number; vehicleId?: number; actorUserId: number; estimatedArrivalMinutes?: number; expectedStatusRevision?: number; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot; session: LocalSessionIdentity }) {
   const db = await requireDb();
   return db.transaction(async tx => {
     // Guard the actual write boundary, not just the earlier tRPC read.
     // User and session rows are locked in a consistent order until commit.
+    const actor=(await tx.select({id:users.id,active:users.active,openId:users.openId,role:users.role,
+      operationalRole:users.operationalRole,teamId:users.teamId})
+      .from(users).where(eq(users.id,input.actorUserId)).limit(1).for("update"))[0];
     await assertOperationalSessionAtWriteBoundary({
       identity: input.session,
       actorUserId: input.actorUserId,
-      lockUser: async () => (await tx.select({ id: users.id, active: users.active })
-        .from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update"))[0],
+      lockUser: async () => actor,
       lockSession: async () => (await tx.select({
         userId: localAuthSessions.userId,
         expiresAt: localAuthSessions.expiresAt,
@@ -799,6 +836,8 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
         .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
         .limit(1).for("update"))[0],
     });
+    const liveActor=assertIncidentWriteActor(actor,input.expectedActor);
+    const scope=await lockMutationPermission(tx,liveActor,"dispatch.create",input);
     const before = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update"))[0];
     if (!before) throw new TRPCError({code:"NOT_FOUND",message:"Ocorrência não encontrada."});
     // Keep the canonical tenant mapping and destination team locked through
@@ -826,6 +865,7 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
     assertExpectedIncidentStatusRevision(before.statusRevision, input.expectedStatusRevision);
     if (before.status !== "triagem" && before.status !== "aguardando_despacho")
       throw new TRPCError({code:"CONFLICT",message:"Ocorrência alterada antes do despacho. Atualize os dados."});
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     const now = new Date();
     const [assignment] = await tx.insert(incidentAssignments).values({
       incidentId: input.incidentId,
@@ -868,7 +908,7 @@ export async function respondToAssignment(input: { incidentId: number; teamId: n
   return db.transaction(async tx => {
     // Guard the actual write boundary, not just the earlier tRPC read.
     // User and session rows are locked in a consistent order until commit.
-    const actor=(await tx.select({id:users.id,active:users.active,role:users.role,
+    const actor=(await tx.select({id:users.id,active:users.active,openId:users.openId,role:users.role,
       operationalRole:users.operationalRole,teamId:users.teamId})
       .from(users).where(eq(users.id,input.actorUserId)).limit(1).for("update"))[0];
     await assertOperationalSessionAtWriteBoundary({
@@ -885,11 +925,12 @@ export async function respondToAssignment(input: { incidentId: number; teamId: n
     });
     const liveActor=assertIncidentWriteActor(actor,input.expectedActor);
     assertOwnTeam(liveActor,input.teamId);
+    const scope=await lockMutationPermission(tx,liveActor,"occurrences.transition",input);
     const before = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update"))[0];
     if (!before) throw new TRPCError({code:"NOT_FOUND",message:"Ocorrência não encontrada."});
     await assertIncidentWriteTenant(tx,input.incidentId,input.expectedTenantId);
     assertCanReadIncident(liveActor,before);
-    await assertIncidentWriteTeam(tx,input.teamId,input.expectedTenantId);
+    const team=await assertIncidentWriteTeam(tx,input.teamId,input.expectedTenantId);
     // A refusal followed by a new dispatch to the same team can return to
     // "despachada" (ABA). Check the observed revision under the incident lock
     // before selecting or modifying the latest assignment.
@@ -897,6 +938,7 @@ export async function respondToAssignment(input: { incidentId: number; teamId: n
     const assignment = (await tx.select().from(incidentAssignments).where(and(eq(incidentAssignments.incidentId, input.incidentId), eq(incidentAssignments.teamId, input.teamId))).orderBy(desc(incidentAssignments.createdAt), desc(incidentAssignments.id)).limit(1).for("update"))[0];
     if (!assignment || assignment.status !== "pendente") throw new Error("Não há despacho pendente para esta equipe.");
     if (before.status !== "despachada" || before.assignedTeamId !== input.teamId) throw new Error("O despacho foi alterado. Atualize os dados da equipe.");
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     const now = new Date();
     const nextStatus: IncidentStatus = input.accepted ? "aceita" : "aguardando_despacho";
     await tx.update(incidentAssignments).set({ status: input.accepted ? "aceita" : "recusada", acceptedAt: input.accepted ? now : null, declinedAt: input.accepted ? null : now, responseNote: input.note ?? null }).where(eq(incidentAssignments.id, assignment.id));
@@ -930,13 +972,13 @@ export function teamLocationAdvancePredicate(teamId: number, capturedAt: Date) {
   );
 }
 
-export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date; captureId?: string; session: LocalSessionIdentity; expectedTenantId?: number }) {
+export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date; captureId?: string; session: LocalSessionIdentity; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot }) {
   const db = await requireDb();
   await db.transaction(async tx => {
     // Recheck the authenticated actor under the same user -> session lock
     // order used by logout, profile replacement and incident writes.
     const actor = (await tx.select({
-      id: users.id, active: users.active, operationalRole: users.operationalRole, teamId: users.teamId,
+      id: users.id, active: users.active, openId: users.openId, role: users.role, operationalRole: users.operationalRole, teamId: users.teamId,
     }).from(users).where(eq(users.id, input.userId)).limit(1).for("update"))[0];
     await assertOperationalSessionAtWriteBoundary({
       identity: input.session,
@@ -951,11 +993,16 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
         .limit(1).for("update"))[0],
     });
     if (!actor) throw new TRPCError({code:"FORBIDDEN",message:"Agente não autorizado."});
+    assertIncidentWriteActor(actor,input.expectedActor);
     assertOwnTeam(actor,input.teamId);
-    const team = (await tx.select({active:teams.active,organizationId:teams.organizationId})
+    const scope=await lockMutationPermission(tx,actor,"occurrences.transition",input);
+    const team = (await tx.select({id:teams.id,active:teams.active,organizationId:teams.organizationId,organizationalUnitId:teams.organizationalUnitId})
       .from(teams).where(eq(teams.id,input.teamId)).limit(1).for("update"))[0];
     if (!team?.active || (input.expectedTenantId !== undefined && team.organizationId !== input.expectedTenantId))
       throw new TRPCError({code:"FORBIDDEN",message:"Equipe inativa ou fora da organização autorizada."});
+    // Scope and expiration must be checked before any idempotency lookup,
+    // including retries of a known capture after a role or unit changed.
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     // A capture can become stale while waiting for a database lock.
     assertRecentTeamLocation(input.capturedAt);
     assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
