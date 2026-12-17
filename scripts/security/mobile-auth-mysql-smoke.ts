@@ -15,6 +15,7 @@ import {readNativeExchangeBody,runNativeExchangeStreamLab,NATIVE_EXCHANGE_PATH,N
 import { randomUUID, generateKeyPairSync, sign, createHash } from "node:crypto";
 import {MOBILE_JAVA_SOURCES,MOBILE_JAVA_SOURCE_COMMIT} from "./mobile-native-java-fixture";
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
+import {executeNativeLabIncidentCommand} from "../../server/mobileNativeIncidentLab";
 import {recordNativeLabPosition} from "../../server/mobileNativeGpsLab";
 import { readCandidateFieldSnapshot,readAuthenticatedLabFieldSnapshot } from "../../server/mobileFieldSnapshot";
 import { issueAtomicProofBoundLabSession } from "../../server/mobileAtomicProofExchange";
@@ -391,6 +392,34 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       assert.equal(Number(gps[0]?.last_latitude),fix.latitude);
       assert.equal(Number(gps[0]?.last_longitude),fix.longitude);
 
+      phase="native-incident-commands";
+      // Create two pending assignments without disturbing the snapshot fixtures
+      // already verified above. All writes remain in the disposable database.
+      for(const id of incidentIds.slice(2,4)){
+        await conn.execute("UPDATE incidents SET incident_status='despachada',status_revision=1 WHERE id=?",[id]);
+        await conn.execute("INSERT INTO incident_assignments (incident_id,team_id,dispatched_by_user_id,status) VALUES (?,?,?,'pendente')",
+          [id,binding.teamId,binding.userId]);
+      }
+      const cmd=(incidentId:number,action:string,revision:number)=>executeNativeLabIncidentCommand(
+        session.handle,fixturePrincipal,{incidentId,action,revision,note:"Synthetic lab command"},now+3);
+      await assert.rejects(cmd(incidentIds[52],"start",1));
+      await assert.rejects(cmd(incidentIds[2],"accept",2));
+      const accepted=await Promise.allSettled([cmd(incidentIds[2],"accept",1),cmd(incidentIds[2],"accept",1)]);
+      assert.equal(accepted.filter(x=>x.status==="fulfilled").length,1);
+      assert.equal((await cmd(incidentIds[2],"start",2)).status,"em_atendimento");
+      assert.equal((await cmd(incidentIds[2],"pause",3)).status,"pausada");
+      assert.equal((await cmd(incidentIds[2],"resume",4)).status,"em_atendimento");
+      await assert.rejects(cmd(incidentIds[2],"pause",3));
+      assert.equal((await cmd(incidentIds[2],"close",5)).status,"concluida");
+      assert.equal((await cmd(incidentIds[3],"decline",1)).status,"aguardando_despacho");
+      const [states]=await conn.execute<RowDataPacket[]>(
+        "SELECT incident_status,status_revision,assigned_team_id FROM incidents WHERE id IN (?,?) ORDER BY id",
+        [incidentIds[2],incidentIds[3]]);
+      assert.equal(states[0]?.incident_status,"concluida");
+      assert.equal(Number(states[0]?.status_revision),6);
+      assert.equal(states[1]?.incident_status,"aguardando_despacho");
+      assert.equal(states[1]?.assigned_team_id,null);
+      console.log("PASS: six native lab incident commands; stale revision, replay and cross-team denial.");
       await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,orgs[1],binding.deviceId,deps));
       // Revoke between query and return: the snapshot must never escape.
       await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,{
@@ -403,6 +432,7 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,deps));
       await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,
         {...fix,capturedAtMs:now+4},now+4));
+      await assert.rejects(cmd(incidentIds[0],"start",1));
     }finally{
       await conn.execute("DELETE FROM team_locations WHERE team_id=?",[binding.teamId]);
       await conn.execute("DELETE FROM audit_logs WHERE resource_type='team' AND resource_id=? AND action='location_received'",[binding.teamId]);
