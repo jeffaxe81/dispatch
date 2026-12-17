@@ -130,7 +130,13 @@ async function main(){
       const res=await fetch(base(server)+"/api/trpc/teams.recordLocation",{
         method:"POST",headers,body:JSON.stringify(superjson.serialize(input))
       });
-      await res.text();return res.status;
+      const raw=await res.text();
+      if(res.status===200){
+        const envelope=JSON.parse(raw);
+        assert.deepEqual(superjson.deserialize(envelope.result.data),{success:true},
+          "GPS HTTP 200 must explicitly acknowledge a committed or idempotent capture");
+      }
+      return res.status;
     };
     // Two independent HTTP servers may receive an identical capture after an
     // ambiguous connection outcome. Only one history and audit row may exist.
@@ -142,6 +148,15 @@ async function main(){
     // Authorization must precede idempotency lookup, including for known capture IDs.
     assert.equal(await gps(capture,s2,organizationId+1000000),403);
     assert.equal(await gps(capture,s2,organizationId,null),401);
+    // A previously accepted capture is not an authorization credential.
+    // Withdrawal of the active user must prevent both duplicate and fresh writes.
+    await db.update(users).set({active:false}).where(eq(users.id,userId));
+    try{
+      const denied=await Promise.all([gps(capture,s),gps({...capture,captureId:randomUUID()},s2)]);
+      assert(denied.every(status=>status===401||status===403),"Inactive user must not receive a GPS acknowledgement");
+    }finally{
+      await db.update(users).set({active:true}).where(eq(users.id,userId));
+    }
     const points=await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId));
     const audits=await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
       eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
