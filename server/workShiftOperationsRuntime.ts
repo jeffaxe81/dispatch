@@ -1,4 +1,5 @@
 import { and, desc, eq, sql } from "drizzle-orm";
+import { TRPCError } from "@trpc/server";
 import { workShiftPendingHistory, workShiftPendingItems, workShiftSlaPolicies } from "../drizzle/workShiftSchema";
 import { getDb } from "./db";
 import type { WorkShiftOperationsRouterDependencies } from "./workShiftOperationsRouter";
@@ -10,29 +11,70 @@ async function requireDb() {
   return db;
 }
 
-async function findPending(db: Awaited<ReturnType<typeof requireDb>>, tenantId: number, pendingId: number) {
-  return (await db.select().from(workShiftPendingItems).where(and(eq(workShiftPendingItems.id, pendingId), eq(workShiftPendingItems.tenantId, tenantId))).limit(1))[0] ?? null;
+type PendingMutation = {
+  tenantId: number;
+  teamId?: number;
+  pendingId: number;
+  actorUserId: number;
+  expectedVersion: number;
+  status?: "open" | "in_review" | "waiting_information" | "resolved" | "no_adjustment_required";
+  justification?: string;
+  responsibleUserId?: number | null;
+};
+
+function pendingConflict() {
+  return new TRPCError({
+    code: "CONFLICT",
+    message: "Pendência alterada concorrentemente. Atualize a tela e tente novamente.",
+  });
 }
 
-async function updatePending(input: { tenantId:number; pendingId:number; actorUserId:number; expectedVersion:number; status?:"open"|"in_review"|"waiting_information"|"resolved"|"no_adjustment_required"; justification?:string; responsibleUserId?:number|null }) {
-  const db=await requireDb();
-  const current=await findPending(db,input.tenantId,input.pendingId);
-  if(!current)return null;
-  const status=input.status ?? current.status;
-  const transition=transitionWorkShiftPending(current.status,status,input.justification);
-  const terminal=status==="resolved"||status==="no_adjustment_required";
-  await db.update(workShiftPendingItems).set({
-    status:transition.status,
-    justification:transition.justification ?? current.justification,
-    responsibleUserId:input.responsibleUserId===undefined?current.responsibleUserId:input.responsibleUserId,
-    resolvedByUserId:terminal?input.actorUserId:current.resolvedByUserId,
-    resolvedAt:terminal?new Date():current.resolvedAt,
-    version:sql`${workShiftPendingItems.version} + 1`,
-  }).where(and(eq(workShiftPendingItems.id,input.pendingId),eq(workShiftPendingItems.tenantId,input.tenantId),eq(workShiftPendingItems.version,input.expectedVersion)));
-  const updated=await findPending(db,input.tenantId,input.pendingId);
-  if(!updated||updated.version===input.expectedVersion)throw new Error("Pendência alterada concorrentemente. Atualize a tela e tente novamente.");
-  await db.insert(workShiftPendingHistory).values({pendingItemId:input.pendingId,tenantId:input.tenantId,actorUserId:input.actorUserId,fromStatus:current.status,toStatus:updated.status,justification:transition.justification ?? input.justification ?? null,beforeData:current,afterData:updated});
-  return updated;
+async function updatePending(input: PendingMutation) {
+  const db = await requireDb();
+  return db.transaction(async tx => {
+    const scopeConditions = [
+      eq(workShiftPendingItems.id, input.pendingId),
+      eq(workShiftPendingItems.tenantId, input.tenantId),
+    ];
+    if (input.teamId !== undefined) {
+      scopeConditions.push(eq(workShiftPendingItems.teamId, input.teamId));
+    }
+    const scope = and(...scopeConditions);
+    // Keep the authorized tenant/team and version check at the write boundary.
+    const [current] = await tx.select().from(workShiftPendingItems)
+      .where(scope).limit(1).for("update");
+    if (!current) return null;
+    if (current.version !== input.expectedVersion) throw pendingConflict();
+
+    const status = input.status ?? current.status;
+    const transition = transitionWorkShiftPending(current.status, status, input.justification);
+    const terminal = status === "resolved" || status === "no_adjustment_required";
+    const [writeResult] = await tx.update(workShiftPendingItems).set({
+      status: transition.status,
+      justification: transition.justification ?? current.justification,
+      responsibleUserId: input.responsibleUserId === undefined ? current.responsibleUserId : input.responsibleUserId,
+      resolvedByUserId: terminal ? input.actorUserId : current.resolvedByUserId,
+      resolvedAt: terminal ? new Date() : current.resolvedAt,
+      version: sql`${workShiftPendingItems.version} + 1`,
+    }).where(and(...scopeConditions, eq(workShiftPendingItems.version, input.expectedVersion)));
+    if (writeResult.affectedRows !== 1) throw pendingConflict();
+
+    const [updated] = await tx.select().from(workShiftPendingItems)
+      .where(scope).limit(1).for("update");
+    if (!updated || updated.version !== input.expectedVersion + 1) throw pendingConflict();
+    // A failure to append history must roll back the state change as well.
+    await tx.insert(workShiftPendingHistory).values({
+      pendingItemId: input.pendingId,
+      tenantId: input.tenantId,
+      actorUserId: input.actorUserId,
+      fromStatus: current.status,
+      toStatus: updated.status,
+      justification: transition.justification ?? input.justification ?? null,
+      beforeData: current,
+      afterData: updated,
+    });
+    return updated;
+  });
 }
 
 export const workShiftOperationsRouterDependencies: WorkShiftOperationsRouterDependencies = {
