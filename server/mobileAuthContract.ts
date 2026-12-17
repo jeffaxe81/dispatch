@@ -9,11 +9,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
 export const MOBILE_AUTH_PROTOCOL_VERSION = 1;
-const STATE_RE = /^[A-Za-z0-9_-]{32,128}$/;
-const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
-const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
-const CODE_RE = /^[A-Za-z0-9._~-]{32,256}$/;
-const DEVICE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const STATE_RE = /^[A-Za-z0-9_-]{32,128}$(?![\s\S])/;
+const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$(?![\s\S])/;
+const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$(?![\s\S])/;
+const CODE_RE = /^[A-Za-z0-9._~-]{32,256}$(?![\s\S])/;
+const DEVICE_RE = /^[A-Za-z0-9_-]{16,128}$(?![\s\S])/;
 
 export type MobileAuthorizationConfiguration = {
   enabled: boolean;
@@ -55,26 +55,37 @@ function deny(): never {
   throw new Error("Contrato de autenticação móvel não autorizado.");
 }
 
-function secureRedirect(uri: string): URL {
+// Keep the configured endpoints canonical and compatible with the native
+// Java callback guard. WHATWG URL alone normalizes untrusted spellings.
+const ENDPOINT_HOST_RE = /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/;
+const REDIRECT_PATH_RE = /^\/[A-Za-z0-9/_-]+$/;
+const MAX_ENDPOINT_CHARS = 512;
+const MAX_CALLBACK_CHARS = 4096;
+
+function secureEndpoint(uri: string): URL {
+  if (typeof uri !== "string" || uri.length > MAX_ENDPOINT_CHARS ||
+      uri.includes("?") || uri.includes("#")) return deny();
   let url: URL;
   try { url = new URL(uri); } catch { return deny(); }
-  if (url.protocol !== "https:" || !url.hostname ||
-      url.username !== "" || url.password !== "" ||
-      url.search !== "" || url.hash !== "" ||
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
-      url.port !== "" || !url.pathname.startsWith("/") || url.pathname === "/" ||
-      url.pathname.includes("//") || url.pathname.includes("/../")) return deny();
+  if (url.protocol !== "https:" || !ENDPOINT_HOST_RE.test(url.hostname) ||
+      !url.hostname.includes(".") || url.hostname.startsWith("127.") ||
+      url.username || url.password || url.search || url.hash || url.port) return deny();
+  return url;
+}
+
+function secureRedirect(uri: string): URL {
+  const url = secureEndpoint(uri);
+  if (uri !== url.href || !REDIRECT_PATH_RE.test(url.pathname) ||
+      url.pathname.includes("//")) return deny();
   return url;
 }
 
 function secureIssuer(uri: string): string {
-  let url: URL;
-  try { url = new URL(uri); } catch { return deny(); }
-  if (url.protocol !== "https:" || !url.hostname ||
-      url.username || url.password || url.search || url.hash ||
-      url.port || url.pathname !== "/" ||
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return deny();
-  return url.origin;
+  const url = secureEndpoint(uri);
+  // Register one exact issuer string, with no trailing slash. Do not
+  // silently normalize an issuer that Android would compare literally.
+  if (uri !== url.origin) return deny();
+  return uri;
 }
 
 function exactEqual(a: string, b: string): boolean {
@@ -122,22 +133,31 @@ export function validateMobileCallback(
 ): string {
   const redirect = secureRedirect(expected.redirectUri);
   const issuer = secureIssuer(expected.issuer);
-  let callback: URL;
-  try { callback = new URL(callbackUri); } catch { return deny(); }
-  if (callback.origin !== redirect.origin || callback.pathname !== redirect.pathname ||
-      callback.username || callback.password || callback.hash) return deny();
-  if (!STATE_RE.test(expected.state)) return deny();
+  if (typeof callbackUri !== "string" || callbackUri.length > MAX_CALLBACK_CHARS ||
+      /[\r\n]/.test(callbackUri) || !callbackUri.startsWith(redirect.href + "?") ||
+      callbackUri.includes("#") || !STATE_RE.test(expected.state)) return deny();
 
-  const keys = [...callback.searchParams.keys()];
-  if (keys.length !== 3 ||
-      keys.some(key => !["code", "state", "iss"].includes(key)) ||
-      callback.searchParams.getAll("code").length !== 1 ||
-      callback.searchParams.getAll("state").length !== 1 ||
-      callback.searchParams.getAll("iss").length !== 1) return deny();
+  // Match the raw redirect and parameter names before URL normalization.
+  // Reject duplicate, encoded or unknown names and malformed percent escapes.
+  const pairs = callbackUri.slice(redirect.href.length + 1).split("&");
+  if (pairs.length !== 3) return deny();
+  const params = new Map<string, string>();
+  for (const pair of pairs) {
+    const separator = pair.indexOf("=");
+    if (separator <= 0 || pair.indexOf("=", separator + 1) !== -1) return deny();
+    const name = pair.slice(0, separator);
+    const rawValue = pair.slice(separator + 1);
+    if (!["code", "state", "iss"].includes(name) || params.has(name) ||
+        !rawValue || rawValue.includes("+")) return deny();
+    let value: string;
+    try { value = decodeURIComponent(rawValue); } catch { return deny(); }
+    if (!value || /[^\x21-\x7e]/.test(value)) return deny();
+    params.set(name, value);
+  }
 
-  const state = callback.searchParams.get("state") ?? "";
-  const code = callback.searchParams.get("code") ?? "";
-  const actualIssuer = callback.searchParams.get("iss") ?? "";
+  const state = params.get("state") ?? "";
+  const code = params.get("code") ?? "";
+  const actualIssuer = params.get("iss") ?? "";
   if (!STATE_RE.test(state) || !exactEqual(state, expected.state) ||
       !CODE_RE.test(code) || !exactEqual(actualIssuer, issuer)) return deny();
 
