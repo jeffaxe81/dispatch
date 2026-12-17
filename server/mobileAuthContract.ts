@@ -100,7 +100,9 @@ export function validateMobileAuthorizationRequest(
   input: MobileAuthorizationRequest,
   config: MobileAuthorizationConfiguration,
 ): void {
-  if (config.enabled !== true || !config.clientId || !exactEqual(input.clientId, config.clientId))
+  if (config.enabled !== true || typeof config.clientId!=="string" ||
+      !/^[A-Za-z0-9._-]{1,128}$/.test(config.clientId) ||
+      typeof input.clientId!=="string" || !exactEqual(input.clientId, config.clientId))
     return deny();
   const registered = secureRedirect(config.redirectUri);
   if (input.redirectUri !== registered.href) return deny();

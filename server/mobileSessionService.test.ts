@@ -229,6 +229,14 @@ describe("dormant durable Android mobile sessions (no routes enabled)",()=>{
     };
     await expect(verifyMobileSession(fake,env.handle,actor,now+200)).rejects.toThrow();
   });
+  it("rejects a substituted session hash even with an otherwise valid row",async()=>{
+    const env=await activeSession();
+    const old=env.sessions.readActive;
+    const fake:MobileSessionStore={...env.sessions,readActive:async(hash,time)=>{
+      const row=await old(hash,time);return row?{...row,sessionHash:"f".repeat(64)}:null;
+    }};
+    await expect(verifyMobileSession(fake,env.handle,actor,now+200)).rejects.toThrow();
+  });
   it("revocation is durable: already-issued handles remain denied after client relaunch",async()=>{
     const env=await activeSession();
     const handle=env.handle;

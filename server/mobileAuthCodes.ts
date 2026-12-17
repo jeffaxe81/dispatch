@@ -60,7 +60,7 @@ function digest(value:string):string {
   return createHash("sha256").update(value, "ascii").digest("hex");
 }
 function equal(a:string,b:string):boolean {
-  const l=Buffer.from(a,"ascii"),r=Buffer.from(b,"ascii");
+  const l=Buffer.from(a,"utf8"),r=Buffer.from(b,"utf8");
   return l.length===r.length && timingSafeEqual(l,r);
 }
 
@@ -73,7 +73,7 @@ export async function issueMobileAuthorizationCode(
 ):Promise<{ code:string; expiresAtMs:number }> {
   checkClock(now);
   validateMobileAuthorizationRequest(request,config);
-  if (!DEVICE_RE.test(actor.deviceId))deny();
+  if (typeof actor.deviceId!=="string" || !DEVICE_RE.test(actor.deviceId))deny();
 
   // This uses only DB-derived role/authorization flags provided by the caller.
   // An actual endpoint MUST fetch them directly from the authenticated
@@ -109,16 +109,22 @@ export async function redeemMobileAuthorizationCode(
   now=Date.now(),
 ):Promise<NativeSessionBinding> {
   checkClock(now);
-  if (!CODE_RE.test(input.code) || !VERIFIER_RE.test(input.codeVerifier) ||
-      !input.clientId || !input.redirectUri || !DEVICE_RE.test(principal.deviceId))deny();
+  if (typeof input.code!=="string" || typeof input.codeVerifier!=="string" ||
+      !CODE_RE.test(input.code) || !VERIFIER_RE.test(input.codeVerifier) ||
+      typeof input.clientId!=="string" || !/^[A-Za-z0-9._-]{1,128}$/.test(input.clientId) ||
+      typeof input.redirectUri!=="string" || input.redirectUri.length>512 ||
+      !input.redirectUri || typeof principal.deviceId!=="string" || !DEVICE_RE.test(principal.deviceId))deny();
   // The store destroys the code's redeemability in a single transaction
   // before the PKCE/identity checks. Failed attempts do not restore it.
   const record=await store.take(digest(input.code),now);
-  if (!record || !HASH_RE.test(record.codeHash) ||
+  if (!record || typeof record.codeHash!=="string" || !HASH_RE.test(record.codeHash) || !equal(record.codeHash,digest(input.code)) ||
       record.consumedAtMs !== now || record.revokedAtMs !== null ||
+      !Number.isSafeInteger(record.issuedAtMs) || !Number.isSafeInteger(record.expiresAtMs) ||
       record.issuedAtMs > now || record.expiresAtMs <= now ||
       record.expiresAtMs-record.issuedAtMs > MOBILE_AUTH_CODE_TTL_MS ||
-      !equal(record.clientId,input.clientId) ||
+      typeof record.clientId!=="string" || typeof record.redirectUri!=="string" ||
+      typeof record.codeChallenge!=="string" || typeof record.deviceHash!=="string" ||
+      !HASH_RE.test(record.deviceHash) || !equal(record.clientId,input.clientId) ||
       !equal(record.redirectUri,input.redirectUri) ||
       !verifyPkceS256(input.codeVerifier,record.codeChallenge) ||
       !equal(record.deviceHash,digest(principal.deviceId))) deny();

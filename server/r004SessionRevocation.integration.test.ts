@@ -822,6 +822,18 @@ async function pwaCase() {
     expect(lastTeam.lastLocationAt).toEqual(newerFix.capturedAt);
     expect(Number(lastTeam.lastLatitude)).toBe(newerFix.latitude);
     expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(2);
+    // Lost HTTP response followed by concurrent reconnect requests from the
+    // two Central processes: one fix and one audit, not one per request.
+    const reconnectFix={...gps,latitude:-27.33,capturedAt:new Date(gpsNow-1000+321)};
+    const replayResults=await Promise.all(Array.from({length:8},(_,n)=>
+      centralRequest(n%2===0?a:b,"teams.recordLocation",{...authorized,mutation:true,input:reconnectFix})));
+    expect(replayResults.map(x=>x.status)).toEqual(Array(8).fill(200));
+    expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(3);
+    expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
+      eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received")))).toHaveLength(3);
+    const [recoveredGps]=await db.select().from(teams).where(eq(teams.id,team.id));
+    expect(recoveredGps.lastLocationAt).toEqual(new Date(gpsNow-1000));
+    expect(Number(recoveredGps.lastLatitude)).toBe(reconnectFix.latitude);
 
     // Grant users.view to a distinct synthetic administrator; never grant it
     // to the PWA agent. Test both listing endpoints with real MySQL data.
@@ -1126,10 +1138,10 @@ async function pwaCase() {
     ))).toHaveLength(3);
     const locations = await db.select({ id: teamLocations.id }).from(teamLocations)
       .where(eq(teamLocations.teamId, team.id));
-    expect(locations).toHaveLength(2);
+    expect(locations).toHaveLength(3);
     expect(await db.select().from(auditLogs).where(and(
       eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"),
-    ))).toHaveLength(2);
+    ))).toHaveLength(3);
 
     const again = await centralRequest(a, "auth.login", { mutation: true, input: { username, password } });
     expect(again.status).toBe(200);

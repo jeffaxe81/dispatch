@@ -103,7 +103,9 @@ async function main():Promise<void> {
   const secondId="CI_DEVICE_"+randomUUID().replaceAll("-","");
   const firstHash=hashMobileDeviceIdentifier(firstId);
   const secondHash=hashMobileDeviceIdentifier(secondId);
-  const hashes=[firstHash,secondHash];
+  const thirdId="CI_DEVICE_"+randomUUID().replaceAll("-","");
+  const thirdHash=hashMobileDeviceIdentifier(thirdId);
+  const hashes=[firstHash,secondHash,thirdHash];
   const codeStore=createMySqlMobileCodeStore();
   const sessionStore=createMySqlMobileSessionStore();
   let transactionOpen=false;
@@ -227,6 +229,30 @@ async function main():Promise<void> {
     );
     assert.equal(Number(blockedTwice[0].revoked_at_ms),now+500);
 
+    // A code is consumed in one transaction, then a session is created in
+    // another. Force revocation exactly between the two boundaries using
+    // real persistent adapters; no session may escape the revoked device.
+    const third=actor(thirdId);
+    const gapGrant=await issueMobileAuthorizationCode(codeStore,request,config,third,now+710);
+    let createReached=false;
+    const revokeDuringCreate={...sessionStore,async create(row:Parameters<typeof sessionStore.create>[0]){
+      createReached=true;
+      await revokeRegisteredMobileDeviceHash(thirdHash,now+712);
+      await sessionStore.create(row);
+    }};
+    await assert.rejects(issueSessionAfterCodeRedemption(codeStore,revokeDuringCreate,
+      credentials(gapGrant.code),third,now+711));
+    assert.equal(createReached,true);
+    const [spent]=await observer.execute<RowDataPacket[]>(
+      "SELECT consumed_at_ms,revoked_at_ms FROM mobile_authorization_codes WHERE device_hash=?",[thirdHash]);
+    assert.equal(spent.length,1);
+    assert.equal(Number(spent[0].consumed_at_ms),now+711);
+    assert.equal(Number(spent[0].revoked_at_ms),now+712);
+    const [noSession]=await observer.execute<RowDataPacket[]>("SELECT COUNT(*) AS total FROM mobile_sessions WHERE device_hash=?",[thirdHash]);
+    assert.equal(Number(noSession[0].total),0);
+    await assert.rejects(issueSessionAfterCodeRedemption(codeStore,sessionStore,credentials(gapGrant.code),third,now+713));
+    console.log("PASS: concurrent device revocation between code consumption and session insert blocks session; spent code stays spent.");
+
     // Critical two-physical-connection race: the first connection revokes
     // registration while a second backend transaction is trying to issue.
     // Acquiring a row lock after that commit MUST observe revoked status.
@@ -246,11 +272,16 @@ async function main():Promise<void> {
       ()=>{done=true;return "issued" as const;},
       ()=>{done=true;return "denied" as const;}
     );
+    let readDone=false;
+    const waitingRead=verifyMobileSession(sessionStore,native.handle,first,now+801).then(
+      ()=>{readDone=true;return "allowed" as const;},()=>{readDone=true;return "denied" as const;});
     await sleep(180);
+    assert.equal(readDone,false,"verify must wait for device revocation lock");
     assert.equal(done,false,"issue must wait while physical MySQL device row is locked");
     await locker.commit();
     transactionOpen=false;
     assert.equal(await waiting,"denied","issued grants must be refused after revoked lock commits");
+    assert.equal(await waitingRead,"denied","session checks must observe revoked device under the same lock");
     await revokeRegisteredMobileDeviceHash(firstHash,now+802);
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,first,now+803));
     const [firstSessions]=await observer.execute<RowDataPacket[]>(

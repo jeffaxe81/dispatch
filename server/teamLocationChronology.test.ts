@@ -26,9 +26,12 @@ describe("R055: monotonic GPS latest-position snapshot", () => {
     expect(position).toBeGreaterThan(-1);
     const implementation = source.slice(position, source.indexOf("const evidenceFileTypes", position));
     expect(implementation).toContain(
-      ".where(teamLocationAdvancePredicate(input.teamId, input.capturedAt))"
+      ".where(teamLocationAdvancePredicate(input.teamId,capturedAt))"
     );
     expect(implementation).toContain("await tx.insert(teamLocations)");
+    expect(implementation).toContain("Math.floor(input.capturedAt.getTime()/1000)*1000");
+    expect(implementation).toContain("if(duplicate)return;");
+    expect(implementation.indexOf("if(duplicate)return;")).toBeLessThan(implementation.indexOf("await tx.insert(teamLocations)"));
   });
 });
 

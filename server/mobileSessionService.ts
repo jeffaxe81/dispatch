@@ -54,8 +54,8 @@ function hash(value: string): string {
   return createHash("sha256").update(value, "ascii").digest("hex");
 }
 function equal(a: string, b: string): boolean {
-  const left=Buffer.from(a, "ascii");
-  const right=Buffer.from(b, "ascii");
+  const left=Buffer.from(a, "utf8");
+  const right=Buffer.from(b, "utf8");
   return left.length===right.length && timingSafeEqual(left,right);
 }
 
@@ -101,9 +101,12 @@ export async function verifyMobileSession(
   now=Date.now(),
 ): Promise<NativeSessionBinding> {
   checkNow(now);
-  if (!HANDLE_RE.test(handle) || !DEVICE_RE.test(principal.deviceId))deny();
+  if (typeof handle!=="string" || typeof principal.deviceId!=="string" ||
+      !HANDLE_RE.test(handle) || !DEVICE_RE.test(principal.deviceId))deny();
   const record=await sessions.readActive(hash(handle),now);
-  if (!record || record.revokedAtMs!==null ||
+  if (!record || typeof record.sessionHash!=="string" || typeof record.deviceHash!=="string" ||
+      !/^[0-9a-f]{64}$/.test(record.sessionHash) || !/^[0-9a-f]{64}$/.test(record.deviceHash) ||
+      !equal(record.sessionHash,hash(handle)) || record.revokedAtMs!==null ||
       !Number.isSafeInteger(record.issuedAtMs) ||
       !Number.isSafeInteger(record.expiresAtMs) ||
       record.expiresAtMs<=now || record.issuedAtMs>now ||
