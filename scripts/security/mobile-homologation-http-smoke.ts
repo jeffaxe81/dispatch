@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import {generateKeyPairSync,randomUUID,sign} from "node:crypto";
 import express from "express";
-import {eq} from "drizzle-orm";
+import {and,eq} from "drizzle-orm";
+import superjson from "superjson";
+import {createExpressMiddleware} from "@trpc/server/adapters/express";
+import {rootRouter} from "../../server/rootRouter";
+import {createContext} from "../../server/_core/context";
+import {requireSameOriginTrpcMutation} from "../../server/_core/trpcCsrf";
 import {COOKIE_NAME} from "../../shared/const";
-import {users,teams,organizations} from "../../drizzle/schema";
+import {users,teams,organizations,teamLocations,auditLogs} from "../../drizzle/schema";
 import {getDb} from "../../server/dbLegacy";
-import {createLocalSessionToken} from "../../server/localAuth";
+import {createLocalSessionToken,revokeLocalSessionFromRequest} from "../../server/localAuth";
 import {registerMobileHomologationRoutes} from "../../server/mobileHomologationRoutes";
 import {mobileHomologationEnabled} from "../../server/mobileHomologationGate";
 import {mobileDeviceFingerprint,mobileChallengeProofMessage,mobileDeviceProofMessage} from "../../server/mobileDeviceProof";
@@ -38,6 +43,13 @@ async function main(){
   const principal={userId,organizationId,teamId,deviceId};
   const agent=await createLocalSessionToken(userId,pw),admin=await createLocalSessionToken(adminId,pw);
   const app=express(),app2=express();assert(registerMobileHomologationRoutes(app));assert(registerMobileHomologationRoutes(app2));
+  // Exercise the same tRPC runtime and cookie authorization as the web Mobile.
+  for(const instance of [app,app2]){
+    instance.use("/api/trpc",requireSameOriginTrpcMutation,createExpressMiddleware({router:rootRouter,createContext}));
+    instance.post("/lab/logout",requireSameOriginTrpcMutation,async(req,res)=>{
+      await revokeLocalSessionFromRequest(req);res.json({ok:true});
+    });
+  }
   const s=await start(app),s2=await start(app2);
   const post=async(path:string,body:unknown,cookie?:string,server=s,extra:Record<string,string>={})=>{
     const headers:Record<string,string>={"content-type":"application/json",...extra};
@@ -84,7 +96,57 @@ async function main(){
     assert.equal((await post("/session/probe",freshProof)).status,403);
     await db.update(users).set({active:true}).where(eq(users.id,userId));
     assert.equal((await post("/session/probe",freshProof)).status,200);
-    assert.equal((await post("/enroll/revoke",{deviceId},admin)).status,200);
+    const rotateProof=makeProof(mobileDeviceProofMessage("session-rotate",handle,principal,"-"));
+    assert.equal((await post("/session/rotate",{handle,proof:rotateProof},agent)).status,403);
+    const rotations=await Promise.all(Array.from({length:8},(_,i)=>
+      post("/session/rotate",{handle,proof:rotateProof},undefined,i%2?s:s2)));
+    const winners=rotations.filter(r=>r.status===200);
+    assert.equal(winners.length,1);
+    assert.equal(rotations.filter(r=>r.status===403).length,7);
+    const successor=String(winners[0].body.handle);
+    assert.ok(successor!==handle,"Rotation must replace the session handle");
+    assert.equal(winners[0].body.expiresAtMs,issued.body.expiresAtMs);
+    assert.equal((await post("/session/challenge",{handle,publicKeySpki})).status,403);
+    const successorChallenge=await post("/session/challenge",{handle:successor,publicKeySpki});
+    assert.equal(successorChallenge.status,200);
+    const successorNonce=String(successorChallenge.body.nonce);
+    const successorProof=makeProof(mobileChallengeProofMessage("session-probe",successor,principal,successorNonce));
+    assert.equal((await post("/session/probe",{handle:successor,nonce:successorNonce,proof:successorProof})).status,200);
+    const [rotateAgain,revoked]=await Promise.all([
+      post("/session/rotate",{handle:successor,proof:makeProof(mobileDeviceProofMessage("session-rotate",successor,principal,"-"))},undefined,s2),
+      post("/enroll/revoke",{deviceId},admin)
+    ]);
+    assert.equal(revoked.status,200);
+    assert([200,403].includes(rotateAgain.status));
+    assert.equal((await post("/session/challenge",{handle:successor,publicKeySpki})).status,403);
+    if(rotateAgain.status===200)
+      assert.equal((await post("/session/challenge",{handle:String(rotateAgain.body.handle),publicKeySpki})).status,403);
+    console.log("PASS: HTTP rotation contention and concurrent administrative device revocation");
+    
+    const capture={teamId,latitude:-27.6,longitude:-48.6,accuracyMeters:10,capturedAt:new Date(),captureId:randomUUID()};
+    const gps=async(input:typeof capture,server=s,org=organizationId,cookie:string|null=agent)=>{
+      const headers:Record<string,string>={"content-type":"application/json",origin:base(server),"x-organization-id":String(org)};
+      if(cookie)headers.cookie=COOKIE_NAME+"="+cookie;
+      const res=await fetch(base(server)+"/api/trpc/teams.recordLocation",{
+        method:"POST",headers,body:JSON.stringify(superjson.serialize(input))
+      });
+      await res.text();return res.status;
+    };
+    // Two independent HTTP servers may receive an identical capture after an
+    // ambiguous connection outcome. Only one history and audit row may exist.
+    const replay=await Promise.all([gps(capture,s),gps(capture,s2)]);
+    assert.deepEqual(replay,[200,200]);
+    assert.equal(await gps({...capture,latitude:-27.5}),409);
+    assert.equal(await gps({...capture,captureId:randomUUID()},s,organizationId+1000000),403);
+    assert.equal(await gps({...capture,captureId:randomUUID()},s,organizationId,null),401);
+    const points=await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId));
+    const audits=await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
+      eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
+    assert.equal(points.length,1);assert.equal(audits.length,1);
+    const logout=await fetch(base(s)+"/lab/logout",{method:"POST",headers:{cookie:COOKIE_NAME+"="+agent,origin:base(s)}});
+    assert.equal(logout.status,200);await logout.text();
+    assert.equal(await gps({...capture,captureId:randomUUID()},s2),401);
+    console.log("PASS: real HTTP tRPC GPS duplicate, conflict, tenant denial and durable logout");
     assert.equal((await post("/session/challenge",{handle,publicKeySpki})).status,403);
     assert.equal((await post("/authorize",auth,agent)).status,403);
     // Dedicated router: exact admission boundary without consuming the auth fixture budget.
@@ -117,6 +179,8 @@ async function main(){
     await db.delete(mobileAuthorizationCodes).where(eq(mobileAuthorizationCodes.deviceHash,deviceHash));
     await db.delete(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash));
     await db.delete(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash));
+    await db.delete(teamLocations).where(eq(teamLocations.teamId,teamId));
+    await db.delete(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
     await db.delete(users).where(eq(users.id,userId));await db.delete(users).where(eq(users.id,adminId));
     await db.delete(teams).where(eq(teams.id,teamId));await db.delete(organizations).where(eq(organizations.id,organizationId));
   }
