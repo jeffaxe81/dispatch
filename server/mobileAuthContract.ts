@@ -9,11 +9,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
 export const MOBILE_AUTH_PROTOCOL_VERSION = 1;
-const STATE_RE = /^[A-Za-z0-9_-]{32,128}$/;
-const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
-const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
-const CODE_RE = /^[A-Za-z0-9._~-]{32,256}$/;
-const DEVICE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const STATE_RE = /^[A-Za-z0-9_-]{32,128}$(?![\s\S])/;
+const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$(?![\s\S])/;
+const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$(?![\s\S])/;
+const CODE_RE = /^[A-Za-z0-9._~-]{32,256}$(?![\s\S])/;
+const DEVICE_RE = /^[A-Za-z0-9_-]{16,128}$(?![\s\S])/;
 
 export type MobileAuthorizationConfiguration = {
   enabled: boolean;
