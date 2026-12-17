@@ -167,6 +167,21 @@ describe("durable mobile authorization-code protocol (not wired to routes)",()=>
     await expect(redeemMobileAuthorizationCode(store,redeemInput("INVALID"),actor,at)).rejects.toThrow();
     expect(take).not.toHaveBeenCalled();
   });
+  it("rejects control suffixes before consuming a code",async()=>{
+    const store=memoryStore();
+    const {code}=await issueMobileAuthorizationCode(store,request,config,actor,at);
+    const take=vi.spyOn(store,"take");
+    await expect(redeemMobileAuthorizationCode(store,redeemInput(code+"\n"),actor,at+1)).rejects.toThrow();
+    await expect(redeemMobileAuthorizationCode(store,{...redeemInput(code),codeVerifier:verifier+"\r"},actor,at+1)).rejects.toThrow();
+    expect(take).not.toHaveBeenCalled();
+  });
+  it("denies an inconsistent store returning a different authorization-code digest",async()=>{
+    const store=memoryStore();
+    const {code}=await issueMobileAuthorizationCode(store,request,config,actor,at);
+    const take=store.take;
+    store.take=async(hash,now)=>{const row=await take(hash,now);return row?{...row,codeHash:"0".repeat(64)}:null;};
+    await expect(redeemMobileAuthorizationCode(store,redeemInput(code),actor,at+1)).rejects.toThrow();
+  });
   it("never treats a storage outage as a successful issue or exchange",async()=>{
     const unavailable:MobileCodeStore={
       put:async()=>{throw Error("MySQL unavailable");},
