@@ -87,6 +87,27 @@ async function main(){
     assert.equal((await post("/enroll/revoke",{deviceId},admin)).status,200);
     assert.equal((await post("/session/challenge",{handle,publicKeySpki})).status,403);
     assert.equal((await post("/authorize",auth,agent)).status,403);
+    // Dedicated router: exact admission boundary without consuming the auth fixture budget.
+    const saturationApp=express();
+    assert(registerMobileHomologationRoutes(saturationApp));
+    const saturationServer=await start(saturationApp);
+    try{
+      const url=base(saturationServer)+"/api/mobile-homologation/session/probe";
+      const request=()=>fetch(url,{method:"POST",headers:{"content-type":"application/json"},body:"{}"});
+      for(let batch=0;batch<24;batch++){
+        const responses=await Promise.all(Array.from({length:10},request));
+        for(const response of responses){assert.equal(response.status,403);await response.text();}
+      }
+      const blocked=await request();
+      assert.equal(blocked.status,429);
+      const retry=Number(blocked.headers.get("retry-after"));
+      assert(Number.isInteger(retry)&&retry>=1&&retry<=60);
+      await blocked.text();
+      const malformed=await fetch(url,{method:"POST",headers:{"content-type":"application/json"},body:"{"});
+      assert.equal(malformed.status,429);
+      await malformed.text();
+      console.log("PASS F01 lab admission boundary and pre-parser rejection");
+    }finally{await stop(saturationServer);}
     console.log("PASS mobile homologation HTTP: administrative approval, PKCE, RBAC, 8-way replay, revocation and isolation");
   }finally{
     await Promise.all([stop(s),stop(s2)]);
