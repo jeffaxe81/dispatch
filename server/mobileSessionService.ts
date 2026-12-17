@@ -18,7 +18,8 @@ import {
 } from "./mobileAuthContract";
 
 export const MOBILE_SESSION_TTL_MS = 15 * 60_000;
-const HANDLE_RE = /^[A-Za-z0-9_-]{43}$/;
+// Canonical unpadded base64url for a 32-byte session handle.
+const HANDLE_RE = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const DEVICE_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
 export type MobileSessionRow = {
@@ -130,7 +131,7 @@ export async function revokeMobileSession(
   sessions: MobileSessionStore,handle:string,now=Date.now(),
 ):Promise<void> {
   checkNow(now);
-  if(!HANDLE_RE.test(handle))deny();
+  if(typeof handle!=="string" || !HANDLE_RE.test(handle))deny();
   await sessions.revokeSession(hash(handle),now);
 }
 
@@ -138,6 +139,6 @@ export async function revokeMobileDeviceSessions(
   sessions: MobileSessionStore,deviceId:string,now=Date.now(),
 ):Promise<void> {
   checkNow(now);
-  if(!DEVICE_RE.test(deviceId))deny();
+  if(typeof deviceId!=="string" || !DEVICE_RE.test(deviceId))deny();
   await sessions.revokeDevice(hash(deviceId),now);
 }

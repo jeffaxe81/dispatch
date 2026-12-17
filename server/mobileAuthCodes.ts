@@ -15,7 +15,8 @@ import {
 
 export const MOBILE_AUTH_CODE_TTL_MS = 2 * 60_000;
 export const MOBILE_ACCESS_CANDIDATE_TTL_MS = 15 * 60_000;
-const CODE_RE = /^[A-Za-z0-9_-]{43}$/;
+// 32-byte base64url values have exactly two zero padding bits in the last character.
+const CODE_RE = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
 const HASH_RE = /^[0-9a-f]{64}$/;
 const DEVICE_RE = /^[A-Za-z0-9_-]{16,128}$/;
@@ -145,6 +146,6 @@ export async function revokePendingMobileCodesForDevice(
   store:MobileCodeStore,deviceId:string,now=Date.now(),
 ):Promise<void> {
   checkClock(now);
-  if (!DEVICE_RE.test(deviceId))deny();
+  if (typeof deviceId!=="string" || !DEVICE_RE.test(deviceId))deny();
   await store.revokeDevice(digest(deviceId),now);
 }

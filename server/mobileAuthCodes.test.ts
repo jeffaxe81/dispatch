@@ -164,7 +164,9 @@ describe("durable mobile authorization-code protocol (not wired to routes)",()=>
   it("rejects malformed code before calling the transactional store",async()=>{
     const store=memoryStore();
     const take=vi.spyOn(store,"take");
-    await expect(redeemMobileAuthorizationCode(store,redeemInput("INVALID"),actor,at)).rejects.toThrow();
+    for(const bad of ["INVALID","B".repeat(43),"A".repeat(43)+"=", "A".repeat(43)+"\n"]){
+      await expect(redeemMobileAuthorizationCode(store,redeemInput(bad),actor,at)).rejects.toThrow();
+    }
     expect(take).not.toHaveBeenCalled();
   });
   it("rejects a substituted record even if its scope and PKCE are otherwise identical",async()=>{
