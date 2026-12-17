@@ -50,6 +50,12 @@ function checkNow(now: number): void {
   if (!Number.isSafeInteger(now) || now<=0 ||
       now>Number.MAX_SAFE_INTEGER-MOBILE_SESSION_TTL_MS)deny();
 }
+// Same canonical 32-byte base64url handle as the Android HTTPS decoder.
+function canonicalHandle(value:unknown):value is string {
+  if(typeof value!=="string"||!HANDLE_RE.test(value))return false;
+  const bytes=Buffer.from(value,"base64url");
+  return bytes.length===32&&bytes.toString("base64url")===value;
+}
 function hash(value: string): string {
   return createHash("sha256").update(value, "ascii").digest("hex");
 }
@@ -101,13 +107,13 @@ export async function verifyMobileSession(
   now=Date.now(),
 ): Promise<NativeSessionBinding> {
   checkNow(now);
-  if (typeof handle!=="string" || typeof principal.deviceId!=="string" || !HANDLE_RE.test(handle) || !DEVICE_RE.test(principal.deviceId))deny();
+  if (!canonicalHandle(handle) || typeof principal.deviceId!=="string" || !DEVICE_RE.test(principal.deviceId))deny();
   const record=await sessions.readActive(hash(handle),now);
   if (!record || record.sessionHash!==hash(handle) || record.revokedAtMs!==null ||
       !Number.isSafeInteger(record.issuedAtMs) ||
       !Number.isSafeInteger(record.expiresAtMs) ||
       record.expiresAtMs<=now || record.issuedAtMs>now ||
-      record.expiresAtMs-record.issuedAtMs>MOBILE_SESSION_TTL_MS ||
+      record.issuedAtMs<=0 || record.expiresAtMs-record.issuedAtMs!==MOBILE_SESSION_TTL_MS ||
       !equal(record.deviceHash,hash(principal.deviceId)))deny();
   const binding:NativeSessionBinding={
     userId:record.userId,
@@ -125,7 +131,7 @@ export async function revokeMobileSession(
   sessions: MobileSessionStore,handle:string,now=Date.now(),
 ):Promise<void> {
   checkNow(now);
-  if(typeof handle!=="string"||!HANDLE_RE.test(handle))deny();
+  if(!canonicalHandle(handle))deny();
   await sessions.revokeSession(hash(handle),now);
 }
 
