@@ -567,7 +567,7 @@ export const appRouter = router({
         if (!INCIDENT_TRANSITIONS[incident.status].includes(input.nextStatus)) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Transição de status inválida." });
         }
-        return transitionIncident({ ...input, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return transitionIncident({ ...input, actorUserId: ctx.user.id, expectedAssignedTeamId: incident.assignedTeamId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     assign: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), teamId: z.number().int().positive(), vehicleId: z.number().int().positive().optional(), estimatedArrivalMinutes: z.number().int().min(1).max(720).optional(), expectedStatusRevision: z.number().int().positive().optional() }))
@@ -588,7 +588,7 @@ export const appRouter = router({
         await assertTeamScope(ctx.user, ctx.user.teamId, "occurrences.transition");
         assertOwnTeam(ctx.user, ctx.user.teamId);
         assertCanReadIncident(ctx.user, requireIncident(await getIncidentById(input.incidentId)));
-        return respondToAssignment({ ...input, teamId: ctx.user.teamId, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return respondToAssignment({ ...input, teamId: ctx.user.teamId, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     evidence: router({
       list: operationalProcedure.input(z.object({ incidentId: z.number().int().positive() })).query(async ({ ctx, input }) => {

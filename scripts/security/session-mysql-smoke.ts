@@ -124,6 +124,8 @@ async function main(): Promise<void> {
       incidentId, teamId, actorUserId: userId, session: liveOperationalSession,
     });
     assert.equal(dispatched.status, "despachada");
+    // This fixture now enters the same live actor/team boundary as the field router.
+    await independent.execute("UPDATE users SET operational_role='agente', teamId=? WHERE id=?", [teamId,userId]);
     const accepted = await respondToAssignment({
       incidentId, teamId, actorUserId: userId, accepted: true,
       note: "Operational session guard confirmed", session: liveOperationalSession,

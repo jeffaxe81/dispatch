@@ -8,9 +8,10 @@ import {rootRouter} from "../../server/rootRouter";
 import {createContext} from "../../server/_core/context";
 import {requireSameOriginTrpcMutation} from "../../server/_core/trpcCsrf";
 import {COOKIE_NAME} from "../../shared/const";
-import {users,teams,organizations,teamLocations,auditLogs} from "../../drizzle/schema";
-import {getDb} from "../../server/dbLegacy";
-import {createLocalSessionToken,revokeLocalSessionFromRequest} from "../../server/localAuth";
+import {users,teams,organizations,teamLocations,auditLogs,incidents,incidentAssignments,incidentEvents} from "../../drizzle/schema";
+import {incidentTenantScopes} from "../../drizzle/tenantScopeSchema";
+import {getDb,respondToAssignment,transitionIncident} from "../../server/dbLegacy";
+import {createLocalSessionToken,revokeLocalSessionFromRequest,verifyLocalSessionToken} from "../../server/localAuth";
 import {registerMobileHomologationRoutes} from "../../server/mobileHomologationRoutes";
 import {mobileHomologationEnabled} from "../../server/mobileHomologationGate";
 import {mobileDeviceFingerprint,mobileChallengeProofMessage,mobileDeviceProofMessage} from "../../server/mobileDeviceProof";
@@ -60,6 +61,7 @@ async function main(){
   const makeProof=(wire:Buffer,key=pair.privateKey)=>({publicKeySpki,signature:sign("sha256",wire,key).toString("base64url")});
   const codeVerifier="A".repeat(43),challenge=pkceS256Challenge(codeVerifier),state="L".repeat(43);
   const auth={deviceId,codeChallenge:challenge,state};
+  let fixtureIncidentId:number|undefined,fixtureAssignmentId:number|undefined,otherOrganizationId:number|undefined;
   try{
     assert.equal((await post("/enroll/begin",{publicKeySpki})).status,403);
     assert.equal((await post("/enroll/begin",{publicKeySpki},agent,s,{"x-forwarded-for":"127.0.0.1"})).status,404);
@@ -122,6 +124,71 @@ async function main(){
     if(rotateAgain.status===200)
       assert.equal((await post("/session/challenge",{handle:String(rotateAgain.body.handle),publicKeySpki})).status,403);
     console.log("PASS: HTTP rotation contention and concurrent administrative device revocation");
+
+    // Reproduce a previously authorized command delayed until after its
+    // actor/team/incident scope changed, on the actual MySQL write boundary.
+    const [otherOrg]=await db.insert(organizations).values({code:label+"B",name:label+"B"});
+    otherOrganizationId=otherOrg.insertId;
+    const [incident]=await db.insert(incidents).values({
+      code:label+"INC",category:"Synthetic RBAC",description:"Isolated lab",address:"Synthetic",
+      latitude:"-27.6",longitude:"-48.6",createdByUserId:adminId,assignedTeamId:teamId,
+      status:"despachada",statusRevision:7,
+    });
+    const incidentId=fixtureIncidentId=incident.insertId;
+    await db.insert(incidentTenantScopes).values({incidentId,organizationId});
+    const [assignment]=await db.insert(incidentAssignments).values({incidentId,teamId,dispatchedByUserId:adminId});
+    fixtureAssignmentId=assignment.insertId;
+    const session=await verifyLocalSessionToken(agent);assert(session);
+    const expectedActor={role:"user" as const,operationalRole:"agente" as const,teamId};
+    const responseInput={incidentId,teamId,actorUserId:userId,accepted:true,expectedStatusRevision:7,
+      expectedTenantId:organizationId,expectedActor,session};
+    await db.update(incidentTenantScopes).set({organizationId:otherOrganizationId}).where(eq(incidentTenantScopes.incidentId,incidentId));
+    try{await assert.rejects(respondToAssignment(responseInput),{code:"FORBIDDEN"});}
+    finally{await db.update(incidentTenantScopes).set({organizationId}).where(eq(incidentTenantScopes.incidentId,incidentId));}
+    await db.update(users).set({teamId:null}).where(eq(users.id,userId));
+    try{await assert.rejects(respondToAssignment(responseInput),{code:"FORBIDDEN"});}
+    finally{await db.update(users).set({teamId}).where(eq(users.id,userId));}
+    await db.update(teams).set({organizationId:otherOrganizationId}).where(eq(teams.id,teamId));
+    try{await assert.rejects(respondToAssignment(responseInput),{code:"FORBIDDEN"});}
+    finally{await db.update(teams).set({organizationId}).where(eq(teams.id,teamId));}
+    const [unmodified]=await db.select().from(incidents).where(eq(incidents.id,incidentId));
+    assert.equal(unmodified.status,"despachada");assert.equal(unmodified.statusRevision,7);
+    const [pendingAssignment]=await db.select().from(incidentAssignments).where(eq(incidentAssignments.id,assignment.insertId));
+    assert.equal(pendingAssignment.status,"pendente");
+    assert.equal((await db.select().from(incidentEvents).where(eq(incidentEvents.incidentId,incidentId))).length,0);
+    assert.equal((await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,incidentId)))).length,0);
+
+    // Two authenticated attempts against the same revision: exactly one commit.
+    const acceptRace=await Promise.allSettled([respondToAssignment(responseInput),respondToAssignment(responseInput)]);
+    const acceptWinner=acceptRace.find(result=>result.status==="fulfilled");
+    const acceptLoser=acceptRace.find(result=>result.status==="rejected");
+    assert(acceptWinner?.status==="fulfilled"&&acceptLoser?.status==="rejected");
+    assert.equal(acceptWinner.value.id,incidentId);assert.equal(acceptWinner.value.status,"aceita");
+    assert.equal(acceptWinner.value.statusRevision,8);assert.equal(acceptLoser.reason?.code,"CONFLICT");
+    const transitionInput={incidentId,actorUserId:userId,nextStatus:"em_atendimento" as const,
+      expectedStatus:"aceita" as const,expectedStatusRevision:8,expectedAssignedTeamId:teamId,
+      expectedTenantId:organizationId,expectedActor,session,note:"Synthetic active incident"};
+    await db.update(teams).set({active:false}).where(eq(teams.id,teamId));
+    try{await assert.rejects(transitionIncident(transitionInput),{code:"FORBIDDEN"});}
+    finally{await db.update(teams).set({active:true}).where(eq(teams.id,teamId));}
+    await db.update(users).set({teamId:null}).where(eq(users.id,userId));
+    try{await assert.rejects(transitionIncident(transitionInput),{code:"FORBIDDEN"});}
+    finally{await db.update(users).set({teamId}).where(eq(users.id,userId));}
+    await assert.rejects(transitionIncident({...transitionInput,expectedAssignedTeamId:null}),{code:"CONFLICT"});
+    // Cross the actual tRPC boundary for the successful next revision.
+    const transitionHttp=await fetch(base(s2)+"/api/trpc/incidents.transition",{
+      method:"POST",headers:{"content-type":"application/json",origin:base(s2),
+        cookie:COOKIE_NAME+"="+agent,"x-organization-id":String(organizationId)},
+      body:JSON.stringify(superjson.serialize({incidentId,nextStatus:"em_atendimento",expectedStatus:"aceita",
+        expectedStatusRevision:8,note:"Synthetic active incident"}))
+    });
+    assert.equal(transitionHttp.status,200);
+    const transitionEnvelope=await transitionHttp.json() as {result:{data:ReturnType<typeof superjson.serialize>}};
+    const httpResult=superjson.deserialize<{id:number;status:string;statusRevision:number}>(transitionEnvelope.result.data);
+    assert.equal(httpResult.id,incidentId);assert.equal(httpResult.status,"em_atendimento");assert.equal(httpResult.statusRevision,9);
+    assert.equal((await db.select().from(incidentEvents).where(eq(incidentEvents.incidentId,incidentId))).length,2);
+    assert.equal((await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,incidentId)))).length,2);
+    console.log("PASS: locked incident tenant, actor/team withdrawal, concurrent acceptance CAS and exact HTTP mutation revision");
     
     const capture={teamId,latitude:-27.6,longitude:-48.6,accuracyMeters:10,capturedAt:new Date(),captureId:randomUUID()};
     const gps=async(input:typeof capture,server=s,org=organizationId,cookie:string|null=agent)=>{
@@ -215,10 +282,17 @@ async function main(){
     await db.delete(mobileAuthorizationCodes).where(eq(mobileAuthorizationCodes.deviceHash,deviceHash));
     await db.delete(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash));
     await db.delete(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash));
+    if(fixtureAssignmentId!==undefined)
+      await db.delete(auditLogs).where(and(eq(auditLogs.resourceType,"assignment"),eq(auditLogs.resourceId,fixtureAssignmentId)));
+    if(fixtureIncidentId!==undefined){
+      await db.delete(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,fixtureIncidentId)));
+      await db.delete(incidents).where(eq(incidents.id,fixtureIncidentId));
+    }
     await db.delete(teamLocations).where(eq(teamLocations.teamId,teamId));
     await db.delete(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
     await db.delete(users).where(eq(users.id,userId));await db.delete(users).where(eq(users.id,adminId));
     await db.delete(teams).where(eq(teams.id,teamId));await db.delete(organizations).where(eq(organizations.id,organizationId));
+    if(otherOrganizationId!==undefined)await db.delete(organizations).where(eq(organizations.id,otherOrganizationId));
   }
 }
 main().then(()=>process.exit(0),error=>{console.error(error);process.exit(1);});

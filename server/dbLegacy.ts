@@ -68,7 +68,7 @@ import {
 } from "../shared/homologationProfiles";
 import { parseOpenapiDocument } from "./openapi";
 import { storageGet, storagePut, storagePutReservedIncidentEvidence } from "./storage";
-import { assertCanAddIncidentEvidence, assertOwnTeam } from "./authorization";
+import { assertCanAddIncidentEvidence, assertCanReadIncident, assertCanTransitionIncident, assertOwnTeam } from "./authorization";
 import { TRPCError } from "@trpc/server";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { GPS_CAPTURE_ID_RE, gpsCapturePayloadHash } from "./teamLocationCapture";
@@ -226,11 +226,34 @@ async function assertIncidentWriteTenant(
 ) {
   if (expectedTenantId === undefined) return;
   if (!Number.isSafeInteger(expectedTenantId) || expectedTenantId <= 0)
-    throw new Error("Empresa operacional inválida.");
+    throw new TRPCError({code:"BAD_REQUEST",message:"Empresa operacional inválida."});
   const [scope] = await tx.select({ organizationId: incidentTenantScopes.organizationId })
     .from(incidentTenantScopes).where(eq(incidentTenantScopes.incidentId, incidentId)).limit(1).for("update");
   if (scope?.organizationId !== expectedTenantId)
-    throw new Error("Ocorrência fora da empresa autorizada.");
+    throw new TRPCError({code:"FORBIDDEN",message:"Ocorrência fora da empresa autorizada."});
+}
+
+type IncidentWriteActor = Pick<User,"id"|"active"|"role"|"operationalRole"|"teamId">;
+type IncidentWriteActorSnapshot = Pick<IncidentWriteActor,"role"|"operationalRole"|"teamId">;
+
+// Role changes normally revoke the session; this additional snapshot check
+// closes the interval between the router's authorization and the locked write.
+function assertIncidentWriteActor(actor:IncidentWriteActor|undefined,expected?:IncidentWriteActorSnapshot):IncidentWriteActor {
+  if(!actor?.active || (expected && (actor.role!==expected.role ||
+     actor.operationalRole!==expected.operationalRole || actor.teamId!==expected.teamId)))
+    throw new TRPCError({code:"FORBIDDEN",message:"Vínculo operacional alterado. Valide o acesso novamente."});
+  return actor;
+}
+
+async function assertIncidentWriteTeam(
+  tx: Parameters<Parameters<NonNullable<Awaited<ReturnType<typeof getDb>>>["transaction"]>[0]>[0],
+  teamId:number,expectedTenantId?:number,requireActive=true,
+) {
+  const [team]=await tx.select({active:teams.active,organizationId:teams.organizationId})
+    .from(teams).where(eq(teams.id,teamId)).limit(1).for("update");
+  if(!team || (requireActive&&!team.active) ||
+     (expectedTenantId!==undefined&&team.organizationId!==expectedTenantId))
+    throw new TRPCError({code:"FORBIDDEN",message:"Equipe inativa ou fora da empresa autorizada."});
 }
 
 export async function createIncident(input: {
@@ -691,16 +714,18 @@ export async function listOperationLogs(input: { page: number; pageSize: number;
   return { rows, total: Number(totalRows[0]?.total ?? 0) };
 }
 
-export async function transitionIncident(input: { incidentId: number; actorUserId: number; nextStatus: IncidentStatus; note: string; expectedStatus?: IncidentStatus; expectedStatusRevision?: number; session: LocalSessionIdentity }) {
+export async function transitionIncident(input: { incidentId: number; actorUserId: number; nextStatus: IncidentStatus; note: string; expectedStatus?: IncidentStatus; expectedStatusRevision?: number; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot; expectedAssignedTeamId?: number | null; session: LocalSessionIdentity }) {
   const db = await requireDb();
   return db.transaction(async tx => {
     // Guard the actual write boundary, not just the earlier tRPC read.
     // User and session rows are locked in a consistent order until commit.
+    const actor=(await tx.select({id:users.id,active:users.active,role:users.role,
+      operationalRole:users.operationalRole,teamId:users.teamId})
+      .from(users).where(eq(users.id,input.actorUserId)).limit(1).for("update"))[0];
     await assertOperationalSessionAtWriteBoundary({
       identity: input.session,
       actorUserId: input.actorUserId,
-      lockUser: async () => (await tx.select({ id: users.id, active: users.active })
-        .from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update"))[0],
+      lockUser: async () => actor,
       lockSession: async () => (await tx.select({
         userId: localAuthSessions.userId,
         expiresAt: localAuthSessions.expiresAt,
@@ -709,8 +734,15 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
         .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
         .limit(1).for("update"))[0],
     });
+    const liveActor=assertIncidentWriteActor(actor,input.expectedActor);
     const before = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update"))[0];
-    if (!before) throw new Error("Ocorrência não encontrada.");
+    if (!before) throw new TRPCError({code:"NOT_FOUND",message:"Ocorrência não encontrada."});
+    await assertIncidentWriteTenant(tx,input.incidentId,input.expectedTenantId);
+    if(input.expectedAssignedTeamId!==undefined && before.assignedTeamId!==input.expectedAssignedTeamId)
+      throw new TRPCError({code:"CONFLICT",message:"Equipe da ocorrência alterada. Atualize os dados."});
+    assertCanTransitionIncident(liveActor,before,input.nextStatus);
+    if(before.assignedTeamId!==null)
+      await assertIncidentWriteTeam(tx,before.assignedTeamId,input.expectedTenantId,liveActor.operationalRole==="agente");
     assertCurrentIncidentTransition(before.status, input.nextStatus, input.expectedStatus);
     assertExpectedIncidentStatusRevision(before.statusRevision, input.expectedStatusRevision);
     // F030: gate happens inside the same incident-row-lock transaction, before changes/events/audit.
@@ -831,16 +863,18 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
   });
 }
 
-export async function respondToAssignment(input: { incidentId: number; teamId: number; actorUserId: number; accepted: boolean; note?: string; expectedStatusRevision?: number; session: LocalSessionIdentity }) {
+export async function respondToAssignment(input: { incidentId: number; teamId: number; actorUserId: number; accepted: boolean; note?: string; expectedStatusRevision?: number; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot; session: LocalSessionIdentity }) {
   const db = await requireDb();
   return db.transaction(async tx => {
     // Guard the actual write boundary, not just the earlier tRPC read.
     // User and session rows are locked in a consistent order until commit.
+    const actor=(await tx.select({id:users.id,active:users.active,role:users.role,
+      operationalRole:users.operationalRole,teamId:users.teamId})
+      .from(users).where(eq(users.id,input.actorUserId)).limit(1).for("update"))[0];
     await assertOperationalSessionAtWriteBoundary({
       identity: input.session,
       actorUserId: input.actorUserId,
-      lockUser: async () => (await tx.select({ id: users.id, active: users.active })
-        .from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update"))[0],
+      lockUser: async () => actor,
       lockSession: async () => (await tx.select({
         userId: localAuthSessions.userId,
         expiresAt: localAuthSessions.expiresAt,
@@ -849,8 +883,13 @@ export async function respondToAssignment(input: { incidentId: number; teamId: n
         .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
         .limit(1).for("update"))[0],
     });
+    const liveActor=assertIncidentWriteActor(actor,input.expectedActor);
+    assertOwnTeam(liveActor,input.teamId);
     const before = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update"))[0];
-    if (!before) throw new Error("Ocorrência não encontrada.");
+    if (!before) throw new TRPCError({code:"NOT_FOUND",message:"Ocorrência não encontrada."});
+    await assertIncidentWriteTenant(tx,input.incidentId,input.expectedTenantId);
+    assertCanReadIncident(liveActor,before);
+    await assertIncidentWriteTeam(tx,input.teamId,input.expectedTenantId);
     // A refusal followed by a new dispatch to the same team can return to
     // "despachada" (ABA). Check the observed revision under the incident lock
     // before selecting or modifying the latest assignment.
