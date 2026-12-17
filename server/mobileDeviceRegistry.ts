@@ -7,8 +7,8 @@
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 
-export const MOBILE_DEVICE_IDENTIFIER_RE=/^[A-Za-z0-9_-]{16,128}$/;
-export const MOBILE_DEVICE_HASH_RE=/^[0-9a-f]{64}$/;
+export const MOBILE_DEVICE_IDENTIFIER_RE=/^[A-Za-z0-9_-]{16,128}$(?![\s\S])/;
+export const MOBILE_DEVICE_HASH_RE=/^[0-9a-f]{64}$(?![\s\S])/;
 
 export type RegisteredMobileDevice={
   deviceHash:string;
@@ -31,12 +31,12 @@ function validId(value:number):boolean {
   return Number.isSafeInteger(value) && value>0;
 }
 function equalHex(a:string,b:string):boolean {
-  if(!MOBILE_DEVICE_HASH_RE.test(a)||!MOBILE_DEVICE_HASH_RE.test(b))return false;
+  if(typeof a!=="string"||typeof b!=="string"||!MOBILE_DEVICE_HASH_RE.test(a)||!MOBILE_DEVICE_HASH_RE.test(b))return false;
   return timingSafeEqual(Buffer.from(a,"ascii"),Buffer.from(b,"ascii"));
 }
 
 export function hashMobileDeviceIdentifier(deviceId:string):string {
-  if(!MOBILE_DEVICE_IDENTIFIER_RE.test(deviceId))
+  if(typeof deviceId!=="string"||!MOBILE_DEVICE_IDENTIFIER_RE.test(deviceId))
     throw new Error("Identificador de dispositivo móvel inválido.");
   return createHash("sha256").update(deviceId,"ascii").digest("hex");
 }
@@ -60,7 +60,7 @@ export function assertRegisteredMobileDevice(
 }
 
 export function validateDeviceEnrollment(input:RegisteredMobileDevice):void {
-  if(!MOBILE_DEVICE_HASH_RE.test(input.deviceHash) ||
+  if(typeof input.deviceHash!=="string"||!MOBILE_DEVICE_HASH_RE.test(input.deviceHash) ||
      !validId(input.userId)||!validId(input.organizationId)||!validId(input.teamId)||
      !Number.isSafeInteger(input.registeredAtMs)||input.registeredAtMs<=0||
      input.revokedAtMs!==null)
