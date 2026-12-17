@@ -180,13 +180,37 @@ it("consulta apenas escalas vigentes, mesmo se o vínculo ainda estiver ativo", 
   const start = new Date("2026-09-04T12:00:00Z");
   const end = new Date("2026-09-04T20:00:00Z");
   const store = createMemoryStore();
-  store.findScheduleById = async () => ({ ...schedule, effectiveFrom: start, effectiveUntil: end });
   const service = createWorkShiftScheduleService(store);
   await service.createAssignment({
     scheduleId: 10, userId: 7, teamId: null,
     effectiveFrom: new Date("2026-09-01T00:00:00Z"), effectiveUntil: null,
   }, { userId: 1, organizationId: 1, organizationalUnitId: null, permissions: ["*"] });
+  // Simula um vínculo preexistente cuja escala teve a vigência reduzida depois da criação.
+  // A criação de um novo vínculo fora desse período deve continuar proibida.
+  store.findScheduleById = async () => ({ ...schedule, effectiveFrom: start, effectiveUntil: end });
   await expect(service.resolveForUser(7, new Date("2026-09-04T11:59:59Z"))).resolves.toBeNull();
   await expect(service.resolveForUser(7, start)).resolves.toMatchObject({ source: "schedule" });
   await expect(service.resolveForUser(7, end)).resolves.toBeNull();
+});
+
+it("rejeita novos vínculos fora da vigência da escala e aceita os limites exatos", async () => {
+  const start = new Date("2026-09-04T12:00:00Z");
+  const end = new Date("2026-09-04T20:00:00Z");
+  const store = createMemoryStore();
+  store.findScheduleById = async () => ({ ...schedule, effectiveFrom: start, effectiveUntil: end });
+  const service = createWorkShiftScheduleService(store);
+  const actor = { userId: 1, organizationId: 1, organizationalUnitId: null, permissions: ["*"] };
+  const input = { scheduleId: 10, userId: 7, teamId: null, effectiveFrom: start, effectiveUntil: end };
+  await expect(service.createAssignment({
+    ...input, effectiveFrom: new Date(start.getTime() - 1),
+  }, actor)).rejects.toThrow("Vigência da associação fora da vigência da escala.");
+  await expect(service.createAssignment({
+    ...input, effectiveUntil: new Date(end.getTime() + 1),
+  }, actor)).rejects.toThrow("Vigência da associação fora da vigência da escala.");
+  await expect(service.createAssignment({
+    ...input, effectiveUntil: null,
+  }, actor)).rejects.toThrow("Vigência da associação fora da vigência da escala.");
+  await expect(service.createAssignment(input, actor)).resolves.toMatchObject({
+    effectiveFrom: start, effectiveUntil: end,
+  });
 });
