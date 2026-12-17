@@ -1,4 +1,5 @@
 import { mergeRouters, router } from "./_core/trpc";
+import {createMobileFieldSnapshotRouter} from "./mobileFieldSnapshotRouter";
 import { assetInventoryRouter } from "./assetInventoryRouter";
 import { createDispatchRouter } from "./dispatchRouter";
 import { dispatchRouterDependencies } from "./dispatchRuntime";
@@ -23,8 +24,11 @@ const assetInventoryRoot = router({ assetInventory: assetInventoryRouter });
 const workflowSlaAdminReplayRoot = router({ workflowSlaAdminReplay: createWorkflowSlaAdminReplayRouter() });
 const workflowSlaOperationalRoot = router({ workflowSlaOperational: createWorkflowSlaOperationalRouter() });
 
+const mobileFieldRoot=router({mobileField:createMobileFieldSnapshotRouter()});
+
 export const rootRouter = mergeRouters(
   typedTenantAwareAppRouter,
+  mobileFieldRoot,
   workShiftSchedulesRoot,
   dispatchRoot,
   workShiftOperationsRoot,
