@@ -47,6 +47,12 @@ describe("Android native auth contract, disabled until secure backend integratio
       expect(()=>pkceS256Challenge(bad)).toThrow(/não autorizado/);
       expect(verifyPkceS256(bad,challenge)).toBe(false);
     });
+  it.each(["\n","\r","\u2028","\u2029"])("rejects trailing line terminators in OAuth fields",suffix=>{
+    expect(()=>pkceS256Challenge(verifier+suffix)).toThrow();
+    expect(verifyPkceS256(verifier+suffix,challenge)).toBe(false);
+    expect(()=>validateMobileAuthorizationRequest({...request,state:state+suffix},config)).toThrow();
+    expect(()=>validateMobileAuthorizationRequest({...request,codeChallenge:challenge+suffix},config)).toThrow();
+  });
   it("prevents algorithm downgrade to PKCE plain",()=>{
     expect(()=>validateMobileAuthorizationRequest({...request,codeChallengeMethod:"plain" as "S256"},config)).toThrow();
   });
@@ -115,6 +121,79 @@ describe("Android native auth contract, disabled until secure backend integratio
     duplicate.searchParams.append("state",state);
     expect(()=>validateMobileCallback(duplicate.href,{redirectUri:config.redirectUri,state,issuer:config.issuer})).toThrow();
   });
+  it.each([
+    "https://APP.axe.example/mobile/oauth/callback",
+    "https://app.axe.example:443/mobile/oauth/callback",
+    "https://app.axe.example/mobile/./oauth/callback",
+    "https://app.axe.example/mobile/extra/../oauth/callback",
+    "https://app.axe.example/mobile/%2e/oauth/callback",
+    "https://app.axe.example/mobile\\oauth/callback",
+  ])("rejects alternate raw callback spelling: %s", prefix => {
+    const query = callback().slice(config.redirectUri.length);
+    expect(() => validateMobileCallback(prefix + query, {
+      redirectUri: config.redirectUri, state, issuer: config.issuer,
+    })).toThrow();
+  });
+
+  it.each([
+    "https://APP.axe.example/mobile/oauth/callback",
+    "https://app.axe.example:443/mobile/oauth/callback",
+    "https://app.axe.example/mobile/./oauth/callback",
+    "https://app.axe.example/mobile/%2e/oauth/callback",
+    "https://app.axe.example/mobile/%63allback",
+    "https://app.axe.example/mobile//oauth/callback",
+    "https://127.0.0.2/mobile/oauth/callback",
+    "https://intranet/mobile/oauth/callback",
+    "https://app.axe.example/mobile/oauth/callback?",
+  ])("rejects noncanonical configured redirect: %s", redirectUri => {
+    expect(() => validateMobileAuthorizationRequest({ ...request, redirectUri: new URL(redirectUri).href }, {
+      ...config, redirectUri,
+    })).toThrow();
+  });
+
+  it.each([
+    "https://identity.axe.example/",
+    "https://IDENTITY.axe.example",
+    "https://identity.axe.example:443",
+    "https://identity.axe.example?",
+    "https://127.0.0.2",
+  ])("rejects noncanonical issuer: %s", issuer => {
+    expect(() => validateMobileAuthorizationRequest(request, {
+      ...config, issuer,
+    })).toThrow();
+  });
+
+  it.each([
+    ["code=", "%63ode="],
+    ["state=", "%73tate="],
+    ["iss=", "%69ss="],
+    ["code=", "code=+"],
+    ["code=", "code=%FF"],
+    ["code=", "code=%"],
+    ["code=", "code=="],
+    ["code=", "code=\n"],
+    ["code=", "code=\t"],
+  ])("rejects ambiguous raw query spelling %s -> %s", (from, to) => {
+    expect(() => validateMobileCallback(callback().replace(from, to), {
+      redirectUri: config.redirectUri, state, issuer: config.issuer,
+    })).toThrow();
+  });
+
+  it.each(["%0A", "%0D", "%00", "%09"])("rejects decoded trailing control %s", suffix => {
+    expect(() => validateMobileCallback(callback().replace("code=" + code, "code=" + code + suffix), {
+      redirectUri: config.redirectUri, state, issuer: config.issuer,
+    })).toThrow();
+  });
+
+  it("rejects oversized callbacks and accepts reordered valid parameters", () => {
+    const expected = { redirectUri: config.redirectUri, state, issuer: config.issuer };
+    expect(() => validateMobileCallback(callback() + "x".repeat(4096), expected)).toThrow();
+    expect(validateMobileCallback(
+      config.redirectUri + "?iss=" + encodeURIComponent(config.issuer) +
+      "&state=" + state + "&code=" + code, expected,
+    )).toBe(code);
+  });
+
   it("refuses mix-up, CSRF state mismatch or a callback error",()=>{
     for(const value of [
       callback({state:"A".repeat(43)}),
