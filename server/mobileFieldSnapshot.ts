@@ -9,7 +9,7 @@ import {incidentTenantScopes} from "../drizzle/tenantScopeSchema";
 import {getDb} from "./dbLegacy";
 import {resolveMobileLabPrincipal} from "./mobilePrincipalResolver";
 import {createMySqlMobileSessionStore} from "./mobileSessionMySqlStore";
-import {verifyMobileSession} from "./mobileSessionService";
+import {verifyMobileSession,type MobileSessionStore} from "./mobileSessionService";
 import type {NativeSessionBinding} from "./mobileAuthContract";
 
 const PAGE_SIZE=50;
@@ -52,14 +52,27 @@ export async function readCandidateFieldSnapshot(binding:Pick<NativeSessionBindi
  * operational route may use this until the remaining review is completed.
  * trustedUserId comes from verified server authentication, never HTTP body.
  */
+export type LabFieldSnapshotDependencies={
+  store:MobileSessionStore;
+  resolve:typeof resolveMobileLabPrincipal;
+  read:typeof readCandidateFieldSnapshot;
+  now:()=>number;
+};
 export async function readAuthenticatedLabFieldSnapshot(handle:string,trustedUserId:number,
-  organizationId:number,deviceId:string){
-  const store=createMySqlMobileSessionStore();
-  const principal=await resolveMobileLabPrincipal(trustedUserId,organizationId,deviceId);
-  const binding=await verifyMobileSession(store,handle,principal);
-  const snapshot=await readCandidateFieldSnapshot(binding);
-  const current=await resolveMobileLabPrincipal(trustedUserId,organizationId,deviceId);
-  await verifyMobileSession(store,handle,current);
-  if(current.teamId!==binding.teamId)deny();
+  organizationId:number,deviceId:string,deps:LabFieldSnapshotDependencies={
+    store:createMySqlMobileSessionStore(),resolve:resolveMobileLabPrincipal,
+    read:readCandidateFieldSnapshot,now:Date.now,
+  }){
+  const principal=await deps.resolve(trustedUserId,organizationId,deviceId);
+  if(principal.userId!==trustedUserId||principal.organizationId!==organizationId||principal.deviceId!==deviceId)deny();
+  const before=deps.now();
+  const binding=await verifyMobileSession(deps.store,handle,principal,before);
+  const snapshot=await deps.read(binding);
+  const current=await deps.resolve(trustedUserId,organizationId,deviceId);
+  if(current.userId!==trustedUserId||current.organizationId!==organizationId||
+    current.deviceId!==deviceId||current.teamId!==binding.teamId)deny();
+  const after=deps.now();
+  if(after<before)deny();
+  await verifyMobileSession(deps.store,handle,current,after);
   return snapshot;
 }
