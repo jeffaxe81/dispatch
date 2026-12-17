@@ -52,3 +52,22 @@ export async function resolveMobileLabPrincipal(
   return {userId:user.id,organizationId,teamId,deviceId,userActive:true,role:"agente",
     serverAuthorizesOrganization:true,serverAuthorizesTeam:true};
 }
+
+/** Independently derive field permissions from the current server identity.
+ * No permissions inferred from incident contents or the client. */
+export async function resolveMobileLabFieldAccess(
+  trustedUserId:number,organizationId:number,deviceId:string,
+  deps:MobilePrincipalDependencies=live,
+){
+  const principal=await resolveMobileLabPrincipal(trustedUserId,organizationId,deviceId,deps);
+  const user=await deps.readUser(trustedUserId);
+  if(!user||user.id!==principal.userId||user.active!==true||
+    user.operationalRole!=="agente"||user.teamId!==principal.teamId)deny();
+  await deps.teamPermission(user,principal.teamId,"occurrences.transition",organizationId);
+  let canClose=false;
+  try{
+    await deps.teamPermission(user,principal.teamId,"occurrences.close",organizationId);
+    canClose=true;
+  }catch{/* Optional permission fails closed. */}
+  return {principal,canClose};
+}
