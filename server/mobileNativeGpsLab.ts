@@ -55,8 +55,10 @@ export async function recordNativeLabPosition(handle:string,principal:NativeAcce
       eq(users.teamId,session.teamId),eq(users.active,true),eq(users.operationalRole,"agente"))).limit(1).for("update"))[0];
     if(!team||!org||!user)deny();
     // Reject stale or replayed fixes while the team row is locked.
-    if(team.lastLocationAt&&team.lastLocationAt.getTime()>=capturedAtMs)deny();
-    const capturedAt=new Date(capturedAtMs);
+    // MySQL TIMESTAMP columns have second precision. Compare and persist at
+    // that precision to prevent duplicate writes within a truncated second.
+    const capturedAt=new Date(Math.floor(capturedAtMs/1000)*1000);
+    if(team.lastLocationAt&&team.lastLocationAt.getTime()>=capturedAt.getTime())deny();
     await tx.insert(teamLocations).values({teamId:session.teamId,userId:session.userId,
       latitude:latitude.toFixed(7),longitude:longitude.toFixed(7),accuracyMeters:accuracyMeters.toFixed(2),capturedAt});
     await tx.update(teams).set({lastLatitude:latitude.toFixed(7),lastLongitude:longitude.toFixed(7),
