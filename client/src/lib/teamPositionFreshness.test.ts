@@ -21,6 +21,13 @@ describe("AXED-F058 — alerta de localização desatualizada", () => {
     expect(evaluateTeamPositionFreshness({ ...base, lastLatitude: "91" }, now, 5)).toBe("unavailable");
     expect(evaluateTeamPositionFreshness({ ...base, lastLatitude: "NaN" }, now, 5)).toBe("unavailable");
   });
+  it.each(["", " ", "0x10", "1e1", "NaN"])("rejeita coordenada ambígua %s", value=>{
+    expect(evaluateTeamPositionFreshness({...base,lastLatitude:value},now,5)).toBe("unavailable");
+    expect(evaluateTeamPositionFreshness({...base,lastLongitude:value},now,5)).toBe("unavailable");
+  });
+  it("preserva coordenadas zero quando realmente informadas",()=>{
+    expect(evaluateTeamPositionFreshness({...base,lastLatitude:"0",lastLongitude:"0.0"},now,5)).toBe("current");
+  });
   it("aceita exatamente o limiar e marca vencido somente depois do limiar", () => {
     expect(evaluateTeamPositionFreshness(base, now, 4)).toBe("current");
     expect(evaluateTeamPositionFreshness({ ...base, lastLocationAt: "2026-10-31T19:55:59.999Z" }, now, 4)).toBe("stale");
