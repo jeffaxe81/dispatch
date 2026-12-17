@@ -210,7 +210,7 @@ const tenantOverrides = router({
         return assignTeamToIncident({ ...input, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     respondToAssignment: operationalProcedure
-      .input(z.object({ incidentId: z.number().int().positive(), accepted: z.boolean(), note: z.string().trim().max(1000).optional() }))
+      .input(z.object({ incidentId: z.number().int().positive(), accepted: z.boolean(), expectedStatusRevision: z.number().int().positive().optional(), note: z.string().trim().max(1000).optional() }))
       .mutation(async ({ ctx, input }) => {
         if (!ctx.user.teamId) throw new TRPCError({ code: "FORBIDDEN", message: "Agente sem equipe vinculada." });
         const tenantId = await tenantFor(ctx);
