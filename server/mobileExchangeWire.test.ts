@@ -42,7 +42,7 @@ describe("bounded streaming native exchange",()=>{
     expect(resolve).toHaveBeenCalledTimes(1);
     expect(exchange).toHaveBeenCalledWith(value,principal,now);
   });
-  it.each(["0","-1","01","4097","1, 2",String(body.length-1),String(body.length+1)])("rejects invalid length %s before resolving identity",async(length)=>{
+  it.each(["0","-1","01","4097","1, 2",String(body.length)+"\n",String(body.length-1),String(body.length+1)])("rejects invalid length %s before resolving identity",async(length)=>{
     const resolve=vi.fn(async()=>principal);const exchange=vi.fn();
     await expect(runNativeExchangeStreamLab(req([body],length),resolve,now,exchange)).rejects.toThrow();
     expect(resolve).not.toHaveBeenCalled();expect(exchange).not.toHaveBeenCalled();
