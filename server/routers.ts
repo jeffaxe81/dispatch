@@ -1,4 +1,7 @@
 import { incidentListInputSchema } from "./incidentListValidation";
+import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
+import { assertRecentTeamLocation } from "./teamLocationFreshness";
+import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import type { User } from "../drizzle/schema";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
@@ -556,10 +559,13 @@ export const appRouter = router({
         const incident = requireIncident(await getIncidentById(input.incidentId));
         await assertPermission(ctx.user, input.nextStatus === "concluida" ? "occurrences.close" : "occurrences.transition");
         if (incident.assignedTeamId) await assertTeamScope(ctx.user, incident.assignedTeamId, input.nextStatus === "concluida" ? "occurrences.close" : "occurrences.transition");
+        assertCanTransitionIncident(ctx.user, incident, input.nextStatus);
+        assertExpectedIncidentStatusRevision(incident.statusRevision,input.expectedStatusRevision);
+        if(input.expectedStatus!==undefined && incident.status!==input.expectedStatus)
+          assertCurrentIncidentTransition(incident.status,input.nextStatus,input.expectedStatus);
         if (!INCIDENT_TRANSITIONS[incident.status].includes(input.nextStatus)) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Transição de status inválida." });
         }
-        assertCanTransitionIncident(ctx.user, incident, input.nextStatus);
         return transitionIncident({ ...input, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     assign: operationalProcedure
@@ -674,7 +680,9 @@ export const appRouter = router({
       .mutation(async ({ ctx, input }) => {
         await assertTeamScope(ctx.user, input.teamId, "occurrences.transition");
         assertOwnTeam(ctx.user, input.teamId);
-        await recordTeamLocation({ ...input, userId: ctx.user.id });
+        assertRecentTeamLocation(input.capturedAt);
+        assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
+        await recordTeamLocation({ ...input, userId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
   }),

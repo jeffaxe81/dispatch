@@ -27,7 +27,7 @@ describe("AXE Dispatch — six-front incremental integration regression",()=>{
       router.indexOf("  vehicles: router("));
     const auth=loc.indexOf("assertOwnTeam(ctx.user, input.teamId)");
     const sample=loc.indexOf("assertRecentTeamLocation(input.capturedAt)");
-    const write=loc.indexOf("recordTeamLocation({ ...input, userId: ctx.user.id })");
+    const write=loc.indexOf("recordTeamLocation({ ...input, userId: ctx.user.id, expectedTenantId: tenantId, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) })");
     expect(auth).toBeGreaterThan(0);
     expect(sample).toBeGreaterThan(auth);
     expect(write).toBeGreaterThan(sample);

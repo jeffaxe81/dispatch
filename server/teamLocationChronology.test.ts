@@ -24,10 +24,32 @@ describe("R055: monotonic GPS latest-position snapshot", () => {
     const source = readFileSync(new URL("./dbLegacy.ts", import.meta.url), "utf8");
     const position = source.indexOf("export async function recordTeamLocation(");
     expect(position).toBeGreaterThan(-1);
-    const implementation = source.slice(position, position + 1700);
+    const implementation = source.slice(position, source.indexOf("const evidenceFileTypes", position));
     expect(implementation).toContain(
       ".where(teamLocationAdvancePredicate(input.teamId, input.capturedAt))"
     );
     expect(implementation).toContain("await tx.insert(teamLocations)");
+  });
+});
+
+describe("GPS transactional authorization boundary",()=>{
+  it("locks the actor and session and verifies the current team before location and audit writes",()=>{
+    const source=readFileSync(new URL("./dbLegacy.ts",import.meta.url),"utf8");
+    const start=source.indexOf("export async function recordTeamLocation(");
+    const body=source.slice(start,source.indexOf("const evidenceFileTypes",start));
+    const positions=[
+      body.indexOf('from(users).where(eq(users.id, input.userId)).limit(1).for("update")'),
+      body.indexOf("assertOperationalSessionAtWriteBoundary("),
+      body.indexOf("from(localAuthSessions)"),
+      body.indexOf("assertOwnTeam(actor,input.teamId)"),
+      body.indexOf('from(teams).where(eq(teams.id,input.teamId)).limit(1).for("update")'),
+      body.indexOf("team.organizationId !== input.expectedTenantId"),
+      body.indexOf("assertRecentTeamLocation(input.capturedAt)"),
+      body.indexOf("assertAcceptableTeamLocationAccuracy(input.accuracyMeters)"),
+      body.indexOf("await tx.insert(teamLocations)"),
+      body.indexOf("await tx.insert(auditLogs)"),
+    ];
+    expect(positions.every(value=>value>=0)).toBe(true);
+    expect(positions).toEqual([...positions].sort((a,b)=>a-b));
   });
 });

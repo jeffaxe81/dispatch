@@ -1,4 +1,5 @@
 import { incidentListInputSchema } from "./incidentListValidation";
+import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import { TRPCError } from "@trpc/server";
@@ -193,8 +194,11 @@ const tenantOverrides = router({
         const permission = input.nextStatus === "concluida" ? "occurrences.close" : "occurrences.transition";
         await assertPermission(ctx.user, permission);
         if (incident.assignedTeamId) await assertTeamScope(ctx.user, incident.assignedTeamId, permission, tenantId);
-        if (!INCIDENT_TRANSITIONS[incident.status].includes(input.nextStatus)) throw new TRPCError({ code: "BAD_REQUEST", message: "Transição de status inválida." });
         assertCanTransitionIncident(ctx.user, incident, input.nextStatus);
+        assertExpectedIncidentStatusRevision(incident.statusRevision,input.expectedStatusRevision);
+        if(input.expectedStatus!==undefined && incident.status!==input.expectedStatus)
+          assertCurrentIncidentTransition(incident.status,input.nextStatus,input.expectedStatus);
+        if (!INCIDENT_TRANSITIONS[incident.status].includes(input.nextStatus)) throw new TRPCError({ code: "BAD_REQUEST", message: "Transição de status inválida." });
         return transitionIncident({ ...input, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     assign: operationalProcedure
@@ -311,7 +315,7 @@ const tenantOverrides = router({
       // Reject stale/future GPS on the central itself before persisting it.
       assertRecentTeamLocation(input.capturedAt);
       assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
-      await recordTeamLocation({ ...input, userId: ctx.user.id });
+      await recordTeamLocation({ ...input, userId: ctx.user.id, expectedTenantId: tenantId, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       return { success: true };
     }),
   }),

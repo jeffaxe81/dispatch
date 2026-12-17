@@ -68,7 +68,10 @@ import {
 } from "../shared/homologationProfiles";
 import { parseOpenapiDocument } from "./openapi";
 import { storageGet, storagePut, storagePutReservedIncidentEvidence } from "./storage";
-import { assertCanAddIncidentEvidence } from "./authorization";
+import { assertCanAddIncidentEvidence, assertOwnTeam } from "./authorization";
+import { TRPCError } from "@trpc/server";
+import { assertRecentTeamLocation } from "./teamLocationFreshness";
+import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import { executeOwnWorkShiftAction, type WorkShiftStore } from "./workShiftService";
 import { publishWorkShiftOperationalEvent, type WorkShiftOperationalEvent } from "./workShiftAnomalyService";
 import { workflowConditionSchema } from "./workflow/workflowConditionEvaluator";
@@ -865,9 +868,35 @@ export function teamLocationAdvancePredicate(teamId: number, capturedAt: Date) {
   );
 }
 
-export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date }) {
+export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date; session: LocalSessionIdentity; expectedTenantId?: number }) {
   const db = await requireDb();
   await db.transaction(async tx => {
+    // Recheck the authenticated actor under the same user -> session lock
+    // order used by logout, profile replacement and incident writes.
+    const actor = (await tx.select({
+      id: users.id, active: users.active, operationalRole: users.operationalRole, teamId: users.teamId,
+    }).from(users).where(eq(users.id, input.userId)).limit(1).for("update"))[0];
+    await assertOperationalSessionAtWriteBoundary({
+      identity: input.session,
+      actorUserId: input.userId,
+      lockUser: async () => actor,
+      lockSession: async () => (await tx.select({
+        userId: localAuthSessions.userId,
+        expiresAt: localAuthSessions.expiresAt,
+        revokedAt: localAuthSessions.revokedAt,
+      }).from(localAuthSessions)
+        .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
+        .limit(1).for("update"))[0],
+    });
+    if (!actor) throw new TRPCError({code:"FORBIDDEN",message:"Agente não autorizado."});
+    assertOwnTeam(actor,input.teamId);
+    const team = (await tx.select({active:teams.active,organizationId:teams.organizationId})
+      .from(teams).where(eq(teams.id,input.teamId)).limit(1).for("update"))[0];
+    if (!team?.active || (input.expectedTenantId !== undefined && team.organizationId !== input.expectedTenantId))
+      throw new TRPCError({code:"FORBIDDEN",message:"Equipe inativa ou fora da organização autorizada."});
+    // A capture can become stale while waiting for a database lock.
+    assertRecentTeamLocation(input.capturedAt);
+    assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
     await tx.insert(teamLocations).values({
       teamId: input.teamId,
       userId: input.userId,

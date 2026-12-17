@@ -20,7 +20,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant } from "./tenantOperational";
-import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, setDbForTesting } from "./dbLegacy";
+import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, recordTeamLocation, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -756,6 +756,26 @@ async function pwaCase() {
     ));
     expect(acceptanceAudits).toHaveLength(1);
 
+    // Competing status updates through two independent Central HTTP processes.
+    const move=(node:Probe,expectedStatus:"aceita"|"em_atendimento"|"pausada",nextStatus:"em_atendimento"|"pausada",revision:number)=>centralRequest(node,"incidents.transition",{
+      ...authorized,mutation:true,input:{incidentId:occurrence.id,expectedStatus,nextStatus,expectedStatusRevision:revision,note:"Synthetic field transition"},
+    });
+    const competingTransitions=await Promise.all([
+      move(a,"aceita","em_atendimento",accepted.statusRevision),
+      move(b,"aceita","em_atendimento",accepted.statusRevision),
+    ]);
+    expect(competingTransitions.map(result=>result.status).sort((x,y)=>x-y)).toEqual([200,409]);
+    const startedRevision=accepted.statusRevision+1;
+    expect((await move(a,"em_atendimento","pausada",startedRevision)).status).toBe(200);
+    expect((await move(b,"pausada","em_atendimento",startedRevision+1)).status).toBe(200);
+    // Same visible status, different revision: stale pause must not write.
+    expect((await move(a,"em_atendimento","pausada",startedRevision)).status).toBe(409);
+    const [resumed]=await db.select().from(incidents).where(eq(incidents.id,occurrence.id));
+    expect(resumed).toMatchObject({status:"em_atendimento",statusRevision:startedRevision+2});
+    expect(await db.select().from(incidentEvents).where(and(
+      eq(incidentEvents.incidentId,occurrence.id),eq(incidentEvents.eventType,"status_changed"),
+    ))).toHaveLength(3);
+
     const gps = { teamId: team.id, latitude: -27.0, longitude: -48.0, accuracyMeters: 10, capturedAt: new Date() };
     expect((await centralRequest(b, "teams.recordLocation", {
       ...authorized, mutation: true, input: gps, crossSite: true,
@@ -763,6 +783,39 @@ async function pwaCase() {
     expect((await centralRequest(b, "teams.recordLocation", {
       ...foreign, mutation: true, input: gps,
     })).status).toBe(403);
+    // Reject stale/future/poor-quality captures without history or audit writes.
+    const gpsNow=Math.floor(Date.now()/1000)*1000;
+    for(const bad of [
+      {...gps,capturedAt:new Date(gpsNow-180_000)},
+      {...gps,capturedAt:new Date(gpsNow+120_000)},
+      {...gps,accuracyMeters:251},
+    ]){
+      expect((await centralRequest(a,"teams.recordLocation",{...authorized,mutation:true,input:bad})).status).toBe(400);
+    }
+    await expect(recordTeamLocation({
+      ...gps,userId:agent.id,session:dispatchSession,expectedTenantId:orgB.id,
+    })).rejects.toThrow("fora da organização");
+    const [otherGpsTeam]=await db.insert(teams).values({
+      code:"r004-gps-"+suffix,name:"Synthetic other GPS team",agency:"Test only",organizationId:orgA.id,
+    }).$returningId();
+    expect((await centralRequest(b,"teams.recordLocation",{
+      ...authorized,mutation:true,input:{...gps,teamId:otherGpsTeam.id},
+    })).status).toBe(403);
+    expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(0);
+    // Fresher coordinates win even when two physical HTTP processes write
+    // concurrently. Both legitimate history points may remain for audit.
+    const olderFix={...gps,latitude:-27.11,capturedAt:new Date(gpsNow-10_000)};
+    const newerFix={...gps,latitude:-27.22,capturedAt:new Date(gpsNow-5_000)};
+    const updates=await Promise.all([
+      centralRequest(a,"teams.recordLocation",{...authorized,mutation:true,input:newerFix}),
+      centralRequest(b,"teams.recordLocation",{...authorized,mutation:true,input:olderFix}),
+    ]);
+    expect(updates.map(result=>result.status)).toEqual([200,200]);
+    const [lastTeam]=await db.select().from(teams).where(eq(teams.id,team.id));
+    expect(lastTeam.lastLocationAt).toEqual(newerFix.capturedAt);
+    expect(Number(lastTeam.lastLatitude)).toBe(newerFix.latitude);
+    expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(2);
+
     // Grant users.view to a distinct synthetic administrator; never grant it
     // to the PWA agent. Test both listing endpoints with real MySQL data.
     const adminName = "r004-admin-" + suffix;
@@ -901,9 +954,17 @@ async function pwaCase() {
         ...authorized, mutation: true, input: gps,
       })).status).toBe(401);
     }
+    // Simulate a GPS operation which passed earlier HTTP authorization but
+    // reaches the write boundary after the profile replacement committed.
+    await expect(recordTeamLocation({
+      ...gps,capturedAt:new Date(),userId:agent.id,session:dispatchSession,expectedTenantId:orgA.id,
+    })).rejects.toThrow(/expirada ou revogada/);
     const locations = await db.select({ id: teamLocations.id }).from(teamLocations)
       .where(eq(teamLocations.teamId, team.id));
-    expect(locations).toHaveLength(0);
+    expect(locations).toHaveLength(2);
+    expect(await db.select().from(auditLogs).where(and(
+      eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"),
+    ))).toHaveLength(2);
 
     const again = await centralRequest(a, "auth.login", { mutation: true, input: { username, password } });
     expect(again.status).toBe(200);
