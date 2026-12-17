@@ -63,7 +63,8 @@ const MAX_ENDPOINT_CHARS = 512;
 const MAX_CALLBACK_CHARS = 4096;
 
 function secureEndpoint(uri: string): URL {
-  if (typeof uri !== "string" || uri.length > MAX_ENDPOINT_CHARS) return deny();
+  if (typeof uri !== "string" || uri.length > MAX_ENDPOINT_CHARS ||
+      uri.includes("?") || uri.includes("#")) return deny();
   let url: URL;
   try { url = new URL(uri); } catch { return deny(); }
   if (url.protocol !== "https:" || !ENDPOINT_HOST_RE.test(url.hostname) ||
