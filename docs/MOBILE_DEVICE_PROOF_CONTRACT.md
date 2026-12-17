@@ -16,3 +16,9 @@ Biblioteca isolada, sem endpoint, sem migração e sem ativar login. Não substi
 3. Implementar assinatura nativa Keystore P-256 e vetores comuns Java/TypeScript; não exportar chave privada ou material de sessão à WebView.
 4. Definir contrato HTTPS isolado, rate limit, erros genéricos, consentimento, auditoria sem segredos, sem fallback por cookies cross-origin; validar domínio e App Links oficiais.
 5. Homologar rejeição de replay, troca de tenant/equipe, dispositivo revogado, concorrência entre instâncias e perda de rede em MySQL descartável e Android físico. Não habilitar produção até aprovação independente.
+
+## Persistência candidata ML04–ML06
+
+`mobileDeviceProofMySqlStore.ts` usa bloqueios MySQL na ordem dispositivo → código → desafio, com nova leitura sob bloqueio. Persiste apenas SHA-256 do nonce; um índice único restringe a emissão a um desafio por código PKCE. A validade do desafio não pode exceder a do código. Dispositivo revogado, código expirado/consumido ou desafio reutilizado são recusados. O smoke CI cria e remove a tabela candidata apenas no MySQL descartável, sem registrar migração de produção. Testa 12 consumos concorrentes, hash em repouso, emissão duplicada e revogação.
+
+Limites: a chave pública aprovada ainda é um snapshot de teste; não existe cadastro de chaves persistente, vínculo transacional da verificação da assinatura com emissão de sessão, endpoint, política de retenção ou migração aprovada. A revogação bloqueia o consumo por consulta à tabela de dispositivos, mas não remove desafios pendentes. A validação atual é uma peça de infraestrutura, não autorização operacional.
