@@ -57,7 +57,7 @@ export async function readNativeExchangeBody(
 ):Promise<Uint8Array>{
   let expected:number|undefined;
   if(contentLength!==undefined){
-    if(!/^[1-9][0-9]{0,3}$/.test(contentLength))deny();
+    if(!/^[1-9][0-9]{0,3}$/.test(contentLength)||/[^0-9]/.test(contentLength))deny();
     expected=Number(contentLength);
     if(expected>NATIVE_EXCHANGE_MAX_BYTES)deny();
   }
