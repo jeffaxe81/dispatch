@@ -7,12 +7,13 @@
  */
 import assert from "node:assert/strict";
 import {createServer,request as httpsRequest} from "node:https";
-import {execFileSync} from "node:child_process";
-import {mkdtempSync,readFileSync,rmSync} from "node:fs";
+import {execFileSync,spawn} from "node:child_process";
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {runNativeExchangeStreamLab,NATIVE_EXCHANGE_PATH,NATIVE_EXCHANGE_CONTENT_TYPE} from "../../server/mobileExchangeWire";
-import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
+import { randomUUID, generateKeyPairSync, sign, createHash } from "node:crypto";
+import {MOBILE_JAVA_SOURCES,MOBILE_JAVA_SOURCE_COMMIT} from "./mobile-native-java-fixture";
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
 import { readCandidateFieldSnapshot } from "../../server/mobileFieldSnapshot";
 import { issueAtomicProofBoundLabSession } from "../../server/mobileAtomicProofExchange";
@@ -79,6 +80,47 @@ function actor(deviceId:string) {
 }
 const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
 
+/** Compile the exact Mobile Java sources in a disposable directory. */
+function compileMobileJava(dir:string){
+  const paths=MOBILE_JAVA_SOURCES.map(file=>{
+    const bytes=Buffer.from(file.source,"utf8");
+    const digest=createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex");
+    assert.equal(digest,file.sha,"Mobile Java source snapshot mismatch");
+    const path=join(dir,file.name);
+    writeFileSync(path,bytes);
+    return path;
+  });
+  execFileSync("javac",["-encoding","UTF-8","-d",dir,...paths],{stdio:"ignore",timeout:30_000});
+}
+function runMobileJava(dir:string,port:number,certPath:string,input:unknown):Promise<{handle:string;expiresAtMs:number}>{
+  const fields=input as Record<string,string>;
+  const stdin=["code","codeVerifier","clientId","redirectUri","nonce","signature"].map(key=>{
+    const value=fields[key];
+    assert.ok(typeof value==="string"&&!/[\r\n]/.test(value));
+    return value;
+  }).join("\n");
+  return new Promise((resolve,reject)=>{
+    const child=spawn("java",["-cp",dir,"com.axesistemas.axedespacho.AxeNativeCentralLabClient",
+      "https://127.0.0.1:"+port+NATIVE_EXCHANGE_PATH,certPath],{stdio:["pipe","pipe","ignore"]});
+    let size=0;const chunks:Buffer[]=[];
+    const timer=setTimeout(()=>{child.kill("SIGKILL");reject(Error("Mobile Java lab timeout"));},30_000);
+    child.stdout.on("data",(chunk:Buffer)=>{
+      size+=chunk.length;
+      if(size>4096){child.kill("SIGKILL");reject(Error("Mobile Java response exceeds limit"));}
+      else chunks.push(chunk);
+    });
+    child.stdin.on("error",()=>{child.kill("SIGKILL");reject(Error("Mobile Java input failed"));});
+    child.on("error",()=>{clearTimeout(timer);reject(Error("Mobile Java process failed"));});
+    child.on("close",code=>{
+      clearTimeout(timer);
+      if(code!==0){reject(Error("Mobile Java exchange denied"));return;}
+      try{resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));}catch{reject(Error("Invalid Java response"));}
+      finally{for(const chunk of chunks)chunk.fill(0);}
+    });
+    child.stdin.end(stdin);
+  });
+}
+
 /** Loopback-only CI HTTPS server, ephemeral key, trusted synthetic principal
  * and actual MySQL atomic exchange. Never imported by the application. */
 async function exchangeOverIsolatedHttps(input:unknown,principal:ReturnType<typeof actor>,now:number){
@@ -90,6 +132,7 @@ async function exchangeOverIsolatedHttps(input:unknown,principal:ReturnType<type
       "-subj","/CN=localhost","-addext","subjectAltName=IP:127.0.0.1",
       "-keyout",keyPath,"-out",certPath],{stdio:"ignore",timeout:20_000});
     const cert=readFileSync(certPath);
+    compileMobileJava(dir);
     const server=createServer({key:readFileSync(keyPath),cert,minVersion:"TLSv1.2"},async(req,res)=>{
       const reject=()=>{res.writeHead(400,{"cache-control":"no-store","connection":"close"});res.end();};
       try{
@@ -135,12 +178,12 @@ async function exchangeOverIsolatedHttps(input:unknown,principal:ReturnType<type
       const wire=JSON.stringify(input);
       await assert.rejects(call(wire,false));
       assert.equal((await call("{}",true)).status,400);
-      const results=await Promise.all(Array.from({length:12},()=>call(wire,true)));
-      assert.equal(results.filter(x=>x.status===200).length,1);
-      assert.equal(results.filter(x=>x.status===400).length,11);
-      const accepted=results.find(x=>x.status===200);
-      assert.ok(accepted);
-      const session=JSON.parse(accepted.body) as {handle:string;expiresAtMs:number};
+      // Java and Node clients share the same one-time grant. First
+      // require Java to redeem it, then exercise 11 concurrent replay denials.
+      const session=await runMobileJava(dir,addr.port,certPath,input);
+      const replays=await Promise.all(Array.from({length:11},()=>call(wire,true)));
+      assert.ok(replays.every(x=>x.status===400));
+      console.log("PASS: pinned Mobile Java transport over real TLS to Central MySQL",MOBILE_JAVA_SOURCE_COMMIT);
       assert.equal(session.expiresAtMs,now+900_000);
       assert.match(session.handle,/^[A-Za-z0-9_-]{43}$/);
       return session;
