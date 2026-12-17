@@ -15,10 +15,10 @@ import {
 
 export const MOBILE_AUTH_CODE_TTL_MS = 2 * 60_000;
 export const MOBILE_ACCESS_CANDIDATE_TTL_MS = 15 * 60_000;
-const CODE_RE = /^[A-Za-z0-9_-]{43}$/;
-const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
-const HASH_RE = /^[0-9a-f]{64}$/;
-const DEVICE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const CODE_RE = /^[A-Za-z0-9_-]{43}$(?![\s\S])/;
+const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$(?![\s\S])/;
+const HASH_RE = /^[0-9a-f]{64}$(?![\s\S])/;
+const DEVICE_RE = /^[A-Za-z0-9_-]{16,128}$(?![\s\S])/;
 
 export type MobileCodeRecord = {
   codeHash: string;
@@ -73,7 +73,7 @@ export async function issueMobileAuthorizationCode(
 ):Promise<{ code:string; expiresAtMs:number }> {
   checkClock(now);
   validateMobileAuthorizationRequest(request,config);
-  if (!DEVICE_RE.test(actor.deviceId))deny();
+  if (typeof actor.deviceId!=="string" || !DEVICE_RE.test(actor.deviceId))deny();
 
   // This uses only DB-derived role/authorization flags provided by the caller.
   // An actual endpoint MUST fetch them directly from the authenticated
@@ -109,12 +109,14 @@ export async function redeemMobileAuthorizationCode(
   now=Date.now(),
 ):Promise<NativeSessionBinding> {
   checkClock(now);
-  if (!CODE_RE.test(input.code) || !VERIFIER_RE.test(input.codeVerifier) ||
+  if (typeof input.code!=="string" || typeof input.codeVerifier!=="string" ||
+      typeof principal.deviceId!=="string" || !CODE_RE.test(input.code) || !VERIFIER_RE.test(input.codeVerifier) ||
       !input.clientId || !input.redirectUri || !DEVICE_RE.test(principal.deviceId))deny();
   // The store destroys the code's redeemability in a single transaction
   // before the PKCE/identity checks. Failed attempts do not restore it.
   const record=await store.take(digest(input.code),now);
-  if (!record || !HASH_RE.test(record.codeHash) ||
+  if (!record || typeof record.codeHash!=="string" || !HASH_RE.test(record.codeHash) ||
+      !equal(record.codeHash,digest(input.code)) ||
       record.consumedAtMs !== now || record.revokedAtMs !== null ||
       record.issuedAtMs > now || record.expiresAtMs <= now ||
       record.expiresAtMs-record.issuedAtMs > MOBILE_AUTH_CODE_TTL_MS ||
@@ -139,6 +141,6 @@ export async function revokePendingMobileCodesForDevice(
   store:MobileCodeStore,deviceId:string,now=Date.now(),
 ):Promise<void> {
   checkClock(now);
-  if (!DEVICE_RE.test(deviceId))deny();
+  if (typeof deviceId!=="string" || !DEVICE_RE.test(deviceId))deny();
   await store.revokeDevice(digest(deviceId),now);
 }
