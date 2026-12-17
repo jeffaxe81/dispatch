@@ -100,6 +100,24 @@ async function main(){
     assert.equal((await post("/session/probe",freshProof)).status,403);
     await db.update(users).set({active:true}).where(eq(users.id,userId));
     assert.equal((await post("/session/probe",freshProof)).status,200);
+    // The unlocked HTTP principal may still see an active user while
+    // withdrawal is in progress. The actual challenge must wait for that
+    // actor row and reject after the withdrawal commits, without issuing a nonce.
+    let pendingChallenge:Promise<{status:number;body:Record<string,unknown>}>|undefined;
+    await db.transaction(async tx=>{
+      await tx.update(users).set({active:false}).where(eq(users.id,userId));
+      let settled=false;
+      pendingChallenge=post("/session/challenge",{handle,publicKeySpki},undefined,s2).then(result=>{settled=true;return result;});
+      await new Promise(resolve=>setTimeout(resolve,150));
+      assert.equal(settled,false,"Native challenge must wait for live actor authorization");
+    });
+    try{
+      assert.equal((await pendingChallenge)?.status,403);
+      const [unchangedNonce]=await db.select().from(mobileRequestNonces).where(eq(mobileRequestNonces.sessionHash,hashMobileDeviceIdentifier(handle)));
+      assert(unchangedNonce?.consumedAtMs!==null&&unchangedNonce?.consumedAtMs!==undefined,
+        "Denied native challenge must not replace the previously consumed nonce");
+    }finally{await db.update(users).set({active:true}).where(eq(users.id,userId));}
+    console.log("PASS: native nonce challenge revalidates actor after concurrent withdrawal");
     const rotateProof=makeProof(mobileDeviceProofMessage("session-rotate",handle,principal,"-"));
     assert.equal((await post("/session/rotate",{handle,proof:rotateProof},agent)).status,403);
     const rotations=await Promise.all(Array.from({length:8},(_,i)=>

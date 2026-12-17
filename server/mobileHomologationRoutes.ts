@@ -2,10 +2,10 @@ import express,{type Express,type Request,type Response} from "express";
 import {createHash,randomBytes} from "node:crypto";
 import {eq} from "drizzle-orm";
 import {z} from "zod";
-import {users,teams} from "../drizzle/schema";
+import {users,teams,organizations,organizationalUnits} from "../drizzle/schema";
 import {getDb} from "./dbLegacy";
 import {authenticateLocalRequest} from "./localAuth";
-import {assertPermission,assertTeamScope,assertSuperAdministrator} from "./accessControl";
+import {assertPermission,assertTeamScope,assertSuperAdministrator,getLockedMutationPermission,assertLockedMutationTarget} from "./accessControl";
 import {requireActiveTenant,listAuthorizedTenants} from "./tenantOperational";
 import {assertHomologationRouteAccess} from "./qaAccessGate";
 import {requireSameOriginTrpcMutation} from "./_core/trpcCsrf";
@@ -66,19 +66,35 @@ async function nativePrincipal(handle:string,key:string,kind:"code"|"session"){
   if(!hint||hint.deviceHash!==hash(deviceId))deny();
   const p=await livePrincipal(hint,deviceId);await approved(p);return p;
 }
-// Lock current device then session then challenge. The same first two locks
-// are taken by rotation and revocation. No successful probe can reuse a nonce.
+// Lock live user and permission grants before device/session/challenge; the
+// device -> session order remains shared with rotation and revocation.
+// A probe must not authorize from the unlocked routing hint alone.
 async function sessionChallenge(p:NativeAccessRequest,handle:string,operation:
   {kind:"issue"}|{kind:"consume";nonce:string;proof:MobileDeviceProof}){
   const db=await database(),sessionHash=hash(handle),deviceHash=hash(p.deviceId);
   return db.transaction(async tx=>{
+    const user=(await tx.select().from(users).where(eq(users.id,p.userId)).limit(1).for("update"))[0];
+    if(!user?.active||user.operationalRole!=="agente"||user.teamId!==p.teamId)deny();
+    const grants=await getLockedMutationPermission(tx,user,"occurrences.transition","incidents.transition");
+    const team=(await tx.select().from(teams).where(eq(teams.id,p.teamId)).limit(1).for("share"))[0];
+    if(!team?.active||team.organizationId!==p.organizationId)deny();
+    const organization=(await tx.select({active:organizations.active}).from(organizations)
+      .where(eq(organizations.id,p.organizationId)).limit(1).for("share"))[0];
+    if(!organization?.active)deny();
+    if(team.organizationalUnitId!==null){
+      const unit=(await tx.select({active:organizationalUnits.active,organizationId:organizationalUnits.organizationId})
+        .from(organizationalUnits).where(eq(organizationalUnits.id,team.organizationalUnitId)).limit(1).for("share"))[0];
+      if(!unit?.active||unit.organizationId!==p.organizationId)deny();
+    }
     const device=(await tx.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash)).limit(1).for("update"))[0];
     const row=(await tx.select().from(mobileSessions).where(eq(mobileSessions.sessionHash,sessionHash)).limit(1).for("update"))[0];
-    const now=Date.now();
     if(!row||row.revokedAtMs!==null||row.deviceHash!==deviceHash||!same(row,p))deny();
     assertRegisteredMobileDevice(device,row);
-    validateNativeSessionScope({...row,deviceId:p.deviceId},p,now);
     const current=(await tx.select().from(mobileRequestNonces).where(eq(mobileRequestNonces.sessionHash,sessionHash)).limit(1).for("update"))[0];
+    // Time may have advanced while any of the preceding locking reads waited.
+    const now=Date.now();
+    assertLockedMutationTarget(grants,team,p.organizationId,now);
+    validateNativeSessionScope({...row,deviceId:p.deviceId},p,now);
     if(operation.kind==="issue"){
       const nonce=opaque(),expiresAtMs=Math.min(now+60_000,row.expiresAtMs);
       const values={nonceHash:hash(nonce),issuedAtMs:now,expiresAtMs,consumedAtMs:null};

@@ -7,7 +7,7 @@ import { recordDeniedPermission } from "./deniedPermissionAudit";
 import { ENV } from "./_core/env";
 import { managedProfileUnavailable, requiresManagedProfile } from "./managedProfilePolicy";
 import { filterCanonicalGlobalPermissions, isCanonicalGlobalScope, isRoleScopeAssignmentValid } from "./accessPolicies";
-import { filterRolePermissionCodes, homologationRuntimeEnabled, isReservedHomologationCode, mustUseDynamicAuthorization } from "../shared/homologationProfiles";
+import { filterRolePermissionCodes, homologationRuntimeEnabled, isReservedHomologationCode, mustUseDynamicAuthorization, isHomologationRouteAllowed } from "../shared/homologationProfiles";
 
 export type PermissionCode = string;
 type CurrentUser = Pick<User, "id" | "openId" | "role" | "operationalRole" | "teamId" | "active">;
@@ -155,10 +155,11 @@ function isCurrentGrant(row:{expiresAt:Date|null},now:number):boolean {
  * without serializing unrelated users that hold the same role.
  */
 export async function getLockedMutationPermission(
-  tx:PermissionTransaction,user:CurrentUser,permission:PermissionCode,
+  tx:PermissionTransaction,user:CurrentUser,permission:PermissionCode,homologationRoute?:string,
 ):Promise<LockedMutationPermissionScope>{
   const history=await tx.select({roleCode:accessRoles.code,roleActive:accessRoles.active,
-    active:userRoleAssignments.active,expiresAt:userRoleAssignments.expiresAt})
+    active:userRoleAssignments.active,expiresAt:userRoleAssignments.expiresAt,
+    defaultScope:accessRoles.defaultScope,organizationId:userRoleAssignments.organizationId,teamId:userRoleAssignments.teamId})
     .from(userRoleAssignments).innerJoin(accessRoles,eq(userRoleAssignments.roleId,accessRoles.id))
     .where(eq(userRoleAssignments.userId,user.id)).for("share");
   const rows=await tx.select({code:accessPermissions.code,roleCode:accessRoles.code,
@@ -171,7 +172,8 @@ export async function getLockedMutationPermission(
     .where(and(eq(userRoleAssignments.userId,user.id),eq(userRoleAssignments.active,true),
       eq(accessRoles.active,true),eq(accessPermissions.active,true),eq(accessPermissions.code,permission))).for("share");
   const now=Date.now();
-  const activeCount=history.filter(row=>row.active&&row.roleActive&&isCurrentGrant(row,now)).length;
+  const activeHistory=history.filter(row=>row.active&&row.roleActive&&isCurrentGrant(row,now));
+  const activeCount=activeHistory.length;
   const usesDynamicRoles=mustUseDynamicAuthorization(activeCount,history.some(row=>isReservedHomologationCode(row.roleCode)))||
     requiresManagedProfile({role:user.role,openId:user.openId,ownerOpenId:ENV.ownerOpenId,hasAssignmentHistory:history.length>0});
   const grants=selectPermissionGrants(rows.filter(row=>isCurrentGrant(row,now)),permission,
@@ -180,6 +182,16 @@ export async function getLockedMutationPermission(
       hasDynamicAssignments:usesDynamicRoles,dynamicPermissions:grants.map(grant=>grant.code)},permission) ||
      (usesDynamicRoles&&grants.length===0))
     throw new TRPCError({code:"FORBIDDEN",message:"Permissão operacional revogada, expirada ou sem escopo válido."});
+  // Optional QA route fence must be evaluated against the same locking read,
+  // not an earlier snapshot taken by the HTTP router.
+  if(homologationRoute!==undefined&&history.some(row=>isReservedHomologationCode(row.roleCode))){
+    const qa=activeHistory.filter(row=>isReservedHomologationCode(row.roleCode));
+    if((qa.length===0&&activeCount===0)||(qa.length>0&&(
+        qa.length!==1||activeCount!==1||!qa[0].organizationId||
+        (qa[0].defaultScope==="equipe"&&!qa[0].teamId)||
+        !isHomologationRouteAllowed(qa[0].roleCode,homologationRoute,grants.map(grant=>grant.code)))))
+      throw new TRPCError({code:"FORBIDDEN",message:"Rota de homologação revogada ou sem escopo válido."});
+  }
   // No external audit connection while the user row is locked.
   return {usesDynamicRoles,grants};
 }
