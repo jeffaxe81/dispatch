@@ -4,7 +4,7 @@ import { requireOperationalSessionIdentity } from "./localAuth";
 import type { LocalSessionIdentity } from "./localAuthSessions";
 import { protectedProcedure, router } from "./_core/trpc";
 import { requireActiveTenant } from "./tenantOperational";
-import { resolveWorkShiftOperationsManageScope, resolveWorkShiftOperationsViewScope } from "./workShiftOperationsAccess";
+import { resolveWorkShiftOperationsManageScope, resolveWorkShiftOperationsViewScope, resolveWorkShiftOperationsSlaScope, WORK_SHIFT_OPERATIONS_PERMISSIONS } from "./workShiftOperationsAccess";
 
 const pendingStatus = z.enum(["open", "in_review", "waiting_information", "resolved", "no_adjustment_required"]);
 const anomalySeverity = z.enum(["info", "warning", "critical"]);
@@ -21,7 +21,7 @@ export type WorkShiftOperationsRouterDependencies = {
   setStatus(input: { tenantId: number; teamId?: number; pendingId: number; actorUserId: number; session: LocalSessionIdentity; expectedVersion: number; status: z.infer<typeof pendingStatus>; justification?: string }): Promise<unknown>;
   resolve(input: { tenantId: number; teamId?: number; pendingId: number; actorUserId: number; session: LocalSessionIdentity; expectedVersion: number; resolution: "resolved" | "no_adjustment_required"; justification: string; adjustment?: unknown }): Promise<unknown>;
   listSlaPolicies(input: { tenantId: number }): Promise<unknown>;
-  upsertSlaPolicy(input: { tenantId: number; actorUserId: number; anomalyType?: string; severity?: z.infer<typeof anomalySeverity>; warningAfterMinutes?: number; criticalAfterMinutes: number; escalationAfterMinutes?: number }): Promise<unknown>;
+  upsertSlaPolicy(input: { tenantId: number; actorUserId: number; session: LocalSessionIdentity; anomalyType?: string; severity?: z.infer<typeof anomalySeverity>; warningAfterMinutes?: number; criticalAfterMinutes: number; escalationAfterMinutes?: number }): Promise<unknown>;
 };
 
 export function createWorkShiftOperationsRouter(deps: WorkShiftOperationsRouterDependencies) {
@@ -54,14 +54,14 @@ export function createWorkShiftOperationsRouter(deps: WorkShiftOperationsRouterD
     slaPolicies: router({
       list: protectedProcedure.input(z.object({ teamId: z.number().int().positive().optional() })).query(async ({ ctx, input }) => {
         const activeTenantId = await requireActiveTenant(ctx.user, ctx.req);
-        const scope = await resolveWorkShiftOperationsViewScope(ctx.user, input.teamId, activeTenantId);
-        return deps.listSlaPolicies({ tenantId: scope.tenantId });
+        const scope = await resolveWorkShiftOperationsSlaScope(ctx.user, WORK_SHIFT_OPERATIONS_PERMISSIONS.view, activeTenantId, input.teamId);
+        return deps.listSlaPolicies(scope);
       }),
       upsert: protectedProcedure.input(z.object({ teamId: z.number().int().positive().optional(), anomalyType: z.string().trim().min(2).max(48).optional(), severity: anomalySeverity.optional(), warningAfterMinutes: z.number().int().nonnegative().optional(), criticalAfterMinutes: z.number().int().positive(), escalationAfterMinutes: z.number().int().nonnegative().optional() })).mutation(async ({ ctx, input }) => {
         const activeTenantId = await requireActiveTenant(ctx.user, ctx.req);
-        const scope = await resolveWorkShiftOperationsManageScope(ctx.user, input.teamId, activeTenantId);
+        const scope = await resolveWorkShiftOperationsSlaScope(ctx.user, WORK_SHIFT_OPERATIONS_PERMISSIONS.manage, activeTenantId, input.teamId);
         const { teamId: _teamId, ...policy } = input;
-        return deps.upsertSlaPolicy({ tenantId: scope.tenantId, actorUserId: ctx.user.id, ...policy });
+        return deps.upsertSlaPolicy({ tenantId: scope.tenantId, actorUserId: ctx.user.id, session: await mutationSession(ctx.req, ctx.user.id), ...policy });
       }),
     }),
   });

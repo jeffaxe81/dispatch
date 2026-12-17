@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { mustUseDynamicAuthorization } from "../shared/homologationProfiles";
-import { evaluatePermission, evaluateTeamScope, hasBaseSuperAdministratorAccess, hasAdministratorAssignment, hasAdministratorAssignmentForOrganization, hasSuperAdministratorAssignment, requiresExplicitTeamSelection, resolveEffectivePermissions } from "./accessControl";
+import { evaluatePermission, evaluateTeamScope, hasBaseSuperAdministratorAccess, hasAdministratorAssignment, hasAdministratorAssignmentForOrganization, hasSuperAdministratorAssignment, requiresExplicitTeamSelection, resolveEffectivePermissions, selectPermissionGrants } from "./accessControl";
 
 describe("R003 — access.me must not show legacy grants after QA expiry", () => {
   const catalog = ["system.configure", "occurrences.create", "audit.view"];
@@ -209,5 +209,31 @@ describe("F02/F03 — recuperação administrativa e escopos inválidos", () => 
       expect(hasAdministratorAssignmentForOrganization([malformed], 10)).toBe(false);
     }
     expect(hasAdministratorAssignmentForOrganization([{ ...grant, organizationId: Number.MAX_SAFE_INTEGER + 1 }], Number.MAX_SAFE_INTEGER + 1)).toBe(false);
+  });
+});
+
+describe("T07 — não combina permissão e escopo de papéis distintos", () => {
+  const team = { id: 7, organizationId: 10, organizationalUnitId: 20 };
+  const manage = { code: "work_shift_operations.manage", roleCode: "gestor",
+    defaultScope: "equipe" as const, organizationId: 10, organizationalUnitId: 20, teamId: 8 };
+  const view = { ...manage, code: "work_shift_operations.view", roleCode: "observador", teamId: 7 };
+  const globalView = { ...view, defaultScope: "global" as const, organizationId: null, organizationalUnitId: null, teamId: null };
+  it("não herda escopo de consulta para gerência nem filtro global de outro papel", () => {
+    const grants = selectPermissionGrants([manage, view, globalView], manage.code, "production", "false");
+    expect(grants).toEqual([manage]);
+    expect(evaluateTeamScope(grants, team, 10)).toBe(false);
+    expect(requiresExplicitTeamSelection(grants)).toBe(true);
+    expect(evaluateTeamScope(grants, {...team,id:8}, 10)).toBe(true);
+  });
+  it("mantém identificadores explícitos como restrições mesmo em papéis organizacionais", () => {
+    const orgGrant = {...manage,defaultScope:"organizacao" as const};
+    expect(evaluateTeamScope([orgGrant],team,10)).toBe(false);
+    expect(evaluateTeamScope([orgGrant],{...team,id:8},10)).toBe(true);
+    expect(evaluateTeamScope([{...orgGrant,teamId:null,organizationalUnitId:21}],team,10)).toBe(false);
+  });
+  it("não recupera grants inválidos ou de homologação inativa", () => {
+    const qa = {...manage,roleCode:"homolog_executor"};
+    expect(selectPermissionGrants([qa,{...manage,teamId:0}],manage.code,"production","false")).toEqual([]);
+    expect(selectPermissionGrants([qa],manage.code,"homologation","true")).toEqual([qa]);
   });
 });

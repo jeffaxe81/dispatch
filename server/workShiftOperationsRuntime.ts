@@ -33,33 +33,39 @@ function pendingConflict() {
   });
 }
 
+type WorkShiftTransaction = Parameters<Parameters<Awaited<ReturnType<typeof requireDb>>["transaction"]>[0]>[0];
+
+async function lockOperationalSession(tx: WorkShiftTransaction, input: { actorUserId: number; session: LocalSessionIdentity }) {
+  // Keep logout, deactivation and role-change revocations serialized with the mutation.
+  // All guarded operational writes acquire the actor before the session, then the target.
+  try {
+    await assertOperationalSessionAtWriteBoundary({
+      identity: input.session,
+      actorUserId: input.actorUserId,
+      lockUser: async () => (await tx.select({ id: users.id, active: users.active })
+        .from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update"))[0],
+      lockSession: async () => (await tx.select({
+        userId: localAuthSessions.userId, expiresAt: localAuthSessions.expiresAt, revokedAt: localAuthSessions.revokedAt,
+      }).from(localAuthSessions).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
+        .limit(1).for("update"))[0],
+    });
+  } catch (error) {
+    if (error instanceof Error && [
+      "Sessão de operação inválida. Entre novamente.",
+      "Acesso operacional revogado. Entre novamente.",
+      "Sessão expirada ou revogada. Entre novamente.",
+      "Identificador da sessão inválido.",
+    ].includes(error.message)) {
+      throw new TRPCError({ code: "UNAUTHORIZED", message: "Sessão expirada ou revogada. Entre novamente." });
+    }
+    throw error;
+  }
+}
+
 async function updatePending(input: PendingMutation) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    // Keep logout, deactivation and role-change revocations serialized with the mutation.
-    // All guarded operational writes acquire the actor before the session, then the target.
-    try {
-      await assertOperationalSessionAtWriteBoundary({
-        identity: input.session,
-        actorUserId: input.actorUserId,
-        lockUser: async () => (await tx.select({ id: users.id, active: users.active })
-          .from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update"))[0],
-        lockSession: async () => (await tx.select({
-          userId: localAuthSessions.userId, expiresAt: localAuthSessions.expiresAt, revokedAt: localAuthSessions.revokedAt,
-        }).from(localAuthSessions).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
-          .limit(1).for("update"))[0],
-      });
-    } catch (error) {
-      if (error instanceof Error && [
-        "Sessão de operação inválida. Entre novamente.",
-        "Acesso operacional revogado. Entre novamente.",
-        "Sessão expirada ou revogada. Entre novamente.",
-        "Identificador da sessão inválido.",
-      ].includes(error.message)) {
-        throw new TRPCError({ code: "UNAUTHORIZED", message: "Sessão expirada ou revogada. Entre novamente." });
-      }
-      throw error;
-    }
+    await lockOperationalSession(tx, input);
     const scopeConditions = [
       eq(workShiftPendingItems.id, input.pendingId),
       eq(workShiftPendingItems.tenantId, input.tenantId),
@@ -112,5 +118,18 @@ export const workShiftOperationsRouterDependencies: WorkShiftOperationsRouterDep
   async setStatus(input){return updatePending(input);},
   async resolve(input){return updatePending({...input,status:input.resolution});},
   async listSlaPolicies(input){const db=await requireDb();return db.select().from(workShiftSlaPolicies).where(and(eq(workShiftSlaPolicies.tenantId,input.tenantId),eq(workShiftSlaPolicies.active,true))).orderBy(workShiftSlaPolicies.anomalyType);},
-  async upsertSlaPolicy(input){const db=await requireDb();const [createdId]=await db.insert(workShiftSlaPolicies).values({tenantId:input.tenantId,anomalyType:input.anomalyType??null,severity:input.severity??null,warningAfterMinutes:input.warningAfterMinutes??null,criticalAfterMinutes:input.criticalAfterMinutes,escalationAfterMinutes:input.escalationAfterMinutes??null,active:true}).$returningId();if(!createdId)throw new Error("Falha ao persistir política SLA.");return (await db.select().from(workShiftSlaPolicies).where(eq(workShiftSlaPolicies.id,createdId.id)).limit(1))[0];},
+  async upsertSlaPolicy(input) {
+    const db = await requireDb();
+    return db.transaction(async tx => {
+      await lockOperationalSession(tx, input);
+      const [createdId] = await tx.insert(workShiftSlaPolicies).values({
+        tenantId: input.tenantId, anomalyType: input.anomalyType ?? null, severity: input.severity ?? null,
+        warningAfterMinutes: input.warningAfterMinutes ?? null, criticalAfterMinutes: input.criticalAfterMinutes,
+        escalationAfterMinutes: input.escalationAfterMinutes ?? null, active: true,
+      }).$returningId();
+      if (!createdId) throw new Error("Falha ao persistir política SLA.");
+      return (await tx.select().from(workShiftSlaPolicies)
+        .where(and(eq(workShiftSlaPolicies.id, createdId.id), eq(workShiftSlaPolicies.tenantId, input.tenantId))).limit(1))[0];
+    });
+  },
 };

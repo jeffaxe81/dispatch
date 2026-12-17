@@ -7,7 +7,7 @@ import { recordDeniedPermission } from "./deniedPermissionAudit";
 import { ENV } from "./_core/env";
 import { managedProfileUnavailable, requiresManagedProfile } from "./managedProfilePolicy";
 import { filterCanonicalGlobalPermissions, isCanonicalGlobalScope, isRoleScopeAssignmentValid } from "./accessPolicies";
-import { filterRolePermissionCodes, isReservedHomologationCode, mustUseDynamicAuthorization } from "../shared/homologationProfiles";
+import { filterRolePermissionCodes, homologationRuntimeEnabled, isReservedHomologationCode, mustUseDynamicAuthorization } from "../shared/homologationProfiles";
 
 export type PermissionCode = string;
 type CurrentUser = Pick<User, "id" | "openId" | "role" | "operationalRole" | "teamId" | "active">;
@@ -66,15 +66,24 @@ export function resolveEffectivePermissions(input: { active: boolean; operationa
   return Array.from(legacyPermissions[input.operationalRole] ?? []);
 }
 
+export type AccessPermissionGrant = AccessAssignment & { code: PermissionCode };
+
+/** Keep the permission and scope from the very same active assignment. */
+export function selectPermissionGrants(rows: AccessPermissionGrant[], permission: PermissionCode, stage: unknown, enabled: unknown) {
+  return rows.filter(row => row.code === permission && isRoleScopeAssignmentValid(row) &&
+    (homologationRuntimeEnabled(stage, enabled) || !isReservedHomologationCode(row.roleCode)));
+}
+
 export function evaluateTeamScope(assignments: AccessAssignment[], team: { organizationId: number | null; organizationalUnitId: number | null; id: number }, activeOrganizationId?: number | null) {
   if (activeOrganizationId !== undefined && activeOrganizationId !== null && team.organizationId !== activeOrganizationId) return false;
   return assignments.some(assignment => {
     if (assignment.defaultScope === "global") return isCanonicalGlobalScope(assignment);
     if (!isRoleScopeAssignmentValid(assignment)) return false;
     if (assignment.organizationId !== null && assignment.organizationId !== team.organizationId) return false;
-    if (assignment.teamId === team.id) {
-      return assignment.organizationalUnitId === null || assignment.organizationalUnitId === team.organizationalUnitId;
-    }
+    // Optional narrower identifiers constrain an organization/unit grant too.
+    if (assignment.organizationalUnitId !== null && assignment.organizationalUnitId !== team.organizationalUnitId) return false;
+    if (assignment.teamId !== null && assignment.teamId !== team.id) return false;
+    if (assignment.teamId === team.id) return true;
     if (assignment.defaultScope === "organizacao") return assignment.organizationId !== null && assignment.organizationId === team.organizationId;
     if (["unidade", "departamento", "grupo"].includes(assignment.defaultScope)) {
       return assignment.organizationId === team.organizationId && assignment.organizationalUnitId !== null && assignment.organizationalUnitId === team.organizationalUnitId;
@@ -125,7 +134,9 @@ export async function getAccessSnapshot(userId: number) {
   const hasHistoricQaRole = historyRoles.some(row => isReservedHomologationCode(row.roleCode));
   return { assignments: assignments as AccessAssignment[], hasHistoricQaRole,
     hasAssignmentHistory: historyRoles.length > 0,
-    permissions: new Set(filterRolePermissionCodes(filterCanonicalGlobalPermissions(permissions),
+    // Do not reconstruct scope from the flattened set of permission codes.
+    permissionGrants: permissions as AccessPermissionGrant[],
+    permissions: new Set(filterRolePermissionCodes(filterCanonicalGlobalPermissions(permissions).filter(isRoleScopeAssignmentValid),
       process.env.AXE_DEPLOYMENT_STAGE, process.env.AXE_HOMOLOGATION_ENABLED)) };
 }
 
@@ -158,10 +169,26 @@ export async function assertPermission(user: CurrentUser, permission: Permission
   }
 }
 
-export async function assertTeamScope(user: CurrentUser, teamId: number, permission: PermissionCode, activeOrganizationId?: number | null) {
-  await assertPermission(user, permission);
+/** Resolve a single permission and its actual grants from one snapshot. */
+export async function getPermissionScope(user: CurrentUser, permission: PermissionCode) {
   const snapshot = await getAccessSnapshot(user.id);
-  if (snapshot.assignments.length === 0 && activeOrganizationId === undefined) {
+  const usesDynamicRoles = mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole) ||
+    requiresManagedProfile({ role: user.role, openId: user.openId, ownerOpenId: ENV.ownerOpenId, hasAssignmentHistory: snapshot.hasAssignmentHistory });
+  if (!evaluatePermission({ active: user.active, operationalRole: user.operationalRole,
+      hasDynamicAssignments: usesDynamicRoles, dynamicPermissions: snapshot.permissions }, permission)) {
+    await recordDeniedPermission(user.id, permission);
+    throw new TRPCError({ code: "FORBIDDEN", message: "Permissão insuficiente para esta operação." });
+  }
+  const grants = selectPermissionGrants(snapshot.permissionGrants, permission,
+    process.env.AXE_DEPLOYMENT_STAGE, process.env.AXE_HOMOLOGATION_ENABLED);
+  if (usesDynamicRoles && grants.length === 0)
+    throw new TRPCError({ code: "FORBIDDEN", message: "Permissão sem vínculo de escopo válido." });
+  return { usesDynamicRoles, grants };
+}
+
+export async function assertTeamScope(user: CurrentUser, teamId: number, permission: PermissionCode, activeOrganizationId?: number | null) {
+  const { usesDynamicRoles, grants } = await getPermissionScope(user, permission);
+  if (!usesDynamicRoles && activeOrganizationId === undefined) {
     if (user.operationalRole === "agente" && user.teamId !== teamId) throw new TRPCError({ code: "FORBIDDEN", message: "Ação permitida apenas no escopo da equipe vinculada." });
     return;
   }
@@ -172,11 +199,11 @@ export async function assertTeamScope(user: CurrentUser, teamId: number, permiss
   if (activeOrganizationId !== undefined && activeOrganizationId !== null && team.organizationId !== activeOrganizationId) {
     throw new TRPCError({ code: "FORBIDDEN", message: "A equipe selecionada pertence a outra organização/tenant." });
   }
-  if (snapshot.assignments.length === 0) {
+  if (!usesDynamicRoles) {
     if (user.operationalRole === "agente" && user.teamId !== teamId) throw new TRPCError({ code: "FORBIDDEN", message: "Ação permitida apenas no escopo da equipe vinculada." });
     return;
   }
-  if (evaluateTeamScope(snapshot.assignments, team, activeOrganizationId)) return;
+  if (evaluateTeamScope(grants, team, activeOrganizationId)) return;
   throw new TRPCError({ code: "FORBIDDEN", message: "O papel não possui escopo para a equipe selecionada." });
 }
 
@@ -196,8 +223,8 @@ export async function resolveAuthorizedTeamFilter(user: CurrentUser, requestedTe
     await assertTeamScope(user, requestedTeamId, permission);
     return requestedTeamId;
   }
-  const snapshot = await getAccessSnapshot(user.id);
-  if (requiresExplicitTeamSelection(snapshot.assignments)) {
+  const { usesDynamicRoles, grants } = await getPermissionScope(user, permission);
+  if (usesDynamicRoles && requiresExplicitTeamSelection(grants)) {
     throw new TRPCError({ code: "BAD_REQUEST", message: "Selecione uma equipe dentro do seu escopo para consultar ou exportar o relatório." });
   }
   return undefined;

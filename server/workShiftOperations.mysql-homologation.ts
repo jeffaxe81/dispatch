@@ -20,7 +20,8 @@ const root=router({workShiftOperations:createWorkShiftOperationsRouter(operation
 let observer:Connection;
 let pool:Pool;
 let orgA=0,orgB=0,teamA=0,teamA2=0,teamB=0,actorA=0,actorA2=0,viewer=0,actorB=0;
-let tokenA="",tokenA2="",tokenViewer="";
+let tokenA="",tokenA2="",tokenViewer="",tokenMixed="",tokenOrgManager="";
+let orgManager=0;
 const fixtureHash="synthetic-hash-only-for-test-session";
 let sequence=0;
 
@@ -68,18 +69,33 @@ beforeAll(async()=>{
   const user=(code:string,teamId:number)=>insert("INSERT INTO users (openId,name,teamId,active,password_hash) VALUES (?,?,?,true,?)",[code,code,teamId,fixtureHash]);
   actorA=await user("ws-actor-a",teamA);actorA2=await user("ws-actor-a2",teamA);
   viewer=await user("ws-viewer",teamA);actorB=await user("ws-actor-b",teamB);
+  const mixed=await user("ws-mixed",teamA);
+  orgManager=await user("ws-org-manager",teamA);
   const manageRole=await insert("INSERT INTO access_roles (code,name,role_scope) VALUES (?,?,?)",["ws_manager_ci","Gestor CI","equipe"]);
   const viewRole=await insert("INSERT INTO access_roles (code,name,role_scope) VALUES (?,?,?)",["ws_viewer_ci","Consulta CI","equipe"]);
+  const globalViewRole=await insert("INSERT INTO access_roles (code,name,role_scope) VALUES (?,?,?)",["ws_global_view_ci","Consulta global CI","global"]);
+  const orgManageRole=await insert("INSERT INTO access_roles (code,name,role_scope) VALUES (?,?,?)",["ws_org_manager_ci","Gestor empresa CI","organizacao"]);
   for(const action of ["view","manage"]){
     await observer.execute("INSERT INTO access_permissions (code,resource,action) VALUES (?,?,?) ON DUPLICATE KEY UPDATE active=true",["work_shift_operations."+action,"work_shift_operations",action]);
     const [perms]=await observer.execute<RowDataPacket[]>("SELECT id FROM access_permissions WHERE code=?",["work_shift_operations."+action]);
     const permissionId=Number(perms[0].id);
     await insert("INSERT INTO role_permissions (role_id,permission_id) VALUES (?,?)",[manageRole,permissionId]);
-    if(action==="view")await insert("INSERT INTO role_permissions (role_id,permission_id) VALUES (?,?)",[viewRole,permissionId]);
+    await insert("INSERT INTO role_permissions (role_id,permission_id) VALUES (?,?)",[orgManageRole,permissionId]);
+    if(action==="view"){
+      await insert("INSERT INTO role_permissions (role_id,permission_id) VALUES (?,?)",[viewRole,permissionId]);
+      await insert("INSERT INTO role_permissions (role_id,permission_id) VALUES (?,?)",[globalViewRole,permissionId]);
+    }
   }
   for(const [userId,roleId,organizationId,teamId] of [[actorA,manageRole,orgA,teamA],[actorA2,manageRole,orgA,teamA],[viewer,viewRole,orgA,teamA],[actorB,manageRole,orgB,teamB]]){
     await insert("INSERT INTO user_role_assignments (user_id,role_id,organization_id,team_id,active,active_user_id) VALUES (?,?,?,?,true,?)",[userId,roleId,organizationId,teamId,userId]);
   }
+  await insert("INSERT INTO user_role_assignments (user_id,role_id,organization_id,team_id,active,active_user_id) VALUES (?,?,?,?,true,?)",[mixed,manageRole,orgA,teamA,mixed]);
+  // Simulate old/imported active grants with a missing unique active-user marker.
+  await insert("INSERT INTO user_role_assignments (user_id,role_id,organization_id,team_id,active,active_user_id) VALUES (?,?,?,?,true,?)",[mixed,viewRole,orgA,teamA2,null]);
+  await insert("INSERT INTO user_role_assignments (user_id,role_id,organization_id,team_id,active,active_user_id) VALUES (?,?,?,?,true,?)",[mixed,globalViewRole,null,null,null]);
+  await insert("INSERT INTO user_role_assignments (user_id,role_id,organization_id,team_id,active,active_user_id) VALUES (?,?,?,?,true,?)",[orgManager,orgManageRole,orgA,null,orgManager]);
+  tokenMixed=await createLocalSessionToken(mixed,fixtureHash);
+  tokenOrgManager=await createLocalSessionToken(orgManager,fixtureHash);
   tokenA=await createLocalSessionToken(actorA,fixtureHash);
   tokenA2=await createLocalSessionToken(actorA2,fixtureHash);
   tokenViewer=await createLocalSessionToken(viewer,fixtureHash);
@@ -118,6 +134,33 @@ describe("MySQL 8.4 work shift operations / real HTTP, RBAC, isolation, replay a
     for(const id of [sameTenant,outside,own]){
       const current=await state(id);expect(current.row).toMatchObject({status:"open",version:1});expect(current.history).toHaveLength(0);
     }
+  });
+  it("does not combine a manage permission with another role's team or global read grant",async()=>{
+    const own=await createPending();
+    const foreignTeam=await createPending(orgA,teamA2,actorA);
+    const foreignTenant=await createPending(orgB,teamB,actorB);
+    expect((await claim(tokenMixed,orgA,teamA,own)).status).toBe(200);
+    expect((await claim(tokenMixed,orgA,teamA2,foreignTeam)).status).toBe(403);
+    expect((await claim(tokenMixed,orgB,teamB,foreignTenant)).status).toBe(403);
+    expect((await invoke(tokenMixed,orgA,"claim",{pendingId:foreignTeam,expectedVersion:1})).status).toBe(400);
+    for(const id of [foreignTeam,foreignTenant]){
+      const current=await state(id);expect(current.row).toMatchObject({status:"open",version:1});expect(current.history).toHaveLength(0);
+    }
+  });
+  it("enforces tenant-wide SLA permission and rejects a revoked session at the SQL write boundary", async()=>{
+    const input={criticalAfterMinutes:30,anomalyType:"ws-ci-only"};
+    expect((await invoke(tokenA,orgA,"slaPolicies.upsert",{...input,teamId:teamA})).status).toBe(403);
+    expect((await invoke(tokenOrgManager,orgA,"slaPolicies.upsert",input)).status).toBe(200);
+    const count=async()=>Number((await observer.execute<RowDataPacket[]>(
+      "SELECT count(*) total FROM work_shift_sla_policies WHERE tenant_id=? AND anomaly_type=?",[orgA,input.anomalyType]))[0][0].total);
+    expect(await count()).toBe(1);
+    const token=await createLocalSessionToken(orgManager,fixtureHash);
+    const session=await verifyLocalSessionToken(token);
+    if(!session)throw new Error("Invalid test fixture session");
+    await revokeLocalAuthSession(session);
+    await expect(operations.upsertSlaPolicy({...input,tenantId:orgA,actorUserId:orgManager,session}))
+      .rejects.toMatchObject({code:"UNAUTHORIZED"});
+    expect(await count()).toBe(1);
   });
   it("rolls back the pending version and state if the real history insert fails",async()=>{
     const id=await createPending();
