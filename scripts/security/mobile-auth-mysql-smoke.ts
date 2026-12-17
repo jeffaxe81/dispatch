@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
+import { readCandidateFieldSnapshot } from "../../server/mobileFieldSnapshot";
 import { issueAtomicProofBoundLabSession } from "../../server/mobileAtomicProofExchange";
 import { createMySqlDeviceProofStore } from "../../server/mobileDeviceProofMySqlStore";
 import { deviceProofCodeHash, deviceProofMessage, issueDeviceProofChallenge, verifyAndConsumeDeviceProof } from "../../server/mobileDeviceProof";
@@ -98,6 +99,59 @@ async function assertMigration(conn:Connection) {
   assert.equal(columns.find(x=>x.COLUMN_NAME==="revoked_at_ms")?.IS_NULLABLE,"YES");
 }
 
+/** Isolated synthetic fixtures: verify the actual single-statement SQL. */
+async function checkFieldSnapshot(conn:Connection,now:number){
+  const prefix="FS"+randomUUID().replaceAll("-","").slice(0,12);
+  const orgs:number[]=[],teamIds:number[]=[],userIds:number[]=[],incidentIds:number[]=[];
+  try {
+    for(let n=0;n<2;n++){
+      const [org]=await conn.execute<ResultSetHeader>(
+        "INSERT INTO organizations (code,name) VALUES (?,?)",[prefix+n,"Synthetic organization"]);
+      orgs.push(org.insertId);
+      const [team]=await conn.execute<ResultSetHeader>(
+        "INSERT INTO teams (code,name,agency,organization_id) VALUES (?,?,?,?)",
+        [prefix+n,"Synthetic team","CI",org.insertId]);
+      teamIds.push(team.insertId);
+      const [user]=await conn.execute<ResultSetHeader>(
+        "INSERT INTO users (openId,operationalRole,teamId,active) VALUES (?,'agente',?,true)",
+        [prefix+n,team.insertId]);
+      userIds.push(user.insertId);
+    }
+    for(let i=0;i<53;i++){
+      const n=i===52?1:0;
+      const state=i===0||i===1||i===52?"aceita":"concluida";
+      const [created]=await conn.execute<ResultSetHeader>(
+        "INSERT INTO incidents (code,status,category,address,description,latitude,longitude,assigned_team_id,created_by_user_id) VALUES (?,?,?,?,?,0,0,?,?)",
+        [prefix+"-"+i,state,"Synthetic category","Synthetic address","Synthetic description",teamIds[n],userIds[n]]);
+      incidentIds.push(created.insertId);
+      await conn.execute("INSERT INTO incident_tenant_scopes (incident_id,organization_id) VALUES (?,?)",
+        [created.insertId,orgs[n]]);
+    }
+    // Deliberately inconsistent tenant association must never be returned.
+    await conn.execute("UPDATE incident_tenant_scopes SET organization_id=? WHERE incident_id=?",[orgs[1],incidentIds[51]]);
+    const binding={userId:userIds[0],teamId:teamIds[0],organizationId:orgs[0],
+      deviceId:"CI_FIELD_SNAPSHOT_DEVICE",issuedAtMs:now,expiresAtMs:now+60_000};
+    const snapshot=await readCandidateFieldSnapshot(binding);
+    assert.equal(snapshot.total,51);
+    assert.equal(snapshot.activeCount,2);
+    assert.equal(snapshot.rows.length,50);
+    assert.ok(snapshot.rows.slice(0,2).every(row=>row.incident.status==="aceita"));
+    assert.ok(snapshot.rows.every(row=>row.incident.assignedTeamId===teamIds[0]));
+    assert.ok(!snapshot.rows.some(row=>row.incident.id===incidentIds[51]||row.incident.id===incidentIds[52]));
+    assert.ok(!("requesterContact" in snapshot.rows[0].incident));
+    assert.deepEqual(await readCandidateFieldSnapshot({...binding,organizationId:orgs[1]}),
+      {rows:[],total:0,activeCount:0});
+    await conn.execute("UPDATE teams SET active=false WHERE id=?",[teamIds[0]]);
+    assert.deepEqual(await readCandidateFieldSnapshot(binding),{rows:[],total:0,activeCount:0});
+    console.log("PASS: single-statement field snapshot — bounded rows, full counts, tenant isolation and inactive team.");
+  } finally {
+    for(const id of incidentIds)await conn.execute("DELETE FROM incidents WHERE id=?",[id]);
+    for(const id of userIds)await conn.execute("DELETE FROM users WHERE id=?",[id]);
+    for(const id of teamIds)await conn.execute("DELETE FROM teams WHERE id=?",[id]);
+    for(const id of orgs)await conn.execute("DELETE FROM organizations WHERE id=?",[id]);
+  }
+}
+
 async function main():Promise<void> {
   const url=isolatedUrl();
   const observer=await mysql.createConnection(url);
@@ -115,6 +169,7 @@ async function main():Promise<void> {
     const [identity]=await observer.query<RowDataPacket[]>("SELECT DATABASE() AS db");
     assert.equal(identity[0]?.db,"dispatch_mobile_auth_ci");
     await assertMigration(observer);
+    await checkFieldSnapshot(observer,now);
 
     for(const deviceHash of hashes) {
       const record:RegisteredMobileDevice={
