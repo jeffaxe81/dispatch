@@ -9,6 +9,7 @@ on:
       - 'drizzle.config.ts'
       - 'scripts/security/mobile-auth-mysql-smoke.ts'
       - 'scripts/security/mobile-homologation-http-smoke.ts'
+      - 'scripts/security/android-central-loopback-fixture.ts'
       - '.github/workflows/mobile-auth-mysql.yml'
   push:
     branches: [main, "integration/master-30-frentes"]
@@ -18,6 +19,7 @@ on:
       - 'drizzle.config.ts'
       - 'scripts/security/mobile-auth-mysql-smoke.ts'
       - 'scripts/security/mobile-homologation-http-smoke.ts'
+      - 'scripts/security/android-central-loopback-fixture.ts'
       - '.github/workflows/mobile-auth-mysql.yml'
   workflow_dispatch: {}
 
