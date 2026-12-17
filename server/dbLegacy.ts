@@ -70,6 +70,7 @@ import { parseOpenapiDocument } from "./openapi";
 import { storageGet, storagePut, storagePutReservedIncidentEvidence } from "./storage";
 import { assertCanAddIncidentEvidence } from "./authorization";
 import { executeOwnWorkShiftAction, type WorkShiftStore } from "./workShiftService";
+import { publishWorkShiftOperationalEvent, type WorkShiftOperationalEvent } from "./workShiftAnomalyService";
 import { workflowConditionSchema } from "./workflow/workflowConditionEvaluator";
 import { workflowFormRequirementSchema } from "./workflow/workflowFormRequirement";
 import { workflowSlaConfigurationSchema } from "./workflow/workflowSla";
@@ -1169,12 +1170,14 @@ export async function listOwnWorkShiftHistory(input: { userId: number; page: num
 }
 
 export async function controlOwnWorkShift(input: {
+  tenantId?: number;
   userId: number;
   teamId: number | null;
   action: WorkShiftAction;
 }) {
   const db = await requireDb();
-  return db.transaction(async tx => {
+  const pendingEvents: WorkShiftOperationalEvent[] = [];
+  const result = await db.transaction(async tx => {
     const lockedUser = await tx
       .select({ id: users.id, active: users.active, teamId: users.teamId })
       .from(users)
@@ -1184,6 +1187,18 @@ export async function controlOwnWorkShift(input: {
     if (!lockedUser[0]) throw new Error("Usuário não encontrado.");
     if (!lockedUser[0].active || lockedUser[0].teamId !== input.teamId) {
       throw new Error("Usuário inativo ou vínculo de equipe alterado.");
+    }
+
+    // Only publish for an explicitly supplied tenant verified against the locked team.
+    if (input.tenantId !== undefined) {
+      if (!Number.isSafeInteger(input.tenantId) || input.tenantId <= 0 || input.teamId === null) {
+        throw new Error("Organização da jornada inválida.");
+      }
+      const [team] = await tx.select({ organizationId: teams.organizationId, active: teams.active })
+        .from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update");
+      if (!team?.active || team.organizationId !== input.tenantId) {
+        throw new Error("Equipe fora da organização ativa.");
+      }
     }
 
     const store: WorkShiftStore = {
@@ -1225,8 +1240,20 @@ export async function controlOwnWorkShift(input: {
       },
     };
 
-    return executeOwnWorkShiftAction(store, input);
+    return executeOwnWorkShiftAction(store, input, undefined, async event => {
+      pendingEvents.push(event);
+    });
   });
+  // The transaction promise resolves only after commit. Never publish on rollback.
+  for (const event of pendingEvents) {
+    try {
+      await publishWorkShiftOperationalEvent(event);
+    } catch {
+      // Persistence already succeeded; do not report a failed transaction or retry the mutation.
+      console.error("[work-shift] Post-commit event publication failed", { sessionId: event.sessionId, eventType: event.eventType });
+    }
+  }
+  return result;
 }
 
 type OwnTeamHandoff = { actorUserId: number; teamId: number; tenantId: number };
