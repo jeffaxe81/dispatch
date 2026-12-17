@@ -187,8 +187,12 @@ export const teamLocations = mysqlTable(
     headingDegrees: decimal("heading_degrees", { precision: 6, scale: 2 }),
     capturedAt: timestamp("captured_at").notNull(),
     receivedAt: timestamp("received_at").defaultNow().notNull(),
+    captureId: varchar("capture_id", { length: 36 }),
+    captureScopeOrgId: int("capture_scope_org_id"),
+    capturePayloadHash: varchar("capture_payload_hash", { length: 64 }),
   },
-  table => [index("locations_team_captured_idx").on(table.teamId, table.capturedAt), index("locations_user_captured_idx").on(table.userId, table.capturedAt)],
+  table => [index("locations_team_captured_idx").on(table.teamId, table.capturedAt), index("locations_user_captured_idx").on(table.userId, table.capturedAt),
+    uniqueIndex("locations_scope_capture_uidx").on(table.captureScopeOrgId,table.teamId,table.userId,table.captureId)],
 );
 
 export const incidentEvents = mysqlTable(

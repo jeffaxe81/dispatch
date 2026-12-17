@@ -16,9 +16,11 @@ export const mobileSessions = mysqlTable(
     issuedAtMs: bigint("issued_at_ms", { mode: "number" }).notNull(),
     expiresAtMs: bigint("expires_at_ms", { mode: "number" }).notNull(),
     revokedAtMs: bigint("revoked_at_ms", { mode: "number" }),
+    familyHash: varchar("family_hash", { length: 64 }),
   },
   table => [
     index("mobile_sessions_device_revoked_idx").on(table.deviceHash, table.revokedAtMs),
+    index("mobile_sessions_device_family_idx").on(table.deviceHash,table.familyHash),
     index("mobile_sessions_expiry_idx").on(table.expiresAtMs),
     index("mobile_sessions_user_org_idx").on(table.userId, table.organizationId),
   ],

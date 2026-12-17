@@ -30,6 +30,7 @@ export type MobileSessionRow = {
   issuedAtMs: number;
   expiresAtMs: number;
   revokedAtMs: number | null;
+  familyHash?: string | null;
 };
 
 /**
@@ -77,6 +78,7 @@ export async function issueSessionAfterCodeRedemption(
   const handle=randomBytes(32).toString("base64url");
   const record:MobileSessionRow={
     sessionHash:hash(handle),
+    familyHash:hash(handle),
     deviceHash:hash(principal.deviceId),
     userId:binding.userId,
     organizationId:binding.organizationId,

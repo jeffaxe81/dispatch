@@ -6,7 +6,9 @@
  * It refuses all non-local, non-isolated, non-test databases.
  */
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { mobileDeviceFingerprint, mobileDeviceProofMessage } from "../../server/mobileDeviceProof";
+import { exchangeMobileCodeWithDeviceProof, rotateMobileSessionWithDeviceProof } from "../../server/mobileBoundSessionService";
 import mysql, { type Connection, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 import { pkceS256Challenge } from "../../server/mobileAuthContract";
 import { issueMobileAuthorizationCode, redeemMobileAuthorizationCode } from "../../server/mobileAuthCodes";
@@ -72,7 +74,7 @@ async function assertMigration(conn:Connection) {
   for(const [table,requiredIndexes] of [
     ["mobile_registered_devices",["PRIMARY","mobile_registered_devices_user_scope_idx"]],
     ["mobile_authorization_codes",["PRIMARY","mobile_auth_codes_device_idx","mobile_auth_codes_expiry_idx"]],
-    ["mobile_sessions",["PRIMARY","mobile_sessions_device_revoked_idx","mobile_sessions_expiry_idx","mobile_sessions_user_org_idx"]],
+    ["mobile_sessions",["PRIMARY","mobile_sessions_device_revoked_idx","mobile_sessions_expiry_idx","mobile_sessions_user_org_idx","mobile_sessions_device_family_idx"]],
   ] as const){
     const [rows]=await conn.query<RowDataPacket[]>(
       "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
@@ -105,7 +107,14 @@ async function main():Promise<void> {
   const secondHash=hashMobileDeviceIdentifier(secondId);
   const thirdId="CI_DEVICE_"+randomUUID().replaceAll("-","");
   const thirdHash=hashMobileDeviceIdentifier(thirdId);
-  const hashes=[firstHash,secondHash,thirdHash];
+  const pair=generateKeyPairSync("ec",{namedCurve:"prime256v1"});
+  const publicKeySpki=pair.publicKey.export({format:"der",type:"spki"}).toString("base64url");
+  const bound=actor(mobileDeviceFingerprint(publicKeySpki));
+  const boundHash=hashMobileDeviceIdentifier(bound.deviceId);
+  const hashes=[firstHash,secondHash,thirdHash,boundHash];
+  const handleHash=(value:string)=>createHash("sha256").update(value,"ascii").digest("hex");
+  const proof=(operation:"pkce-exchange"|"session-rotate",credential:string,challenge:string)=>
+    ({publicKeySpki,signature:sign("sha256",mobileDeviceProofMessage(operation,credential,bound,challenge),pair.privateKey).toString("base64url")});
   const codeStore=createMySqlMobileCodeStore();
   const sessionStore=createMySqlMobileSessionStore();
   let transactionOpen=false;
@@ -252,6 +261,53 @@ async function main():Promise<void> {
     assert.equal(Number(noSession[0].total),0);
     await assert.rejects(issueSessionAfterCodeRedemption(codeStore,sessionStore,credentials(gapGrant.code),third,now+713));
     console.log("PASS: concurrent device revocation between code consumption and session insert blocks session; spent code stays spent.");
+
+    // Proof-bound exchange, atomic rotation and family logout against real MySQL.
+    const makeBoundSession=async(time:number)=>{
+      const grant=await issueMobileAuthorizationCode(codeStore,request,config,bound,time);
+      const p=proof("pkce-exchange",grant.code,request.codeChallenge);
+      await assert.rejects(exchangeMobileCodeWithDeviceProof(codeStore,sessionStore,credentials(grant.code),
+        bound,{...p,signature:"AAAA"},time+1));
+      await assert.rejects(exchangeMobileCodeWithDeviceProof(codeStore,sessionStore,credentials(grant.code),
+        {...bound,teamId:99},p,time+1));
+      const session=await exchangeMobileCodeWithDeviceProof(codeStore,sessionStore,credentials(grant.code),bound,p,time+1);
+      await assert.rejects(exchangeMobileCodeWithDeviceProof(codeStore,sessionStore,credentials(grant.code),bound,p,time+2));
+      return session;
+    };
+    const rotating=await makeBoundSession(now+720);
+    const independent=await makeBoundSession(now+730);
+    // Force a duplicate primary key INSERT after retirement; MySQL must undo retirement.
+    await assert.rejects(sessionStore.rotate(handleHash(rotating.handle),{
+      sessionHash:handleHash(independent.handle),deviceHash:boundHash,userId:bound.userId,
+      organizationId:bound.organizationId,teamId:bound.teamId,issuedAtMs:now+740,
+      expiresAtMs:rotating.expiresAtMs,revokedAtMs:null
+    },now+740));
+    await verifyMobileSession(sessionStore,rotating.handle,bound,now+741);
+    const rp=proof("session-rotate",rotating.handle,"-");
+    const attemptsRotate=await Promise.allSettled(Array.from({length:12},()=>
+      rotateMobileSessionWithDeviceProof(sessionStore,rotating.handle,bound,rp,now+742)));
+    const winners=attemptsRotate.flatMap(r=>r.status==="fulfilled"?[r.value]:[]);
+    assert.equal(winners.length,1);
+    assert.equal(winners[0].expiresAtMs,rotating.expiresAtMs);
+    await assert.rejects(verifyMobileSession(sessionStore,rotating.handle,bound,now+743));
+    await verifyMobileSession(sessionStore,winners[0].handle,bound,now+743);
+    await revokeMobileSession(sessionStore,rotating.handle,now+744);
+    await assert.rejects(verifyMobileSession(sessionStore,winners[0].handle,bound,now+745));
+    await verifyMobileSession(sessionStore,independent.handle,bound,now+745);
+    const logoutRace=await makeBoundSession(now+750);
+    const [rotation,logout]=await Promise.allSettled([
+      rotateMobileSessionWithDeviceProof(sessionStore,logoutRace.handle,bound,
+        proof("session-rotate",logoutRace.handle,"-"),now+760),
+      revokeMobileSession(sessionStore,logoutRace.handle,now+760)
+    ]);
+    assert.equal(logout.status,"fulfilled");
+    await assert.rejects(verifyMobileSession(sessionStore,logoutRace.handle,bound,now+761));
+    if(rotation.status==="fulfilled")
+      await assert.rejects(verifyMobileSession(sessionStore,rotation.value.handle,bound,now+761));
+    await verifyMobileSession(sessionStore,independent.handle,bound,now+761);
+    await revokeRegisteredMobileDeviceHash(boundHash,now+762);
+    await assert.rejects(verifyMobileSession(sessionStore,independent.handle,bound,now+763));
+    console.log("PASS: P-256 proof-bound PKCE, rotation 12-way race, rollback on duplicate insert, concurrent family logout and isolated independent session.");
 
     // Critical two-physical-connection race: the first connection revokes
     // registration while a second backend transaction is trying to issue.

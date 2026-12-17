@@ -824,13 +824,21 @@ async function pwaCase() {
     expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(2);
     // Lost HTTP response followed by concurrent reconnect requests from the
     // two Central processes: one fix and one audit, not one per request.
-    const reconnectFix={...gps,latitude:-27.33,capturedAt:new Date(gpsNow-1000+321)};
+    const reconnectFix={...gps,latitude:-27.33,capturedAt:new Date(gpsNow-1000+321),captureId:randomUUID()};
     const replayResults=await Promise.all(Array.from({length:8},(_,n)=>
       centralRequest(n%2===0?a:b,"teams.recordLocation",{...authorized,mutation:true,input:reconnectFix})));
     expect(replayResults.map(x=>x.status)).toEqual(Array(8).fill(200));
     expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(3);
     expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
       eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received")))).toHaveLength(3);
+    // Reusing the ID with different coordinates/time must conflict; foreign tenant/team cannot use it.
+    expect((await centralRequest(b,"teams.recordLocation",{...authorized,mutation:true,input:{...reconnectFix,latitude:-27.34}})).status).toBe(409);
+    expect((await centralRequest(a,"teams.recordLocation",{...authorized,mutation:true,input:{...reconnectFix,capturedAt:new Date(gpsNow-1000+322)}})).status).toBe(409);
+    expect((await centralRequest(b,"teams.recordLocation",{...authorized,mutation:true,input:{...reconnectFix,teamId:otherGpsTeam.id}})).status).toBe(403);
+    expect((await centralRequest(a,"teams.recordLocation",{...authorized,mutation:true,input:{...reconnectFix,captureId:"malformed"}})).status).toBe(400);
+    // distinct verified captures in the same second may even have identical measurements.
+    expect((await centralRequest(a,"teams.recordLocation",{...authorized,mutation:true,input:{...reconnectFix,captureId:randomUUID()}})).status).toBe(200);
+    expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(4);
     const [recoveredGps]=await db.select().from(teams).where(eq(teams.id,team.id));
     expect(recoveredGps.lastLocationAt).toEqual(new Date(gpsNow-1000));
     expect(Number(recoveredGps.lastLatitude)).toBe(reconnectFix.latitude);
@@ -1116,7 +1124,7 @@ async function pwaCase() {
       expect((await centralRequest(node, "access.me", authorized)).status).toBe(401);
       expect((await centralRequest(node, "incidents.list", { ...authorized, input: list })).status).toBe(401);
       expect((await centralRequest(node, "teams.recordLocation", {
-        ...authorized, mutation: true, input: gps,
+        ...authorized, mutation: true, input: reconnectFix,
       })).status).toBe(401);
       expect((await move(node,"em_atendimento","pausada",resumed.statusRevision)).status).toBe(401);
       expect((await respond(node,secondDispatch.statusRevision,true)).status).toBe(401);
@@ -1138,10 +1146,10 @@ async function pwaCase() {
     ))).toHaveLength(3);
     const locations = await db.select({ id: teamLocations.id }).from(teamLocations)
       .where(eq(teamLocations.teamId, team.id));
-    expect(locations).toHaveLength(3);
+    expect(locations).toHaveLength(4);
     expect(await db.select().from(auditLogs).where(and(
       eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"),
-    ))).toHaveLength(3);
+    ))).toHaveLength(4);
 
     const again = await centralRequest(a, "auth.login", { mutation: true, input: { username, password } });
     expect(again.status).toBe(200);

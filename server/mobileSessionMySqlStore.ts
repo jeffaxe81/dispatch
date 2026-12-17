@@ -6,13 +6,14 @@
  * no public endpoint, and all authorization checks on a future operational
  * route must still be DB-backed and performed at the action boundary.
  */
-import { and, eq, gt, isNull } from "drizzle-orm";
+import { and, eq, gt, isNull, or } from "drizzle-orm";
 import { getDb } from "./dbLegacy";
 import { mobileSessions } from "./mobileSessionSchema";
 import { mobileRegisteredDevices } from "./mobileDeviceRegistrySchema";
 import { assertRegisteredMobileDevice } from "./mobileDeviceRegistry";
 import { revokeRegisteredMobileDeviceHash } from "./mobileDeviceMySqlRegistry";
-import type { MobileSessionRow, MobileSessionStore } from "./mobileSessionService";
+import type { MobileSessionRow } from "./mobileSessionService";
+import type { MobileSessionRotationStore } from "./mobileBoundSessionService";
 
 async function requiredDatabase() {
   const db=await getDb();
@@ -29,7 +30,7 @@ function assertSessionDevice(device:typeof mobileRegisteredDevices.$inferSelect|
     issuedAtMs:row.issuedAtMs,
   });
 }
-export function createMySqlMobileSessionStore():MobileSessionStore {
+export function createMySqlMobileSessionStore():MobileSessionRotationStore {
   return {
     async create(record:MobileSessionRow):Promise<void> {
       const db=await requiredDatabase();
@@ -67,11 +68,49 @@ export function createMySqlMobileSessionStore():MobileSessionStore {
         return row;
       });
     },
+    async rotate(oldHash:string,replacement:MobileSessionRow,now:number):Promise<void> {
+      const db=await requiredDatabase();
+      await db.transaction(async tx=>{
+        // All rotation, logout and device revocation contend on the same device row.
+        const device=(await tx.select().from(mobileRegisteredDevices)
+          .where(eq(mobileRegisteredDevices.deviceHash,replacement.deviceHash)).limit(1).for("update"))[0];
+        assertSessionDevice(device,replacement);
+        const old=(await tx.select().from(mobileSessions)
+          .where(eq(mobileSessions.sessionHash,oldHash)).limit(1).for("update"))[0];
+        if(!old||old.revokedAtMs!==null||old.issuedAtMs>now||old.expiresAtMs<=now||
+           old.deviceHash!==replacement.deviceHash||old.userId!==replacement.userId||
+           old.organizationId!==replacement.organizationId||old.teamId!==replacement.teamId||
+           replacement.issuedAtMs!==now||replacement.expiresAtMs!==old.expiresAtMs||
+           replacement.sessionHash===oldHash||replacement.revokedAtMs!==null)
+          throw new Error("Rotação móvel recusada.");
+        assertSessionDevice(device,old);
+        const family=old.familyHash??old.sessionHash;
+        await tx.update(mobileSessions).set({revokedAtMs:now,familyHash:family})
+          .where(and(eq(mobileSessions.sessionHash,oldHash),isNull(mobileSessions.revokedAtMs)));
+        // Insert and retirement commit or roll back together. Never extend absolute expiry.
+        await tx.insert(mobileSessions).values({...replacement,familyHash:family});
+      });
+    },
     async revokeSession(sessionHash:string,now:number):Promise<void> {
       const db=await requiredDatabase();
-      await db.update(mobileSessions).set({revokedAtMs:now})
-        .where(and(eq(mobileSessions.sessionHash,sessionHash),
+      await db.transaction(async tx=>{
+        const hint=(await tx.select().from(mobileSessions)
+          .where(eq(mobileSessions.sessionHash,sessionHash)).limit(1))[0];
+        if(!hint)return;
+        const device=(await tx.select().from(mobileRegisteredDevices)
+          .where(eq(mobileRegisteredDevices.deviceHash,hint.deviceHash)).limit(1).for("update"))[0];
+        if(!device)return;
+        const row=(await tx.select().from(mobileSessions)
+          .where(eq(mobileSessions.sessionHash,sessionHash)).limit(1).for("update"))[0];
+        if(!row||row.deviceHash!==hint.deviceHash)return;
+        const family=row.familyHash??row.sessionHash;
+        // A logout carrying a just-rotated handle revokes its successor, not
+        // independent sessions on that same device. Retired rows are tombstones.
+        await tx.update(mobileSessions).set({revokedAtMs:now}).where(and(
+          eq(mobileSessions.deviceHash,row.deviceHash),
+          or(eq(mobileSessions.sessionHash,family),eq(mobileSessions.familyHash,family)),
           isNull(mobileSessions.revokedAtMs)));
+      });
     },
     async revokeDevice(deviceHash:string,now:number):Promise<void> {
       await revokeRegisteredMobileDeviceHash(deviceHash,now);

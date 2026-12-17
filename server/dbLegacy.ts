@@ -71,6 +71,7 @@ import { storageGet, storagePut, storagePutReservedIncidentEvidence } from "./st
 import { assertCanAddIncidentEvidence, assertOwnTeam } from "./authorization";
 import { TRPCError } from "@trpc/server";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
+import { GPS_CAPTURE_ID_RE, gpsCapturePayloadHash } from "./teamLocationCapture";
 import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import { executeOwnWorkShiftAction, type WorkShiftStore } from "./workShiftService";
 import { publishWorkShiftOperationalEvent, type WorkShiftOperationalEvent } from "./workShiftAnomalyService";
@@ -890,7 +891,7 @@ export function teamLocationAdvancePredicate(teamId: number, capturedAt: Date) {
   );
 }
 
-export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date; session: LocalSessionIdentity; expectedTenantId?: number }) {
+export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date; captureId?: string; session: LocalSessionIdentity; expectedTenantId?: number }) {
   const db = await requireDb();
   await db.transaction(async tx => {
     // Recheck the authenticated actor under the same user -> session lock
@@ -923,7 +924,14 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     // before comparing/persisting so retries from another node match the
     // stored representation. Keep distinct points, even in the same second.
     const capturedAt=new Date(Math.floor(input.capturedAt.getTime()/1000)*1000);
+    if(input.captureId!==undefined && (typeof input.captureId!=="string" || !GPS_CAPTURE_ID_RE.test(input.captureId)))
+      throw new TRPCError({code:"BAD_REQUEST",message:"Identificador da captura GPS inválido."});
+    const captureId=input.captureId??null;
+    const capturePayloadHash=captureId===null?null:gpsCapturePayloadHash(input);
+    // Historical scope prevents a replay across a later reassignment of the team.
+    const captureScopeOrgId=team.organizationId??0;
     const fix={
+      captureId,capturePayloadHash,captureScopeOrgId:captureId===null?null:captureScopeOrgId,
       teamId:input.teamId,userId:input.userId,
       latitude:input.latitude.toFixed(7),longitude:input.longitude.toFixed(7),
       accuracyMeters:input.accuracyMeters?.toFixed(2)??null,
@@ -933,14 +941,24 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     // The team row lock above serializes all writers for the team. Null-safe
     // SQL comparisons also match absent optional measurements. Neither a
     // replay nor a late result may append duplicate history/audit.
-    const [duplicate]=await tx.select({id:teamLocations.id}).from(teamLocations)
+    if(captureId!==null){
+      const [previous]=await tx.select({payloadHash:teamLocations.capturePayloadHash}).from(teamLocations)
+        .where(and(eq(teamLocations.teamId,fix.teamId),eq(teamLocations.userId,fix.userId),eq(teamLocations.captureId,captureId),eq(teamLocations.captureScopeOrgId,captureScopeOrgId))).limit(1).for("update");
+      if(previous){
+        if(previous.payloadHash!==capturePayloadHash)throw new TRPCError({code:"CONFLICT",message:"Identificador GPS já utilizado para outra captura."});
+        return;
+      }
+    } else {
+      // Legacy callers cannot supply a precise ID, so retain tuple deduplication.
+      const [duplicate]=await tx.select({id:teamLocations.id}).from(teamLocations)
       .where(and(eq(teamLocations.teamId,fix.teamId),eq(teamLocations.userId,fix.userId),
         eq(teamLocations.capturedAt,capturedAt),eq(teamLocations.latitude,fix.latitude),
         eq(teamLocations.longitude,fix.longitude),
         sql`${teamLocations.accuracyMeters} <=> ${fix.accuracyMeters}`,
         sql`${teamLocations.speedMetersPerSecond} <=> ${fix.speedMetersPerSecond}`,
         sql`${teamLocations.headingDegrees} <=> ${fix.headingDegrees}`)).limit(1).for("update");
-    if(duplicate)return;
+      if(duplicate)return;
+    }
     await tx.insert(teamLocations).values(fix);
     await tx.update(teams).set({lastLatitude:fix.latitude,lastLongitude:fix.longitude,lastLocationAt:capturedAt})
       .where(teamLocationAdvancePredicate(input.teamId,capturedAt));
