@@ -125,10 +125,13 @@ function runMobileJava(dir:string,port:number,certPath:string,input:unknown):Pro
 /** F181: exercise the actual pinned Java GPS client over TLS against
  * the native session's MySQL transaction. Synthetic identity only. */
 async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof actor>,
-  fix:{latitude:number;longitude:number;accuracyMeters:number;capturedAtMs:number},now:number){
+  fix:{latitude:number;longitude:number;accuracyMeters:number;capturedAtMs:number},now:number,
+  expectedSnapshot:Awaited<ReturnType<typeof readCandidateFieldSnapshot>>){
+
   isolatedUrl();
   const dir=mkdtempSync(join(tmpdir(),"axe-gps-tls-"));
   const path="/api/mobile/v1/gps";
+  const snapshotPath="/api/mobile/v1/field-snapshot";
   try{
     const keyPath=join(dir,"key.pem"),certPath=join(dir,"cert.pem");
     execFileSync("openssl",["req","-x509","-newkey","rsa:2048","-nodes","-days","1",
@@ -139,6 +142,23 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
     const server=createServer({key:readFileSync(keyPath),cert,minVersion:"TLSv1.2"},async(req,res)=>{
       let body:Uint8Array|undefined;
       try{
+        if(req.url===snapshotPath){
+          if(req.method!=="GET"||req.headers["transfer-encoding"]!==undefined||
+            (req.headers["content-length"]!==undefined&&req.headers["content-length"]!=="0")||
+            req.headers["content-encoding"]!==undefined||req.headersDistinct.authorization?.length!==1)
+            throw Error("Snapshot request denied");
+          const auth=req.headers.authorization;
+          if(typeof auth!=="string"||auth.length!==50||!auth.startsWith("Bearer "))throw Error("Snapshot request denied");
+          const snapshot=await readAuthenticatedLabFieldSnapshot(auth.slice(7),principal.userId,
+            principal.organizationId,principal.deviceId,{store:createMySqlMobileSessionStore(),
+              resolve:async()=>principal,read:readCandidateFieldSnapshot,now:()=>now});
+          const response=JSON.stringify(snapshot);
+          const size=Buffer.byteLength(response);
+          if(size<=0||size>262144)throw Error("Snapshot too large");
+          res.writeHead(200,{"content-type":NATIVE_EXCHANGE_CONTENT_TYPE,"cache-control":"no-store",
+            "content-length":size,"connection":"close"});
+          res.end(response);return;
+        }
         if(req.url!==path||req.method!=="POST"||
           req.headers["content-type"]!==NATIVE_EXCHANGE_CONTENT_TYPE||
           req.headers["content-encoding"]!==undefined||
@@ -177,6 +197,22 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
           resolve(Buffer.concat(chunks).toString("ascii"));});
         child.stdin.end([credential,fix.latitude,fix.longitude,fix.accuracyMeters,fix.capturedAtMs].join("\n"));
       });
+      const readSnapshot=(credential:string)=>new Promise<string>((resolve,reject)=>{
+        const child=spawn("java",["-cp",dir,"com.axesistemas.axedespacho.AxeNativeSnapshotLabClient",
+          "https://127.0.0.1:"+addr.port+snapshotPath,certPath],{stdio:["pipe","pipe","ignore"]});
+        const timer=setTimeout(()=>{child.kill("SIGKILL");reject(Error("Snapshot Java lab timeout"));},30_000);
+        const chunks:Buffer[]=[];let size=0;
+        child.stdout.on("data",(chunk:Buffer)=>{size+=chunk.length;if(size>64){child.kill("SIGKILL");reject(Error("Snapshot digest too large"));}else chunks.push(chunk);});
+        child.stdin.on("error",()=>{child.kill("SIGKILL");reject(Error("Snapshot input failed"));});
+        child.on("error",()=>{clearTimeout(timer);reject(Error("Snapshot Java process failed"));});
+        child.on("close",code=>{clearTimeout(timer);if(code!==0){reject(Error("Snapshot Java request denied"));return;}
+          resolve(Buffer.concat(chunks).toString("ascii"));});
+        child.stdin.end(credential);
+      });
+      await assert.rejects(readSnapshot("A".repeat(43)));
+      const expectedDigest=createHash("sha256").update(JSON.stringify(expectedSnapshot),"utf8").digest("hex");
+      assert.equal(await readSnapshot(handle),expectedDigest);
+      console.log("PASS: pinned Mobile Java authenticated snapshot over TLS, exact MySQL response",MOBILE_JAVA_SOURCE_COMMIT);
       await assert.rejects(call("A".repeat(43)));
       assert.equal(await call(handle),"PASS");
       await assert.rejects(call(handle));
@@ -345,7 +381,7 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       assert.deepEqual(authenticated,snapshot);
       phase="native-gps-write";
       const fix={latitude:-27.6,longitude:-48.6,accuracyMeters:12,capturedAtMs:now+2};
-      await gpsOverIsolatedHttps(session.handle,fixturePrincipal,fix,now+2);
+      await gpsOverIsolatedHttps(session.handle,fixturePrincipal,fix,now+2,authenticated);
       await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,fix,now+3));
       await assert.rejects(recordNativeLabPosition(session.handle,{...fixturePrincipal,organizationId:orgs[1]},
         {...fix,capturedAtMs:now+3},now+3));
