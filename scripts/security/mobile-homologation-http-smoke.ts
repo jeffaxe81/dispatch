@@ -139,6 +139,9 @@ async function main(){
     assert.equal(await gps({...capture,latitude:-27.5}),409);
     assert.equal(await gps({...capture,captureId:randomUUID()},s,organizationId+1000000),403);
     assert.equal(await gps({...capture,captureId:randomUUID()},s,organizationId,null),401);
+    // Authorization must precede idempotency lookup, including for known capture IDs.
+    assert.equal(await gps(capture,s2,organizationId+1000000),403);
+    assert.equal(await gps(capture,s2,organizationId,null),401);
     const points=await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId));
     const audits=await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
       eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
@@ -146,7 +149,13 @@ async function main(){
     const logout=await fetch(base(s)+"/lab/logout",{method:"POST",headers:{cookie:COOKIE_NAME+"="+agent,origin:base(s)}});
     assert.equal(logout.status,200);await logout.text();
     assert.equal(await gps({...capture,captureId:randomUUID()},s2),401);
-    console.log("PASS: real HTTP tRPC GPS duplicate, conflict, tenant denial and durable logout");
+    const deniedReplays=await Promise.all(Array.from({length:8},(_,i)=>gps(capture,i%2?s:s2)));
+    assert.deepEqual(deniedReplays,Array(8).fill(401));
+    const pointsAfterLogout=await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId));
+    const auditsAfterLogout=await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
+      eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
+    assert.equal(pointsAfterLogout.length,1);assert.equal(auditsAfterLogout.length,1);
+    console.log("PASS: real HTTP tRPC GPS duplicate, conflict, tenant denial and durable logout with denied known-ID replays");
     assert.equal((await post("/session/challenge",{handle,publicKeySpki})).status,403);
     assert.equal((await post("/authorize",auth,agent)).status,403);
     // Dedicated router: exact admission boundary without consuming the auth fixture budget.
