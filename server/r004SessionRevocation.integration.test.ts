@@ -685,9 +685,17 @@ async function pwaCase() {
     // still be denied. No production credentials or raw tokens are logged.
     const expiredAt = Math.floor(Date.now() / 1000) - 60;
     const expiredJti = randomBytes(32).toString("hex");
-    await registerLocalAuthSession({
-      userId: agent.id, jti: expiredJti, expiresAt: new Date(expiredAt * 1000),
-    }, passwordHash);
+    const expiredIdentity={userId:agent.id,jti:expiredJti,expiresAt:new Date(expiredAt*1000)};
+    // Production registration must reject an already expired credential.
+    await expect(registerLocalAuthSession(expiredIdentity,passwordHash)).rejects.toThrow("Sessão expirada");
+    const expiredHash=hashLocalSessionId(expiredJti);
+    expect(await db.select().from(localAuthSessions).where(eq(localAuthSessions.sessionHash,expiredHash))).toHaveLength(0);
+    // Simulate a token issued in the past that has since expired; only the
+    // isolated test fixture may seed this historical registry row directly.
+    await db.insert(localAuthSessions).values({
+      sessionHash:expiredHash,userId:agent.id,expiresAt:expiredIdentity.expiresAt,
+      createdAt:new Date((expiredAt-60)*1000),
+    });
     const expiredJwt = await new SignJWT({ userId: agent.id, kind: "local" })
       .setProtectedHeader({ alg: "HS256", typ: "JWT" })
       .setIssuer("axe-dispatch-local").setAudience("axe-dispatch")
