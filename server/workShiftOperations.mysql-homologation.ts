@@ -41,7 +41,7 @@ async function state(id:number){
 async function invoke(token:string,tenantId:number,procedure:string,input:unknown){
   const headers={cookie:COOKIE_NAME+"="+token,"x-organization-id":String(tenantId),"content-type":"application/json"};
   const req=new Request("http://127.0.0.1/api/trpc/workShiftOperations."+procedure,{method:"POST",headers,body:JSON.stringify(superjson.serialize(input))});
-  const request={headers} as TrpcContext["req"];
+  const request={headers} as unknown as TrpcContext["req"];
   const response=await fetchRequestHandler({
     router:root,endpoint:"/api/trpc",req,
     createContext:async()=>({user:await authenticateLocalRequest(request),req:request,res:{} as TrpcContext["res"]}),
@@ -121,13 +121,14 @@ describe("MySQL 8.4 work shift operations / real HTTP, RBAC, isolation, replay a
   });
   it("rolls back the pending version and state if the real history insert fails",async()=>{
     const id=await createPending();
-    await observer.query("CREATE TRIGGER ws_ci_reject_history BEFORE INSERT ON work_shift_pending_history FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'synthetic history failure'");
+    // A disposable-schema CHECK rejects only this fixture's history snapshot, without elevated privileges.
+    await observer.query("ALTER TABLE work_shift_pending_history ADD CONSTRAINT ws_ci_reject_history CHECK (CAST(JSON_UNQUOTE(JSON_EXTRACT(before_data, '$.id')) AS UNSIGNED) <> "+id+")");
     try{
       const result=await claim(tokenA,orgA,teamA,id);
       expect(result.status).toBe(500);
       const current=await state(id);
       expect(current.row).toMatchObject({status:"open",version:1});expect(current.history).toHaveLength(0);
-    }finally{await observer.query("DROP TRIGGER IF EXISTS ws_ci_reject_history");}
+    }finally{await observer.query("ALTER TABLE work_shift_pending_history DROP CHECK ws_ci_reject_history");}
     expect((await claim(tokenA,orgA,teamA,id)).status).toBe(200);
     expect((await state(id)).history).toHaveLength(1);
   });
