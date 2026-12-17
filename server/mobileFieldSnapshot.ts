@@ -17,7 +17,7 @@ const active=sql`CASE WHEN ${incidents.status} IN ('aceita','em_atendimento','pa
 function positive(value:number){return Number.isSafeInteger(value)&&value>0;}
 function deny():never{throw Error("Consulta de ocorrências móvel não autorizada.");}
 
-export async function readCandidateFieldSnapshot(binding:NativeSessionBinding){
+export async function readCandidateFieldSnapshot(binding:Pick<NativeSessionBinding,"userId"|"teamId"|"organizationId">){
   if(!positive(binding.userId)||!positive(binding.teamId)||!positive(binding.organizationId))deny();
   const db=await getDb();if(!db)deny();
   // Scope and current active account/team/organization enforced in the data
