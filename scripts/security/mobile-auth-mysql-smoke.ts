@@ -165,9 +165,10 @@ async function main():Promise<void> {
     orgId=org.insertId;
     const [team]=await observer.execute<ResultSetHeader>("INSERT INTO teams(code,name,agency,organization_id) VALUES (?,?,?,?)",[fixture,fixture,"CI",orgId]);
     teamId=team.insertId;
-    const [user]=await observer.execute<ResultSetHeader>("INSERT INTO users(openId,operationalRole,teamId) VALUES (?,?,?)",[fixture,"agente",teamId]);
+    const [user]=await observer.execute<ResultSetHeader>("INSERT INTO users(openId,operational_role,teamId) VALUES (?,?,?)",[fixture,"agente",teamId]);
     userId=user.insertId;
     const scope={userId,organizationId:orgId,teamId};
+    console.log("PASS: persisted synthetic agent, team and organization fixture");
     const bound=actor(boundDevice,scope);
     const proof=(operation:"pkce-exchange"|"session-rotate",credential:string,challenge:string)=>
       ({publicKeySpki,signature:sign("sha256",mobileDeviceProofMessage(operation,credential,bound,challenge),pair.privateKey).toString("base64url")});
@@ -482,7 +483,10 @@ void main().then(
   ()=>{process.stdout.write("Mobile auth MySQL smoke completed.\\n",()=>process.exit(0));},
   error=>{
     // Never include grant codes, session handles or raw device IDs in logs.
+    const detail=error as {code?:unknown;cause?:{code?:unknown}}|undefined;
+    const code=detail?.code??detail?.cause?.code;
+    const safeCode=typeof code==="string"&&/^[A-Z0-9_]{1,64}$/.test(code)?` (${code})`:"";
     process.stderr.write("Mobile auth CI MySQL smoke failed: "+
-      (error instanceof Error?error.name:"UnknownError")+"\\n",()=>process.exit(1));
+      (error instanceof Error?error.name:"UnknownError")+safeCode+"\\n",()=>process.exit(1));
   },
 );
