@@ -6,6 +6,12 @@
  * It refuses all non-local, non-isolated, non-test databases.
  */
 import assert from "node:assert/strict";
+import {createServer,request as httpsRequest} from "node:https";
+import {execFileSync} from "node:child_process";
+import {mkdtempSync,readFileSync,rmSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {runNativeExchangeStreamLab,NATIVE_EXCHANGE_PATH,NATIVE_EXCHANGE_CONTENT_TYPE} from "../../server/mobileExchangeWire";
 import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
 import { readCandidateFieldSnapshot } from "../../server/mobileFieldSnapshot";
@@ -72,6 +78,78 @@ function actor(deviceId:string) {
   };
 }
 const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
+
+/** Loopback-only CI HTTPS server, ephemeral key, trusted synthetic principal
+ * and actual MySQL atomic exchange. Never imported by the application. */
+async function exchangeOverIsolatedHttps(input:unknown,principal:ReturnType<typeof actor>,now:number){
+  isolatedUrl();
+  const dir=mkdtempSync(join(tmpdir(),"axe-mobile-tls-"));
+  try{
+    const keyPath=join(dir,"key.pem"),certPath=join(dir,"cert.pem");
+    execFileSync("openssl",["req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+      "-subj","/CN=localhost","-addext","subjectAltName=IP:127.0.0.1",
+      "-keyout",keyPath,"-out",certPath],{stdio:"ignore",timeout:20_000});
+    const cert=readFileSync(certPath);
+    const server=createServer({key:readFileSync(keyPath),cert,minVersion:"TLSv1.2"},async(req,res)=>{
+      const reject=()=>{res.writeHead(400,{"cache-control":"no-store","connection":"close"});res.end();};
+      try{
+        if(req.url!==NATIVE_EXCHANGE_PATH||req.headers["content-encoding"]!==undefined){reject();return;}
+        const result=await runNativeExchangeStreamLab({
+          method:req.method??"",contentType:req.headers["content-type"]??"",
+          contentLength:req.headers["content-length"],chunks:req,
+        },async()=>principal,now);
+        res.writeHead(result.status,{...result.headers,"content-length":Buffer.byteLength(result.body),"connection":"close"});
+        res.end(result.body);
+      }catch{if(!res.headersSent)reject();else res.destroy();}
+    });
+    server.requestTimeout=10_000;
+    server.headersTimeout=5_000;
+    server.setTimeout(10_000,socket=>socket.destroy());
+    try{
+      await new Promise<void>((resolve,reject)=>{
+        server.once("error",reject);server.listen(0,"127.0.0.1",()=>resolve());
+      });
+      const addr=server.address();
+      assert.ok(addr&&typeof addr!=="string"&&addr.address==="127.0.0.1");
+      const call=(body:string,trust:boolean)=>new Promise<{status:number;body:string}>((resolve,reject)=>{
+        const request=httpsRequest({hostname:"127.0.0.1",port:addr.port,path:NATIVE_EXCHANGE_PATH,
+          method:"POST",ca:trust?cert:undefined,rejectUnauthorized:true,agent:false,
+          headers:{"content-type":NATIVE_EXCHANGE_CONTENT_TYPE,"content-length":Buffer.byteLength(body)}},res=>{
+          const chunks:Buffer[]=[];
+          let size=0;
+          res.on("data",(chunk:Buffer)=>{size+=chunk.length;if(size>4096){res.destroy();reject(Error("Oversized response"));}else chunks.push(chunk);});
+          res.on("error",reject);
+          res.on("end",()=>{
+            if(res.statusCode===200){
+              if(res.headers["cache-control"]!=="no-store"||res.headers["content-type"]!==NATIVE_EXCHANGE_CONTENT_TYPE){
+                reject(Error("Invalid response headers"));return;
+              }
+            }
+            resolve({status:res.statusCode??0,body:Buffer.concat(chunks).toString("utf8")});
+          });
+        });
+        request.on("error",reject);
+        request.setTimeout(10_000,()=>request.destroy(Error("HTTPS test timeout")));
+        request.end(body);
+      });
+      const wire=JSON.stringify(input);
+      await assert.rejects(call(wire,false));
+      assert.equal((await call("{}",true)).status,400);
+      const results=await Promise.all(Array.from({length:12},()=>call(wire,true)));
+      assert.equal(results.filter(x=>x.status===200).length,1);
+      assert.equal(results.filter(x=>x.status===400).length,11);
+      const accepted=results.find(x=>x.status===200);
+      assert.ok(accepted);
+      const session=JSON.parse(accepted.body) as {handle:string;expiresAtMs:number};
+      assert.equal(session.expiresAtMs,now+900_000);
+      assert.match(session.handle,/^[A-Za-z0-9_-]{43}$/);
+      return session;
+    }finally{
+      await new Promise<void>(resolve=>server.close(()=>resolve()));
+    }
+  }finally{rmSync(dir,{recursive:true,force:true});}
+}
+
 
 async function assertMigration(conn:Connection) {
   for(const [table,requiredIndexes] of [
@@ -294,13 +372,8 @@ async function main():Promise<void> {
     const exchangeProof=await issueDeviceProofChallenge(proofs,exchangeScope,now+384);
     const exchangeInput={...credentials(exchangeGrant.code),nonce:exchangeProof.nonce,
       signature:sign("sha256",deviceProofMessage(exchangeProof),key.privateKey).toString("base64url")};
-    const exchanges=await Promise.allSettled(Array.from({length:12},()=>
-      issueAtomicProofBoundLabSession(exchangeInput,first,now+385)));
-    assert.equal(exchanges.filter(x=>x.status==="fulfilled").length,1);
-    assert.equal(exchanges.filter(x=>x.status==="rejected").length,11);
-    const result=exchanges.find(x=>x.status==="fulfilled");
-    assert.ok(result && result.status==="fulfilled");
-    await verifyMobileSession(sessionStore,result.value.handle,first,now+386);
+    const result=await exchangeOverIsolatedHttps(exchangeInput,first,now+385);
+    await verifyMobileSession(sessionStore,result.handle,first,now+386);
     const failedGrant=await issueMobileAuthorizationCode(codeStore,request,config,first,now+387);
     const failedScope={...scope,codeHash:deviceProofCodeHash(failedGrant.code)};
     const failedProof=await issueDeviceProofChallenge(proofs,failedScope,now+388);
