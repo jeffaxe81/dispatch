@@ -273,7 +273,22 @@ async function lockMutationPermission(tx:MutationTx,actor:IncidentWriteActor,per
 async function assertMutationTarget(tx:MutationTx,scope:LockedMutationPermissionScope|undefined,
   team:MutationTeam|undefined,tenantId:number|undefined,session:LocalSessionIdentity,
 ){
-  if(scope?.usesDynamicRoles&&team?.organizationalUnitId!=null){
+  // Read the organization through this transaction, never from the
+  // router's previous tenant selection. The team row is already locked.
+  // Internal legacy calls without an explicit scope still validate a
+  // concrete organization when the target team has one.
+  const organizationId=tenantId??team?.organizationId??undefined;
+  if(organizationId!==undefined){
+    if(team&&team.organizationId!==organizationId)
+      throw new TRPCError({code:"FORBIDDEN",message:"Equipe fora da empresa autorizada."});
+    const [organization]=await tx.select({active:organizations.active})
+      .from(organizations).where(eq(organizations.id,organizationId)).limit(1).for("share");
+    if(!organization?.active)
+      throw new TRPCError({code:"FORBIDDEN",message:"Organização operacional inativa ou indisponível."});
+  }
+  // Organizational integrity applies to legacy and managed permissions:
+  // an inactive unit is not reactivated by a global/legacy role.
+  if(team?.organizationalUnitId!=null){
     const [unit]=await tx.select({active:organizationalUnits.active,organizationId:organizationalUnits.organizationId})
       .from(organizationalUnits).where(eq(organizationalUnits.id,team.organizationalUnitId)).limit(1).for("share");
     if(!unit?.active||unit.organizationId!==team.organizationId)
@@ -285,7 +300,7 @@ async function assertMutationTarget(tx:MutationTx,scope:LockedMutationPermission
     throw new TRPCError({code:"UNAUTHORIZED",message:"Sessão expirada. Entre novamente."});
   if(scope){
     const {assertLockedMutationTarget}=await import("./accessControl");
-    assertLockedMutationTarget(scope,team,tenantId);
+    assertLockedMutationTarget(scope,team,organizationId);
   }
 }
 
@@ -1036,6 +1051,8 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
       const [previous]=await tx.select({payloadHash:teamLocations.capturePayloadHash}).from(teamLocations)
         .where(and(eq(teamLocations.teamId,fix.teamId),eq(teamLocations.userId,fix.userId),eq(teamLocations.captureId,captureId),eq(teamLocations.captureScopeOrgId,captureScopeOrgId))).limit(1).for("update");
       if(previous){
+        await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+        assertRecentTeamLocation(input.capturedAt);
         if(previous.payloadHash!==capturePayloadHash)throw new TRPCError({code:"CONFLICT",message:"Identificador GPS já utilizado para outra captura."});
         return;
       }
@@ -1048,8 +1065,15 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
         sql`${teamLocations.accuracyMeters} <=> ${fix.accuracyMeters}`,
         sql`${teamLocations.speedMetersPerSecond} <=> ${fix.speedMetersPerSecond}`,
         sql`${teamLocations.headingDegrees} <=> ${fix.headingDegrees}`)).limit(1).for("update");
-      if(duplicate)return;
+      if(duplicate){
+        await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+        assertRecentTeamLocation(input.capturedAt);
+        return;
+      }
     }
+    // Even a duplicate lookup can wait behind a database lock.
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    assertRecentTeamLocation(input.capturedAt);
     await tx.insert(teamLocations).values(fix);
     await tx.update(teams).set({lastLatitude:fix.latitude,lastLongitude:fix.longitude,lastLocationAt:capturedAt})
       .where(teamLocationAdvancePredicate(input.teamId,capturedAt));

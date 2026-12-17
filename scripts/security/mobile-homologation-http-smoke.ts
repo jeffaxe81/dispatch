@@ -262,6 +262,33 @@ async function main(){
     });
     assert.equal(await withheld,"FORBIDDEN");
     await db.update(userRoleAssignments).set({active:true,activeUserId:userId}).where(eq(userRoleAssignments.id,managed.insertId));
+    // Organization status is a live write boundary, not just a tenant-picker
+    // filter. Hold the organization row across a concurrent write and ensure
+    // the known capture cannot succeed after the administrative commit.
+    let orgWithdrawal:Promise<string>|undefined;
+    await db.transaction(async tx=>{
+      await tx.update(organizations).set({active:false}).where(eq(organizations.id,organizationId));
+      let settled=false;
+      orgWithdrawal=recordTeamLocation(liveGps).then(()=>{settled=true;return "accepted";},
+        (error:unknown)=>{settled=true;return (error as {code?:string}).code??"unknown";});
+      await new Promise(resolve=>setTimeout(resolve,100));
+      assert.equal(settled,false,"GPS waits for the live organization status");
+    });
+    try{
+      assert.equal(await orgWithdrawal,"FORBIDDEN");
+      await assert.rejects(recordTeamLocation({...liveGps,captureId:randomUUID()}),{code:"FORBIDDEN"});
+      await assert.rejects(transitionIncident(pause),{code:"FORBIDDEN"});
+      await assert.rejects(respondToAssignment(responseInput),{code:"FORBIDDEN"});
+      assert.equal(await gps(capture,s2),403);
+    }finally{await db.update(organizations).set({active:true}).where(eq(organizations.id,organizationId));}
+    await db.update(organizationalUnits).set({active:false}).where(eq(organizationalUnits.id,unitA.insertId));
+    try{
+      await assert.rejects(recordTeamLocation(liveGps),{code:"FORBIDDEN"});
+      await assert.rejects(transitionIncident(pause),{code:"FORBIDDEN"});
+      await assert.rejects(respondToAssignment(responseInput),{code:"FORBIDDEN"});
+    }finally{await db.update(organizationalUnits).set({active:true}).where(eq(organizationalUnits.id,unitA.insertId));}
+    assert.equal(await gps(capture,s2),200);
+    console.log("PASS: locked organization withdrawal and inactive unit deny new and replayed operational mutations");
     // A unit-scoped current permission must still work over actual HTTP.
     assert.equal(await gps(capture,s2),200);
     assert.equal((await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId))).length,1);
