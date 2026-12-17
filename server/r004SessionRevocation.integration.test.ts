@@ -11,7 +11,7 @@ import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { and, eq } from "drizzle-orm";
-import { accessPermissions, accessRoles, auditLogs, incidents, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
+import { accessPermissions, accessRoles, auditLogs, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
@@ -20,7 +20,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant } from "./tenantOperational";
-import { assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, setDbForTesting } from "./dbLegacy";
+import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -700,6 +700,53 @@ async function pwaCase() {
     expect((await centralRequest(b, "incidents.list", { ...authorized, input: list })).status).toBe(200);
     expect((await centralRequest(b, "incidents.list", { ...foreign, input: list })).status).toBe(403);
     expect((await centralRequest(b, "tenant.selection", { cookie, tenant: "0" })).status).toBe(400);
+
+    // Central/Mobile CAS regression through the two real HTTP processes.
+    // The synthetic fixture prepares dispatches only in the dedicated schema.
+    const dispatchSession=identity(agent.id);
+    await registerLocalAuthSession(dispatchSession,passwordHash);
+    const occurrence=await createIncidentForTenant(orgA.id,{
+      actorUserId:agent.id,session:dispatchSession,
+      category:"Synthetic redispatch CAS",priority:"media",origin:"central",
+      description:"Synthetic dispatch fixture",address:"Synthetic address",
+      latitude:-27,longitude:-48,
+    });
+    const assign={incidentId:occurrence.id,teamId:team.id,actorUserId:agent.id,session:dispatchSession};
+    const firstDispatch=await assignTeamToIncident(assign);
+    const respond=(node:Probe,revision:number,accepted:boolean)=>centralRequest(node,"incidents.respondToAssignment",{
+      ...authorized,mutation:true,input:{incidentId:occurrence.id,accepted,expectedStatusRevision:revision},
+    });
+    expect((await respond(a,firstDispatch.statusRevision,false)).status).toBe(200);
+    const secondDispatch=await assignTeamToIncident(assign);
+    expect(secondDispatch.status).toBe("despachada");
+    expect(secondDispatch.statusRevision).toBe(firstDispatch.statusRevision+2);
+    // MySQL TIMESTAMP has second-level resolution: force an exact tie so
+    // the newest assignment must be determined by the monotonic ID.
+    await db.update(incidentAssignments).set({createdAt:new Date("2026-01-01T00:00:00Z")})
+      .where(eq(incidentAssignments.incidentId,occurrence.id));
+    expect((await respond(b,firstDispatch.statusRevision,true)).status).toBe(409);
+    const [stillPending]=await db.select().from(incidents).where(eq(incidents.id,occurrence.id));
+    expect(stillPending).toMatchObject({status:"despachada",statusRevision:secondDispatch.statusRevision});
+    expect((await centralRequest(b,"incidents.respondToAssignment",{
+      ...foreign,mutation:true,input:{incidentId:occurrence.id,accepted:true,expectedStatusRevision:secondDispatch.statusRevision},
+    })).status).toBe(403);
+    const competing=await Promise.all([
+      respond(a,secondDispatch.statusRevision,true),
+      respond(b,secondDispatch.statusRevision,true),
+    ]);
+    expect(competing.map(result=>result.status).sort((x,y)=>x-y)).toEqual([200,409]);
+    const [accepted]=await db.select().from(incidents).where(eq(incidents.id,occurrence.id));
+    expect(accepted).toMatchObject({status:"aceita",statusRevision:secondDispatch.statusRevision+1,assignedTeamId:team.id});
+    const dispatchHistory=await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,occurrence.id));
+    expect(dispatchHistory.sort((x,y)=>x.id-y.id).map(row=>row.status)).toEqual(["recusada","aceita"]);
+    const acceptanceEvents=await db.select().from(incidentEvents).where(and(
+      eq(incidentEvents.incidentId,occurrence.id),eq(incidentEvents.eventType,"dispatch_accepted"),
+    ));
+    expect(acceptanceEvents).toHaveLength(1);
+    const acceptanceAudits=await db.select().from(auditLogs).where(and(
+      eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,occurrence.id),eq(auditLogs.action,"assignment_accepted"),
+    ));
+    expect(acceptanceAudits).toHaveLength(1);
 
     const gps = { teamId: team.id, latitude: -27.0, longitude: -48.0, accuracyMeters: 10, capturedAt: new Date() };
     expect((await centralRequest(b, "teams.recordLocation", {

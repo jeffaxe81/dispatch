@@ -93,3 +93,31 @@ describe("F04 — estados persistidos inválidos", () => {
     }
   });
 });
+
+describe("dispatch response CAS and deterministic redispatch selection", () => {
+  it("checks the revision under the incident lock, before reading or writing an assignment", () => {
+    const source=fs.readFileSync(path.resolve(import.meta.dirname,"dbLegacy.ts"),"utf8");
+    const start=source.indexOf("export async function respondToAssignment(");
+    const end=source.indexOf("export function teamLocationAdvancePredicate",start);
+    const response=source.slice(start,end);
+    const incidentLock=response.indexOf('from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update")');
+    const cas=response.indexOf("assertExpectedIncidentStatusRevision(before.statusRevision, input.expectedStatusRevision)");
+    const assignmentRead=response.indexOf("from(incidentAssignments)");
+    expect(incidentLock).toBeGreaterThan(-1);
+    expect(cas).toBeGreaterThan(incidentLock);
+    expect(assignmentRead).toBeGreaterThan(cas);
+    expect(response.indexOf("tx.update(incidentAssignments)")).toBeGreaterThan(assignmentRead);
+    expect(response).toContain("orderBy(desc(incidentAssignments.createdAt), desc(incidentAssignments.id))");
+  });
+  it("accepts expectedStatusRevision in both API routers and sends it in the web agent", () => {
+    for(const name of ["routers.ts","tenantAwareAppRouter.ts"]){
+      const src=fs.readFileSync(path.resolve(import.meta.dirname,name),"utf8");
+      const response=src.slice(src.indexOf("respondToAssignment: operationalProcedure"),src.indexOf("evidence: router",src.indexOf("respondToAssignment: operationalProcedure")));
+      expect(response).toContain("expectedStatusRevision: z.number().int().positive().optional()");
+      expect(response).toContain("return respondToAssignment({ ...input");
+    }
+    const agent=fs.readFileSync(path.resolve(import.meta.dirname,"../client/src/pages/AgentPage.tsx"),"utf8");
+    expect(agent).toContain("accepted: true, expectedStatusRevision: incident.statusRevision");
+    expect(agent).toContain("accepted: false, expectedStatusRevision: incident.statusRevision");
+  });
+});

@@ -28,6 +28,33 @@ on:
       - 'vitest.integration.global-setup.ts'
       - 'drizzle/**'
       - '.github/workflows/r004-mysql-homologation.yml'
+  push:
+    branches: ["integration/master-30-frentes"]
+    paths:
+      - 'server/r004SessionRevocation.integration.test.ts'
+      - 'server/dbLegacy.ts'
+      - 'server/localAuthSessions.ts'
+      - 'server/localAuth.ts'
+      - 'server/test/r004HttpProbe.ts'
+      - 'server/_core/context.ts'
+      - 'server/_core/trpc.ts'
+      - 'server/db.ts'
+      - 'server/rootRouter.ts'
+      - 'server/routers.ts'
+      - 'server/typedTenantAwareAppRouter.ts'
+      - 'server/tenantAwareAppRouter.ts'
+      - 'server/tenantOperational.ts'
+      - 'server/accessControl.ts'
+      - 'server/accessPolicies.ts'
+      - 'server/_core/trpcCsrf.ts'
+      - 'server/_core/cookies.ts'
+      - 'shared/const.ts'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'vitest.integration.config.ts'
+      - 'vitest.integration.global-setup.ts'
+      - 'drizzle/**'
+      - '.github/workflows/r004-mysql-homologation.yml'
   workflow_dispatch: {}
 
 permissions:

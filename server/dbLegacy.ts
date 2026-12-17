@@ -805,7 +805,7 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
   });
 }
 
-export async function respondToAssignment(input: { incidentId: number; teamId: number; actorUserId: number; accepted: boolean; note?: string; session: LocalSessionIdentity }) {
+export async function respondToAssignment(input: { incidentId: number; teamId: number; actorUserId: number; accepted: boolean; note?: string; expectedStatusRevision?: number; session: LocalSessionIdentity }) {
   const db = await requireDb();
   return db.transaction(async tx => {
     // Guard the actual write boundary, not just the earlier tRPC read.
@@ -825,7 +825,11 @@ export async function respondToAssignment(input: { incidentId: number; teamId: n
     });
     const before = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update"))[0];
     if (!before) throw new Error("Ocorrência não encontrada.");
-    const assignment = (await tx.select().from(incidentAssignments).where(and(eq(incidentAssignments.incidentId, input.incidentId), eq(incidentAssignments.teamId, input.teamId))).orderBy(desc(incidentAssignments.createdAt)).limit(1).for("update"))[0];
+    // A refusal followed by a new dispatch to the same team can return to
+    // "despachada" (ABA). Check the observed revision under the incident lock
+    // before selecting or modifying the latest assignment.
+    assertExpectedIncidentStatusRevision(before.statusRevision, input.expectedStatusRevision);
+    const assignment = (await tx.select().from(incidentAssignments).where(and(eq(incidentAssignments.incidentId, input.incidentId), eq(incidentAssignments.teamId, input.teamId))).orderBy(desc(incidentAssignments.createdAt), desc(incidentAssignments.id)).limit(1).for("update"))[0];
     if (!assignment || assignment.status !== "pendente") throw new Error("Não há despacho pendente para esta equipe.");
     if (before.status !== "despachada" || before.assignedTeamId !== input.teamId) throw new Error("O despacho foi alterado. Atualize os dados da equipe.");
     const now = new Date();
