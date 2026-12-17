@@ -140,7 +140,7 @@ describe("Android native auth contract, disabled until secure backend integratio
     "https://intranet/mobile/oauth/callback",
     "https://app.axe.example/mobile/oauth/callback?",
   ])("rejects noncanonical configured redirect: %s", redirectUri => {
-    expect(() => validateMobileAuthorizationRequest(request, {
+    expect(() => validateMobileAuthorizationRequest({ ...request, redirectUri: new URL(redirectUri).href }, {
       ...config, redirectUri,
     })).toThrow();
   });
@@ -169,6 +169,12 @@ describe("Android native auth contract, disabled until secure backend integratio
     ["code=", "code=\t"],
   ])("rejects ambiguous raw query spelling %s -> %s", (from, to) => {
     expect(() => validateMobileCallback(callback().replace(from, to), {
+      redirectUri: config.redirectUri, state, issuer: config.issuer,
+    })).toThrow();
+  });
+
+  it.each(["%0A", "%0D", "%00", "%09"])("rejects decoded trailing control %s", suffix => {
+    expect(() => validateMobileCallback(callback().replace("code=" + code, "code=" + code + suffix), {
       redirectUri: config.redirectUri, state, issuer: config.issuer,
     })).toThrow();
   });
