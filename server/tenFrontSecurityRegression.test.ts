@@ -12,13 +12,13 @@ describe("Frentes 04 e 05 — auditoria sem rastros desnecessários de localiza�
     const code=section(read("dbLegacy.ts"),
       "export async function recordTeamLocation(",
       "const evidenceFileTypes =");
-    expect(code).toContain("latitude: input.latitude.toFixed(7)");
-    expect(code).toContain("longitude: input.longitude.toFixed(7)");
+    expect(code).toMatch(/latitude\s*:\s*input\.latitude\.toFixed\(7\)/);
+    expect(code).toMatch(/longitude\s*:\s*input\.longitude\.toFixed\(7\)/);
+    expect(code).toContain("await tx.insert(teamLocations).values(fix)");
     expect(code).toContain("teamLocationAdvancePredicate(");
-    expect(code).toContain("locationStored: true");
-    expect(code).toContain("capturedAt: input.capturedAt.toISOString()");
-    expect(code).not.toContain("afterData: { latitude:");
-    expect(code).not.toContain("afterData: { longitude:");
+    const audit=code.slice(code.indexOf("await tx.insert(auditLogs)"));
+    expect(audit).toContain("afterData: { locationStored: true, capturedAt: capturedAt.toISOString() }");
+    expect(audit).not.toMatch(/latitude|longitude|accuracyMeters|speedMetersPerSecond|headingDegrees/);
   });
   it("mantém filtros salvos por usuário sem replicar nome livre no histórico",()=>{
     const code=section(read("dbLegacy.ts"),
