@@ -70,6 +70,13 @@ describe("Android device enrollment gates are closed by default",()=>{
   ])("rejects unsafe or malformed device identifiers before hashing: %s",value=>{
     expect(()=>hashMobileDeviceIdentifier(value)).toThrow(/inválido/);
   });
+  it("rejects trailing line terminators on identifiers and hashes",()=>{
+    for(const suffix of ["\n","\r","\u2028","\u2029"]){
+      expect(()=>hashMobileDeviceIdentifier(deviceId+suffix)).toThrow();
+      expect(()=>validateDeviceEnrollment({...registered,deviceHash:hash+suffix})).toThrow();
+      expect(()=>assertRegisteredMobileDevice(registered,{...scope,deviceHash:hash+suffix})).toThrow();
+    }
+  });
   it("does not permit reopening a previously revoked device by enrollment",()=>{
     expect(()=>validateDeviceEnrollment({...registered,revokedAtMs:at+200})).toThrow();
   });
