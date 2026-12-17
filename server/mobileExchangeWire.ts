@@ -47,3 +47,51 @@ export async function runNativeExchangeWireLab(
   return {status:200,headers:{"content-type":NATIVE_EXCHANGE_CONTENT_TYPE,"cache-control":"no-store","pragma":"no-cache"},
     body:encodeNativeExchangeResult(result,now)};
 }
+
+/** F121: bounded raw-body reader for an isolated HTTP adapter.
+ * No route registration, no identity taken from headers/body. The caller
+ * must own transport authentication, request timeouts and rate limiting.
+ */
+export async function readNativeExchangeBody(
+  chunks:AsyncIterable<Uint8Array>,contentLength:string|undefined,
+):Promise<Uint8Array>{
+  let expected:number|undefined;
+  if(contentLength!==undefined){
+    if(!/^[1-9][0-9]{0,3}$/.test(contentLength))deny();
+    expected=Number(contentLength);
+    if(expected>NATIVE_EXCHANGE_MAX_BYTES)deny();
+  }
+  const output=new Uint8Array(NATIVE_EXCHANGE_MAX_BYTES);
+  let size=0;
+  try{
+    for await(const chunk of chunks){
+      if(!(chunk instanceof Uint8Array)||chunk.length>NATIVE_EXCHANGE_MAX_BYTES-size||
+        (expected!==undefined&&chunk.length>expected-size))deny();
+      output.set(chunk,size);
+      size+=chunk.length;
+    }
+    if(size===0||(expected!==undefined&&size!==expected))deny();
+    return output.slice(0,size);
+  }catch{deny();}
+  finally{output.fill(0);}
+}
+
+/** Candidate streaming adapter; only trusted test/server code can provide
+ * the principal resolver. Still deliberately not mounted on a live server.
+ */
+export async function runNativeExchangeStreamLab(
+  request:{method:string;contentType:string;contentLength?:string;chunks:AsyncIterable<Uint8Array>},
+  resolvePrincipal:()=>Promise<NativeAccessRequest>,now:number,
+  exchange=issueAtomicProofBoundLabSession,
+):Promise<{status:200;headers:Record<string,string>;body:string}>{
+  if(request.method!=="POST"||request.contentType!==NATIVE_EXCHANGE_CONTENT_TYPE||
+    !Number.isSafeInteger(now)||now<=0)deny();
+  const body=await readNativeExchangeBody(request.chunks,request.contentLength);
+  try{
+    const input=decodeNativeExchangeWire(body);
+    const principal=await resolvePrincipal();
+    const result=await exchange(input,principal,now);
+    return {status:200,headers:{"content-type":NATIVE_EXCHANGE_CONTENT_TYPE,
+      "cache-control":"no-store","pragma":"no-cache"},body:encodeNativeExchangeResult(result,now)};
+  }finally{body.fill(0);}
+}
