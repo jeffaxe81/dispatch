@@ -157,6 +157,18 @@ async function main(){
     }finally{
       await db.update(users).set({active:true}).where(eq(users.id,userId));
     }
+    // The team itself can be withdrawn while the actor and its cookie remain active.
+    // Neither a known capture nor a fresh GPS write may succeed for an inactive team.
+    await db.update(teams).set({active:false}).where(eq(teams.id,teamId));
+    try{
+      const deniedTeam=await Promise.all([gps(capture,s),gps({...capture,captureId:randomUUID()},s2)]);
+      assert(deniedTeam.every(status=>status===401||status===403),"Inactive team must not receive a GPS acknowledgement");
+    }finally{
+      await db.update(teams).set({active:true}).where(eq(teams.id,teamId));
+    }
+    // Restoring the team permits the original authorized idempotent replay,
+    // without an additional history or audit record.
+    assert.equal(await gps(capture,s2),200);
     const points=await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId));
     const audits=await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
       eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
