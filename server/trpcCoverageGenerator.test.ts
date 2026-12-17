@@ -41,7 +41,8 @@ describe("inventário de contratos tRPC", () => {
       expect(coverage).toContain("`access.initializeOrganization`");
       expect(coverage).toContain("`access.installHomologationProfiles`");
       expect(coverage).toContain("`settings.evidenceRecovery`");
-      expect(coverage).toContain("| Procedimentos inventariados | 124 |");
+      expect(coverage).toContain("`settings.evidenceIntegrityReview`");
+      expect(coverage).toContain("| Procedimentos inventariados | 125 |");
       expect(coverage).toContain("D-010");
     } finally {
       fs.writeFileSync(coveragePath, originalCoverage);
