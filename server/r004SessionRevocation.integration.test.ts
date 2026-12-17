@@ -878,9 +878,19 @@ async function pwaCase() {
       actorUserId:agent.id,session:dispatchSession,category:"Synthetic dispatch race",priority:"media",origin:"central",
       description:"Synthetic dispatch rollback fixture",address:"Synthetic address",latitude:-27,longitude:-48,
     });
+    const makeVehicle=async(label:string,teamId:number,organizationId:number)=>{
+      const [vehicle]=await db.insert(vehicles).values({
+        prefix:"r004-"+label+"-"+suffix,licensePlate:label+suffix.slice(0,12),type:"Synthetic CI",teamId,
+      }).$returningId();
+      await db.insert(vehicleTenantScopes).values({vehicleId:vehicle.id,organizationId});
+      return vehicle.id;
+    };
+    const vehicleA=await makeVehicle("a",raceA.id,orgA.id);
+    const vehicleB=await makeVehicle("b",raceB.id,orgA.id);
+    const foreignVehicle=await makeVehicle("f",foreignTeam.id,orgB.id);
     const race=await createRaceIncident();
-    const sendAssign=(node:Probe,incidentId:number,teamId:number,expectedStatusRevision:number)=>centralRequest(node,"incidents.assign",{
-      cookie:adminCookie,tenant:String(orgA.id),mutation:true,input:{incidentId,teamId,expectedStatusRevision},
+    const sendAssign=(node:Probe,incidentId:number,teamId:number,expectedStatusRevision:number,vehicleId?:number)=>centralRequest(node,"incidents.assign",{
+      cookie:adminCookie,tenant:String(orgA.id),mutation:true,input:{incidentId,teamId,expectedStatusRevision,vehicleId},
     });
     expect((await sendAssign(a,race.id,foreignTeam.id,race.statusRevision)).status).toBe(403);
     // Also test the real write boundary independently of earlier router checks.
@@ -888,19 +898,26 @@ async function pwaCase() {
       incidentId:race.id,teamId:foreignTeam.id,actorUserId:agent.id,session:dispatchSession,
       expectedTenantId:orgA.id,expectedStatusRevision:race.statusRevision,
     })).rejects.toMatchObject({code:"FORBIDDEN"});
+    expect((await sendAssign(a,race.id,raceA.id,race.statusRevision,foreignVehicle)).status).toBe(403);
+    await expect(assignTeamToIncident({
+      incidentId:race.id,teamId:raceA.id,vehicleId:foreignVehicle,actorUserId:agent.id,session:dispatchSession,
+      expectedTenantId:orgA.id,expectedStatusRevision:race.statusRevision,
+    })).rejects.toMatchObject({code:"FORBIDDEN"});
     const raceResults=await Promise.all([
-      sendAssign(a,race.id,raceA.id,race.statusRevision),
-      sendAssign(b,race.id,raceB.id,race.statusRevision),
+      sendAssign(a,race.id,raceA.id,race.statusRevision,vehicleA),
+      sendAssign(b,race.id,raceB.id,race.statusRevision,vehicleB),
     ]);
     expect(raceResults.map(result=>result.status).sort((x,y)=>x-y)).toEqual([200,409]);
     const [winner]=await db.select().from(incidents).where(eq(incidents.id,race.id));
     expect(winner).toMatchObject({status:"despachada",statusRevision:race.statusRevision+1});
     const winningTeam=winner.assignedTeamId;
     expect([raceA.id,raceB.id]).toContain(winningTeam);
+    const winningVehicle=winningTeam===raceA.id?vehicleA:vehicleB;
+    expect(winner.assignedVehicleId).toBe(winningVehicle);
     const loser=winningTeam===raceA.id?raceB.id:raceA.id;
     expect((await sendAssign(b,race.id,loser,race.statusRevision)).status).toBe(409);
     expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,race.id)))
-      .toEqual([expect.objectContaining({teamId:winningTeam,status:"pendente"})]);
+      .toEqual([expect.objectContaining({teamId:winningTeam,vehicleId:winningVehicle,status:"pendente"})]);
     expect(await db.select().from(incidentEvents).where(and(
       eq(incidentEvents.incidentId,race.id),eq(incidentEvents.eventType,"team_dispatched"),
     ))).toHaveLength(1);
@@ -937,6 +954,52 @@ async function pwaCase() {
     expect((await sendAssign(b,rollback.id,loser,rollback.statusRevision)).status).toBe(200);
     expect((await sendAssign(a,rollback.id,loser,rollback.statusRevision)).status).toBe(409);
     expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,rollback.id))).toHaveLength(1);
+
+    // Concurrent distribution to two distinct fresh teams/vehicles must
+    // preserve both assignments, rather than conflate the queue entries.
+    const [route1]=await db.insert(teams).values({
+      code:"r004-d1-"+suffix,name:"Synthetic distribution 1",agency:"Test only",organizationId:orgA.id,
+    }).$returningId();
+    const [route2]=await db.insert(teams).values({
+      code:"r004-d2-"+suffix,name:"Synthetic distribution 2",agency:"Test only",organizationId:orgA.id,
+    }).$returningId();
+    const v1=await makeVehicle("d1",route1.id,orgA.id);
+    const v2=await makeVehicle("d2",route2.id,orgA.id);
+    const i1=await createRaceIncident(),i2=await createRaceIncident();
+    const distributed=await Promise.all([
+      sendAssign(a,i1.id,route1.id,i1.statusRevision,v1),
+      sendAssign(b,i2.id,route2.id,i2.statusRevision,v2),
+    ]);
+    expect(distributed.map(r=>r.status)).toEqual([200,200]);
+    for(const [incident,teamId,vehicleId] of [[i1,route1.id,v1],[i2,route2.id,v2]] as const){
+      const [row]=await db.select().from(incidents).where(eq(incidents.id,incident.id));
+      expect(row).toMatchObject({assignedTeamId:teamId,assignedVehicleId:vehicleId,status:"despachada",statusRevision:incident.statusRevision+1});
+      expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,incident.id)))
+        .toEqual([expect.objectContaining({teamId,vehicleId,status:"pendente"})]);
+      expect(await db.select().from(auditLogs).where(and(
+        eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,incident.id),eq(auditLogs.action,"team_assigned"),
+      ))).toHaveLength(1);
+    }
+
+    // An administrative status change wins the vehicle row lock before
+    // a concurrent dispatch reaches the actual write boundary.
+    const maintenanceIncident=await createRaceIncident();
+    const vehicleLock=await createConnection(settings());
+    try {
+      await vehicleLock.beginTransaction();
+      await vehicleLock.execute("UPDATE vehicles SET vehicle_status='manutencao' WHERE id=?",[v2]);
+      const pending=sendAssign(b,maintenanceIncident.id,route2.id,maintenanceIncident.statusRevision,v2);
+      const outcome=pending.then(r=>r.status,()=>0);
+      await new Promise(resolve=>setTimeout(resolve,100));
+      await vehicleLock.commit();
+      expect(await outcome).toBe(409);
+    } finally {
+      await vehicleLock.rollback().catch(()=>{});
+      await vehicleLock.end();
+    }
+    const [notAssigned]=await db.select().from(incidents).where(eq(incidents.id,maintenanceIncident.id));
+    expect(notAssigned).toMatchObject({assignedTeamId:null,assignedVehicleId:null,statusRevision:maintenanceIncident.statusRevision});
+    expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,maintenanceIncident.id))).toHaveLength(0);
 
     const allUsers = await centralRequest(b, "administration.users", { cookie: adminCookie });
     expect(allUsers.status).toBe(200);

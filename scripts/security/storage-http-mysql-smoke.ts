@@ -5,14 +5,14 @@
  */
 import assert from "node:assert/strict";
 import express from "express";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import mysql, { type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 import { isReservedIncidentEvidenceKey, storageGetSignedUrl } from "../../server/storage";
 import { registerStorageProxy } from "../../server/_core/storageProxy";
 import { COOKIE_NAME } from "../../shared/const";
 
-type Mode = "success" | "presign_503" | "put_503_after_store" | "revoke_during_put";
+type Mode = "success" | "presign_503" | "put_503_after_store" | "revoke_during_put" | "deactivate_team_during_put";
 const STORE_ORIGIN = "http://127.0.0.1:8765";
 const CI_KEY = "ci-synthetic-storage-only";
 
@@ -94,6 +94,10 @@ async function main() {
           chunks.push(part);
         }
         objects.set(key, { bytes: Buffer.concat(chunks), contentType: "application/pdf" });
+        if (mode === "deactivate_team_during_put") {
+          if (!teamId) throw new Error("Missing disposable team.");
+          await conn.execute("UPDATE teams SET active=FALSE WHERE id=?", [teamId]);
+        }
         if (mode === "revoke_during_put") {
           if (!userId) throw new Error("Missing disposable user.");
           await revokeAllLocalAuthSessions(userId);
@@ -245,6 +249,19 @@ async function main() {
     assert.ok(saved);
     assert.equal(saved.contentType, "application/pdf");
     assert.deepEqual(saved.bytes, Buffer.from(input.dataBase64, "base64"));
+    const digest=createHash("sha256").update(saved.bytes).digest("hex");
+    const [auditDigest]=await conn.execute<RowDataPacket[]>(
+      "SELECT JSON_UNQUOTE(JSON_EXTRACT(after_data,'$.contentSha256')) AS digest FROM audit_logs WHERE resource_type='incident_evidence' AND resource_id=? AND action='create'",
+      [successful.id],
+    );
+    const [eventDigest]=await conn.execute<RowDataPacket[]>(
+      "SELECT JSON_UNQUOTE(JSON_EXTRACT(metadata,'$.contentSha256')) AS digest FROM incident_events WHERE incident_id=? AND event_type='evidence_added'",
+      [incidentId],
+    );
+    assert.equal(auditDigest.length,1);
+    assert.equal(eventDigest.length,1);
+    assert.equal(auditDigest[0]?.digest,digest);
+    assert.equal(eventDigest[0]?.digest,digest);
     // Real HTTP GET round-trip via the existing production signing helper.
     // The signed URL stays inside this process, never in a tRPC response.
     const signedRead = await storageGetSignedUrl(String(afterSuccess[0].storage_key));
@@ -351,12 +368,28 @@ async function main() {
       "a remotely stored orphan must not bypass the DB evidence reference");
     await checkNoExtraEvidence(1);
 
+    // Disable the team DURING a real HTTP PUT, after durable reservation.
+    // The post-PUT transaction must refuse publishing even though the bytes exist.
+    mode = "deactivate_team_during_put";
+    await assert.rejects(addIncidentEvidence({...input,fileName:"http-team-disabled.pdf"}), /Equipe inativa/);
+    const afterTeamDisabled=await rows();
+    assert.equal(afterTeamDisabled.length,4);
+    const disabledUpload=afterTeamDisabled.find(row=>String(row.storage_key).endsWith("-http-team-disabled.pdf"));
+    assert.equal(disabledUpload?.state,"cleanup_required");
+    assert.ok(objects.has(String(disabledUpload?.storage_key)));
+    const beforeDisabledRequests=presignRequests;
+    await assert.rejects(addIncidentEvidence({...input,fileName:"http-team-replay.pdf"}), /Equipe inativa/);
+    assert.equal(presignRequests,beforeDisabledRequests);
+    assert.equal((await rows()).length,4);
+    await checkNoExtraEvidence(1);
+    await conn.execute("UPDATE teams SET active=TRUE WHERE id=?",[teamId]);
+
     mode = "revoke_during_put";
     await assert.rejects(
       addIncidentEvidence({ ...input, fileName: "http-revoked.pdf" }),
     );
     const afterRevoke = await rows();
-    assert.equal(afterRevoke.length, 4);
+    assert.equal(afterRevoke.length, 5);
     const revokedUpload = afterRevoke.find(row =>
       String(row.storage_key).endsWith("-http-revoked.pdf"));
     assert.equal(revokedUpload?.state, "cleanup_required");
@@ -369,7 +402,7 @@ async function main() {
     );
     assert.equal(presignRequests, presignBeforeRejected,
       "revoked JWT must be rejected before contacting provider");
-    assert.equal((await rows()).length, 4, "revoked request cannot create a new reservation");
+    assert.equal((await rows()).length, 5, "revoked request cannot create a new reservation");
     const signBeforeRevoked = readPresignRequests;
     const revokedProxy = await fetch(proxyPath(referenceKey), {
       headers: { cookie: sessionCookie }, redirect: "manual",
@@ -379,7 +412,7 @@ async function main() {
       "revoked JWT must not cause the storage proxy to sign a download URL");
 
     const recoveryRows = (await rows()).filter(row => row.state === "cleanup_required");
-    assert.equal(recoveryRows.length, 3);
+    assert.equal(recoveryRows.length, 4);
     // Synthetic rows exercise every filter without contacting the provider.
     const synthetic = [];
     for (const [state, minutesAgo] of [["reserved", 16], ["reserved", 1], ["committed", 1]] as const) {
@@ -395,8 +428,8 @@ async function main() {
     const providerCounts = [presignRequests, putRequests, readPresignRequests, readObjectRequests, deleteRequests];
     const report = await listEvidenceReconciliationCandidates({ page: 1, pageSize: 100 });
     const own = report.rows.filter(row => row.actorUserId === userId);
-    assert.equal(own.length, 5);
-    assert.equal(own.filter(row => row.reason === "cleanup_pending_review").length, 3);
+    assert.equal(own.length, 6);
+    assert.equal(own.filter(row => row.reason === "cleanup_pending_review").length, 4);
     assert.ok(own.some(row => row.attemptId === synthetic[0].attempt && row.reason === "stale_upload_reservation"));
     assert.ok(own.some(row => row.attemptId === synthetic[2].attempt && row.reason === "missing_evidence_reference"));
     assert.ok(!own.some(row => row.attemptId === synthetic[1].attempt));
@@ -425,8 +458,8 @@ async function main() {
     );
     assert.equal(Number(events[0]?.total), 1,
       "only successful HTTP PUT may publish the evidence event");
-    assert.equal(objects.size, 3,
-      "a failed presign must create no object; ambiguous and revoked PUTs remain local");
+    assert.equal(objects.size, 4,
+      "a failed presign must create no object; ambiguous, disabled-team and revoked PUTs remain local");
     const readOnlySnapshot = objects.size;
     const forbiddenDelete = await fetch(
       STORE_ORIGIN + "/ci-blob/" + encodeURIComponent(String(persistedOrphan!.storage_key)),
@@ -437,7 +470,7 @@ async function main() {
     assert.equal(objects.size, readOnlySnapshot, "deletion must not remove any CI objects");
     assert.ok(readPresignRequests >= 3);
     assert.ok(readObjectRequests >= 4);
-    console.log("PASS: loopback HTTP presign/PUT/GET, denied anonymous reads, missing objects, 503 before/after PUT, concurrent revocation, durable cleanup and no deletion.");
+    console.log("PASS: loopback HTTP presign/PUT/GET, SHA-256 in evidence event and audit, denied anonymous reads, missing objects, 503 before/after PUT, concurrent team deactivation/revocation, durable cleanup and no deletion.");
   } finally {
     if (proxyServer) await new Promise<void>(resolve => proxyServer!.close(() => resolve()));
     if (serverStarted) await new Promise<void>(resolve => server.close(() => resolve()));

@@ -1,7 +1,7 @@
 import { and, count, desc, eq, gte, inArray, isNotNull, isNull, like, lt, lte, ne, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { nanoid } from "nanoid";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   auditLogs,
   alrtIncomingEvents,
@@ -775,11 +775,18 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
     const team = (await tx.select().from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update"))[0];
     if (!team || (input.expectedTenantId !== undefined && team.organizationId !== input.expectedTenantId))
       throw new TRPCError({code:"FORBIDDEN",message:"Equipe fora da organização autorizada."});
-    if (input.vehicleId !== undefined && input.expectedTenantId !== undefined) {
-      const [vehicleScope] = await tx.select({organizationId:vehicleTenantScopes.organizationId})
-        .from(vehicleTenantScopes).where(eq(vehicleTenantScopes.vehicleId,input.vehicleId)).limit(1).for("update");
-      if (vehicleScope?.organizationId !== input.expectedTenantId)
-        throw new TRPCError({code:"FORBIDDEN",message:"Viatura fora da organização autorizada."});
+    if (input.vehicleId !== undefined) {
+      // Lock the actual vehicle before relying on its current availability.
+      const [vehicle] = await tx.select({active:vehicles.active,status:vehicles.status})
+        .from(vehicles).where(eq(vehicles.id,input.vehicleId)).limit(1).for("update");
+      if (input.expectedTenantId !== undefined) {
+        const [vehicleScope] = await tx.select({organizationId:vehicleTenantScopes.organizationId})
+          .from(vehicleTenantScopes).where(eq(vehicleTenantScopes.vehicleId,input.vehicleId)).limit(1).for("update");
+        if (vehicleScope?.organizationId !== input.expectedTenantId)
+          throw new TRPCError({code:"FORBIDDEN",message:"Viatura fora da organização autorizada."});
+      }
+      if (!vehicle?.active || vehicle.status !== "operacional")
+        throw new TRPCError({code:"CONFLICT",message:"Viatura indisponível para despacho. Atualize os dados."});
     }
     if (!team.active || team.status === "indisponivel")
       throw new TRPCError({code:"CONFLICT",message:"Equipe indisponível para despacho. Atualize os dados."});
@@ -1048,6 +1055,8 @@ export async function addIncidentEvidence(input: {
   expectedTenantId?: number;
 }) {
   const { bytes, extension } = decodeEvidenceBase64(input);
+  // Record the digest of the exact uploaded bytes, not a file name or URL.
+  const contentSha256 = createHash("sha256").update(bytes).digest("hex");
   const fileName = evidenceFilename(input.fileName, extension);
   const attemptId = randomUUID();
   const storageKey = `incident-evidence/${input.incidentId}/${input.actorUserId}/${attemptId}-${fileName}`;
@@ -1092,6 +1101,13 @@ export async function addIncidentEvidence(input: {
       if (!scope || scope.organizationId !== input.expectedTenantId)
         throw new Error("A ocorrência não pertence ao tenant autorizado.");
     }
+    // Team availability and tenant membership may change during an external
+    // PUT. Revalidate locked rows in BOTH the reservation and publish phases.
+    const [currentTeam] = await tx.select({active:teams.active,organizationId:teams.organizationId})
+      .from(teams).where(eq(teams.id,input.teamId)).limit(1).for("update");
+    if (!currentTeam?.active ||
+        (input.expectedTenantId !== undefined && currentTeam.organizationId !== input.expectedTenantId))
+      throw new TRPCError({code:"FORBIDDEN",message:"Equipe inativa ou fora da organização autorizada."});
   };
 
   await db.transaction(async tx => {
@@ -1129,6 +1145,7 @@ export async function addIncidentEvidence(input: {
         fileName,
         contentType: input.contentType,
         byteSize: bytes.length,
+        contentSha256,
         description: input.description?.trim() || null,
       };
       await tx.insert(incidentEvents).values({

@@ -249,11 +249,37 @@ async function main(): Promise<void> {
     const newest = await createLocalSessionToken(userId, String(latest[0]?.password_hash));
     const newestReq = { headers: { cookie: COOKIE_NAME + "=" + newest } } as Request;
     assert.equal((await authenticateLocalRequest(newestReq))?.id, userId);
+    const newestIdentity=await verifyLocalSessionToken(newest);
+    assert.ok(newestIdentity);
+    const [beforeDown]=await independent.execute<RowDataPacket[]>(
+      "SELECT incident_status AS status,status_revision AS revision FROM incidents WHERE id=?",[incidentId],
+    );
+    assert.equal(beforeDown[0]?.status,"aceita");
+    const revision=Number(beforeDown[0]?.revision);
+    assert.ok(Number.isSafeInteger(revision)&&revision>0);
+    const nextTransition={incidentId,actorUserId:userId,expectedStatus:"aceita" as const,
+      expectedStatusRevision:revision,nextStatus:"em_atendimento" as const,
+      note:"Synthetic recovery after registry outage",session:newestIdentity};
     await independent.query("RENAME TABLE local_auth_sessions TO local_auth_sessions_smoke_unavailable");
     sessionTableTemporarilyRenamed = true;
     await assert.rejects(authenticateLocalRequest(newestReq));
+    await assert.rejects(transitionIncident(nextTransition));
+    const [duringDown]=await independent.execute<RowDataPacket[]>(
+      "SELECT incident_status AS status,status_revision AS revision FROM incidents WHERE id=?",[incidentId],
+    );
+    assert.deepEqual(duringDown,beforeDown);
     await independent.query("RENAME TABLE local_auth_sessions_smoke_unavailable TO local_auth_sessions");
     sessionTableTemporarilyRenamed = false;
+    assert.equal((await authenticateLocalRequest(newestReq))?.id,userId);
+    const recovered=await transitionIncident(nextTransition);
+    assert.equal(recovered.status,"em_atendimento");
+    assert.equal(recovered.statusRevision,revision+1);
+    await assert.rejects(transitionIncident(nextTransition));
+    const [recoveryEvents]=await independent.execute<RowDataPacket[]>(
+      "SELECT COUNT(*) AS total FROM incident_events WHERE incident_id=? AND event_type='status_changed' AND next_status='em_atendimento'",[incidentId],
+    );
+    assert.equal(Number(recoveryEvents[0]?.total),1);
+    console.log("PASS: registry unavailable, writes rejected, recovery and explicit CAS transition exactly once.");
 
     await revokeAllLocalAuthSessions(userId);
     assert.equal(await authenticateLocalRequest(newestReq), null);

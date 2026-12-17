@@ -131,11 +131,13 @@ describe("dispatch CAS across competing teams",()=>{
     const lock=chunk.indexOf('from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update")');
     const scope=chunk.indexOf("await assertIncidentWriteTenant(");
     const teamLock=chunk.indexOf('from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update")');
+    const vehicleLock=chunk.indexOf('from(vehicles).where(eq(vehicles.id,input.vehicleId)).limit(1).for("update")');
     const cas=chunk.indexOf("assertExpectedIncidentStatusRevision(before.statusRevision, input.expectedStatusRevision)");
     expect(lock).toBeGreaterThan(-1);
     expect(scope).toBeGreaterThan(lock);
     expect(teamLock).toBeGreaterThan(scope);
-    expect(cas).toBeGreaterThan(teamLock);
+    expect(vehicleLock).toBeGreaterThan(teamLock);
+    expect(cas).toBeGreaterThan(vehicleLock);
     expect(chunk.indexOf("tx.insert(incidentAssignments)")).toBeGreaterThan(cas);
     expect(chunk.indexOf("tx.insert(incidentEvents)")).toBeGreaterThan(cas);
     expect(chunk.indexOf("tx.insert(auditLogs)")).toBeGreaterThan(cas);
