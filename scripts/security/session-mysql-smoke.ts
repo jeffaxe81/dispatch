@@ -48,6 +48,8 @@ async function main(): Promise<void> {
   let teamId: number | null = null;
   let lockConnection: Connection | undefined;
   let sessionTableTemporarilyRenamed = false;
+  let auditTableTemporarilyRenamed = false;
+  let interrupted: Connection | undefined;
   try {
     const [dbNameRows] = await independent.query<RowDataPacket[]>("SELECT DATABASE() AS db_name");
     assert.equal(dbNameRows[0]?.db_name, "dispatch_auth_ci");
@@ -271,6 +273,49 @@ async function main(): Promise<void> {
     await independent.query("RENAME TABLE local_auth_sessions_smoke_unavailable TO local_auth_sessions");
     sessionTableTemporarilyRenamed = false;
     assert.equal((await authenticateLocalRequest(newestReq))?.id,userId);
+    // Lose the audit table AFTER the status update and event insert in the
+    // real transition function. Its entire transaction must roll back.
+    await independent.query("RENAME TABLE audit_logs TO audit_logs_smoke_unavailable");
+    auditTableTemporarilyRenamed = true;
+    await assert.rejects(transitionIncident(nextTransition));
+    const [afterAuditFailure]=await independent.execute<RowDataPacket[]>(
+      "SELECT incident_status AS status,status_revision AS revision FROM incidents WHERE id=?",[incidentId],
+    );
+    assert.deepEqual(afterAuditFailure,beforeDown);
+    const [rolledBackEvents]=await independent.execute<RowDataPacket[]>(
+      "SELECT COUNT(*) AS total FROM incident_events WHERE incident_id=? AND event_type='status_changed' AND next_status='em_atendimento'",[incidentId],
+    );
+    assert.equal(Number(rolledBackEvents[0]?.total),0);
+    await independent.query("RENAME TABLE audit_logs_smoke_unavailable TO audit_logs");
+    auditTableTemporarilyRenamed = false;
+
+    // Real transport failure: kill ONLY a dedicated synthetic connection
+    // created by this guarded smoke after it has written in a transaction.
+    interrupted = await mysql.createConnection(url);
+    const [connectionInfo] = await interrupted.query<RowDataPacket[]>("SELECT DATABASE() AS db_name, CONNECTION_ID() AS connection_id");
+    assert.equal(connectionInfo[0]?.db_name,"dispatch_auth_ci");
+    const connectionId=Number(connectionInfo[0]?.connection_id);
+    assert.ok(Number.isSafeInteger(connectionId)&&connectionId>0);
+    await interrupted.beginTransaction();
+    await interrupted.execute("UPDATE incidents SET incident_status='em_atendimento', status_revision=status_revision+1 WHERE id=?",[incidentId]);
+    await interrupted.execute("INSERT INTO incident_events (incident_id, actor_user_id, event_type, previous_status, next_status, message) VALUES (?,?,'status_changed','aceita','em_atendimento','Uncommitted synthetic transaction')",[incidentId,userId]);
+    await independent.query("KILL CONNECTION "+connectionId);
+    await assert.rejects(Promise.resolve().then(()=>interrupted!.commit()));
+    interrupted.destroy();
+    interrupted=undefined;
+    // A locking read waits for MySQL to release the interrupted transaction.
+    await independent.beginTransaction();
+    const [afterDisconnect]=await independent.execute<RowDataPacket[]>(
+      "SELECT incident_status AS status,status_revision AS revision FROM incidents WHERE id=? FOR UPDATE",[incidentId],
+    );
+    assert.deepEqual(afterDisconnect,beforeDown);
+    await independent.commit();
+    const [interruptedEvents]=await independent.execute<RowDataPacket[]>(
+      "SELECT COUNT(*) AS total FROM incident_events WHERE incident_id=? AND event_type='status_changed' AND next_status='em_atendimento'",[incidentId],
+    );
+    assert.equal(Number(interruptedEvents[0]?.total),0);
+    console.log("PASS: audit unavailable rolls back real mutation; killed MySQL transaction rolls back status and history.");
+
     const recovered=await transitionIncident(nextTransition);
     assert.equal(recovered.status,"em_atendimento");
     assert.equal(recovered.statusRevision,revision+1);
@@ -279,6 +324,10 @@ async function main(): Promise<void> {
       "SELECT COUNT(*) AS total FROM incident_events WHERE incident_id=? AND event_type='status_changed' AND next_status='em_atendimento'",[incidentId],
     );
     assert.equal(Number(recoveryEvents[0]?.total),1);
+    const [recoveryAudit]=await independent.execute<RowDataPacket[]>(
+      "SELECT COUNT(*) AS total FROM audit_logs WHERE resource_type='incident' AND resource_id=? AND action='status_transition' AND JSON_UNQUOTE(JSON_EXTRACT(after_data,'$.status'))='em_atendimento'",[incidentId],
+    );
+    assert.equal(Number(recoveryAudit[0]?.total),1);
     console.log("PASS: registry unavailable, writes rejected, recovery and explicit CAS transition exactly once.");
 
     await revokeAllLocalAuthSessions(userId);
@@ -289,6 +338,10 @@ async function main(): Promise<void> {
       await lockConnection.rollback().catch(() => {});
       await lockConnection.end().catch(() => {});
     }
+    if (interrupted) interrupted.destroy();
+    await independent.rollback().catch(() => {});
+    if (auditTableTemporarilyRenamed)
+      await independent.query("RENAME TABLE audit_logs_smoke_unavailable TO audit_logs").catch(() => {});
     if (sessionTableTemporarilyRenamed)
       await independent.query("RENAME TABLE local_auth_sessions_smoke_unavailable TO local_auth_sessions").catch(() => {});
     if (incidentId !== null)

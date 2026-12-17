@@ -271,8 +271,8 @@ async function main() {
     assert.equal(readResponse.headers.get("content-type"), "application/pdf");
     assert.deepEqual(Buffer.from(await readResponse.arrayBuffer()), saved.bytes);
 
-    // The actual application's private redirect proxy must authorize a
-    // committed reference BEFORE signing/redirecting to the object.
+    // The actual application's private proxy authorizes a committed reference
+    // and returns exactly the verified bytes without disclosing provider URLs.
     const referenceKey = String(afterSuccess[0].storage_key);
     const unsignedBeforeProxy = readPresignRequests;
     const anonymousProxy = await fetch(proxyPath(referenceKey), { redirect: "manual" });
@@ -282,14 +282,56 @@ async function main() {
       headers: { cookie: sessionCookie },
       redirect: "manual",
     });
-    assert.equal(authorizedProxy.status, 307);
+    assert.equal(authorizedProxy.status, 200);
     assert.equal(authorizedProxy.headers.get("cache-control"), "no-store");
-    const redirect = authorizedProxy.headers.get("location");
-    assert.ok(redirect);
-    assert.equal(new URL(redirect).origin, STORE_ORIGIN);
-    const proxiedObject = await fetch(redirect, { redirect: "manual" });
-    assert.equal(proxiedObject.status, 200);
-    assert.deepEqual(Buffer.from(await proxiedObject.arrayBuffer()), saved.bytes);
+    assert.equal(authorizedProxy.headers.get("location"), null);
+    assert.equal(authorizedProxy.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(authorizedProxy.headers.get("content-type"), "application/pdf");
+    assert.deepEqual(Buffer.from(await authorizedProxy.arrayBuffer()), saved.bytes);
+
+    const download = () => fetch(proxyPath(referenceKey), {
+      headers: { cookie: sessionCookie }, redirect: "manual",
+    });
+    // Keep file length and media type unchanged: size checks alone are insufficient.
+    const changed = Buffer.from(saved.bytes);
+    changed[changed.length - 1] ^= 1;
+    for (const bad of [
+      { ...saved, bytes: changed },
+      { ...saved, bytes: saved.bytes.subarray(0, saved.bytes.length - 1) },
+      { ...saved, bytes: Buffer.concat([saved.bytes, Buffer.from("extra")]) },
+      { ...saved, contentType: "text/html" },
+    ]) {
+      objects.set(referenceKey, bad);
+      const denied = await download();
+      assert.equal(denied.status, 502);
+      assert.equal(denied.headers.get("location"), null);
+      assert.equal(denied.headers.get("cache-control"), "no-store");
+      assert.equal(await denied.text(), "Evidence download could not be verified");
+    }
+    objects.delete(referenceKey);
+    assert.equal((await download()).status, 502);
+    objects.set(referenceKey, saved);
+
+    // A corrupted or absent event digest must not silently downgrade download.
+    const beforeMetadataDenial = readPresignRequests;
+    await conn.execute(
+      "UPDATE incident_events SET metadata=JSON_SET(metadata,'$.contentSha256',?) WHERE incident_id=? AND event_type='evidence_added'",
+      ["0".repeat(64), incidentId],
+    );
+    assert.equal((await download()).status, 409);
+    await conn.execute(
+      "UPDATE incident_events SET metadata=JSON_REMOVE(metadata,'$.contentSha256') WHERE incident_id=? AND event_type='evidence_added'",
+      [incidentId],
+    );
+    assert.equal((await download()).status, 409);
+    assert.equal(readPresignRequests, beforeMetadataDenial);
+    await conn.execute(
+      "UPDATE incident_events SET metadata=JSON_SET(metadata,'$.contentSha256',?) WHERE incident_id=? AND event_type='evidence_added'",
+      [digest, incidentId],
+    );
+    const restored = await download();
+    assert.equal(restored.status, 200);
+    assert.deepEqual(Buffer.from(await restored.arrayBuffer()), saved.bytes);
 
     const signBeforeWrongTeam = readPresignRequests;
     const outsideScope = await fetch(proxyPath(referenceKey), {
@@ -470,7 +512,7 @@ async function main() {
     assert.equal(objects.size, readOnlySnapshot, "deletion must not remove any CI objects");
     assert.ok(readPresignRequests >= 3);
     assert.ok(readObjectRequests >= 4);
-    console.log("PASS: loopback HTTP presign/PUT/GET, SHA-256 in evidence event and audit, denied anonymous reads, missing objects, 503 before/after PUT, concurrent team deactivation/revocation, durable cleanup and no deletion.");
+    console.log("PASS: loopback HTTP presign/PUT/GET, verified evidence bytes, blocked modified/invalid/missing objects and digest mismatch, SHA-256 in evidence event and audit, denied anonymous reads, missing objects, 503 before/after PUT, concurrent team deactivation/revocation, durable cleanup and no deletion.");
   } finally {
     if (proxyServer) await new Promise<void>(resolve => proxyServer!.close(() => resolve()));
     if (serverStarted) await new Promise<void>(resolve => server.close(() => resolve()));

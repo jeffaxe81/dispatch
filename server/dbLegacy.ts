@@ -1016,8 +1016,12 @@ export async function listIncidentEvidence(incidentId: number) {
   return Promise.all(rows.map(async row => ({ id: row.evidence.id, fileName: row.evidence.fileName, contentType: row.evidence.contentType, byteSize: row.evidence.byteSize, description: row.evidence.description, uploadedByUserId: row.evidence.uploadedByUserId, uploadedByName: row.uploadedByName, createdAt: row.evidence.createdAt, url: (await storageGet(row.evidence.storageKey)).url })));
 }
 
+export type EvidenceDownloadReference = {
+  id: number; incidentId: number; fileName: string; contentType: string; byteSize: number;
+};
+
 export type StoredObjectAuthorization =
-  | { kind: "incident_evidence"; incident: typeof incidents.$inferSelect }
+  | { kind: "incident_evidence"; incident: typeof incidents.$inferSelect; evidence: EvidenceDownloadReference }
   | { kind: "profile_photo"; ownerUserId: number };
 
 /**
@@ -1026,13 +1030,15 @@ export type StoredObjectAuthorization =
  */
 export async function getStoredObjectAuthorization(storageKey: string): Promise<StoredObjectAuthorization | null> {
   const db = await requireDb();
-  const evidence = (await db
-    .select({ incident: incidents })
+  const evidence = await db
+    .select({ incident: incidents, evidence: { id: incidentEvidence.id, incidentId: incidentEvidence.incidentId,
+      fileName: incidentEvidence.fileName, contentType: incidentEvidence.contentType, byteSize: incidentEvidence.byteSize } })
     .from(incidentEvidence)
     .innerJoin(incidents, eq(incidentEvidence.incidentId, incidents.id))
     .where(eq(incidentEvidence.storageKey, storageKey))
-    .limit(1))[0];
-  if (evidence) return { kind: "incident_evidence", incident: evidence.incident };
+    .limit(2);
+  if (evidence.length > 1) return null;
+  if (evidence[0]) return { kind: "incident_evidence", ...evidence[0] };
 
   const profile = (await db
     .select({ ownerUserId: userProfiles.userId })
@@ -1041,6 +1047,31 @@ export async function getStoredObjectAuthorization(storageKey: string): Promise<
     .limit(1))[0];
   if (profile) return { kind: "profile_photo", ownerUserId: profile.ownerUserId };
   return null;
+}
+
+/** Require a matching immutable upload event and audit record. Never derive
+ * the expected digest from the object being downloaded. Legacy evidence with
+ * no recorded digest requires controlled reconciliation before verified reads. */
+export async function getIncidentEvidenceDownloadDigest(ref: EvidenceDownloadReference): Promise<string | null> {
+  const db = await requireDb();
+  const [audit, events] = await Promise.all([
+    db.select({ data: auditLogs.afterData }).from(auditLogs)
+      .where(and(eq(auditLogs.resourceType, "incident_evidence"), eq(auditLogs.resourceId, ref.id),
+        eq(auditLogs.action, "create"))).limit(2),
+    db.select({ data: incidentEvents.metadata }).from(incidentEvents)
+      .where(and(eq(incidentEvents.incidentId, ref.incidentId), eq(incidentEvents.eventType, "evidence_added"),
+        sql`JSON_EXTRACT(${incidentEvents.metadata}, '$.evidenceId') = ${ref.id}`)).limit(2),
+  ]);
+  if (audit.length !== 1 || events.length !== 1) return null;
+  const matches = (value: Record<string, unknown> | null) =>
+    value?.evidenceId === ref.id && value.fileName === ref.fileName &&
+    value.contentType === ref.contentType && value.byteSize === ref.byteSize &&
+    typeof value.contentSha256 === "string" && /^[a-f0-9]{64}$/.test(value.contentSha256);
+  const auditData = audit[0].data, eventData = events[0].data;
+  if (!matches(auditData) || !matches(eventData) ||
+      auditData?.incidentId !== ref.incidentId || auditData.storagePersisted !== true ||
+      auditData.contentSha256 !== eventData?.contentSha256) return null;
+  return auditData.contentSha256 as string;
 }
 
 export async function addIncidentEvidence(input: {
