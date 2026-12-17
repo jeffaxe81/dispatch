@@ -8,6 +8,7 @@ on:
       - 'drizzle/**'
       - 'drizzle.config.ts'
       - 'scripts/security/mobile-auth-mysql-smoke.ts'
+      - 'scripts/security/mobile-homologation-http-smoke.ts'
       - '.github/workflows/mobile-auth-mysql.yml'
   push:
     branches: [main, "integration/master-30-frentes"]
@@ -16,6 +17,7 @@ on:
       - 'drizzle/**'
       - 'drizzle.config.ts'
       - 'scripts/security/mobile-auth-mysql-smoke.ts'
+      - 'scripts/security/mobile-homologation-http-smoke.ts'
       - '.github/workflows/mobile-auth-mysql.yml'
   workflow_dispatch: {}
 
@@ -35,6 +37,10 @@ jobs:
       CI: "true"
       NODE_ENV: test
       MOBILE_AUTH_MYSQL_SMOKE: "1"
+      AXE_DEPLOYMENT_STAGE: homologation
+      AXE_HOMOLOGATION_ENABLED: "true"
+      AXE_MOBILE_HOMOLOGATION_ENABLED: "true"
+      JWT_SECRET: disposable-ci-session-secret-not-for-production
       # One-use test credentials; never point this workflow at a client DB.
       DATABASE_URL: mysql://mobile_auth_ci:ci-only-mobile-auth@127.0.0.1:3306/dispatch_mobile_auth_ci
     services:
@@ -69,7 +75,9 @@ jobs:
         run: corepack pnpm install --frozen-lockfile
       - name: TypeScript contract check
         run: corepack pnpm check
-      - name: Apply migrations through 0025 in disposable MySQL
+      - name: Apply migrations through 0028 in disposable MySQL
         run: corepack pnpm db:migrate
       - name: Test physical MySQL locking, replay and durable revocation
         run: corepack pnpm exec tsx scripts/security/mobile-auth-mysql-smoke.ts
+      - name: Test the loopback HTTP enrollment and nonce protocol
+        run: corepack pnpm exec tsx scripts/security/mobile-homologation-http-smoke.ts

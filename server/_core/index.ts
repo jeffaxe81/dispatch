@@ -8,6 +8,7 @@ import { ensureLocalAdministrator } from "../localAuth";
 import { registerStorageProxy } from "./storageProxy";
 import { rootRouter } from "../rootRouter";
 import { alrtIngressJsonErrorHandler, registerAlrtIngressRoutes } from "../alrtIngress";
+import { registerMobileHomologationRoutes } from "../mobileHomologationRoutes";
 import { registerAssetInventoryHomologationRoutes } from "../assetInventoryHomologation";
 import { createContext } from "./context";
 import { requireSameOriginTrpcMutation } from "./trpcCsrf";
@@ -69,6 +70,7 @@ async function startServer() {
   // ALRT owns a strict 256 KiB parser and must be registered before the
   // authenticated application parser to avoid buffering oversized bodies.
   registerAlrtIngressRoutes(app);
+  registerMobileHomologationRoutes(app);
   app.use(express.json({ limit: "12mb" }));
   app.use(express.urlencoded({ limit: "1mb", extended: true }));
   registerAssetInventoryHomologationRoutes(app, {

@@ -58,3 +58,25 @@ export function assertMobileDeviceProof(operation:MobileProofOperation,credentia
       !verify("sha256",mobileDeviceProofMessage(operation,credential,principal,challenge),{key,dsaEncoding:"der"},signature))deny();
   } catch {deny();}
 }
+
+export type MobileChallengeOperation="enrollment-confirm"|"session-probe";
+export function mobileChallengeProofMessage(operation:MobileChallengeOperation,credential:string,
+  principal:Pick<NativeAccessRequest,"deviceId"|"userId"|"organizationId"|"teamId">,nonce:string):Buffer {
+  const id=(n:number)=>Number.isSafeInteger(n)&&n>0;
+  if(!["enrollment-confirm","session-probe"].includes(operation)||
+    b64(credential,43).length!==32||b64(nonce,43).length!==32||
+    b64(principal.deviceId,43).length!==32||!id(principal.userId)||!id(principal.organizationId)||!id(principal.teamId))deny();
+  return Buffer.from(["AXE-DISPATCH-REQUEST-PROOF-V1",operation,principal.deviceId,
+    hash(credential).toString("hex"),hash(nonce).toString("hex"),String(principal.userId),
+    String(principal.organizationId),String(principal.teamId)].join("\n"),"ascii");
+}
+export function assertMobileChallengeProof(operation:MobileChallengeOperation,credential:string,
+  principal:NativeAccessRequest,nonce:string,proof:MobileDeviceProof):void {
+  try {
+    if(!proof||!match(mobileDeviceFingerprint(proof.publicKeySpki),principal.deviceId))deny();
+    const key=createPublicKey({key:b64(proof.publicKeySpki,160),type:"spki",format:"der"});
+    const signature=b64(proof.signature,112);
+    if(signature.length<8||signature.length>72||
+      !verify("sha256",mobileChallengeProofMessage(operation,credential,principal,nonce),{key,dsaEncoding:"der"},signature))deny();
+  }catch{deny();}
+}

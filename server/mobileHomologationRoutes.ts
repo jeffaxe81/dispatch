@@ -1,0 +1,181 @@
+import express,{type Express,type Request,type Response} from "express";
+import {createHash,randomBytes} from "node:crypto";
+import {eq} from "drizzle-orm";
+import {z} from "zod";
+import {users,teams} from "../drizzle/schema";
+import {getDb} from "./dbLegacy";
+import {authenticateLocalRequest} from "./localAuth";
+import {assertPermission,assertTeamScope,assertSuperAdministrator} from "./accessControl";
+import {requireActiveTenant,listAuthorizedTenants} from "./tenantOperational";
+import {assertHomologationRouteAccess} from "./qaAccessGate";
+import {requireSameOriginTrpcMutation} from "./_core/trpcCsrf";
+import {mobileHomologationEnabled,mobileHomologationLoopback} from "./mobileHomologationGate";
+import {mobileDeviceEnrollments,mobileRequestNonces} from "./mobileHomologationSchema";
+import {mobileRegisteredDevices} from "./mobileDeviceRegistrySchema";
+import {mobileAuthorizationCodes} from "./mobileAuthorizationCodeSchema";
+import {mobileSessions} from "./mobileSessionSchema";
+import {assertRegisteredMobileDevice} from "./mobileDeviceRegistry";
+import {revokeRegisteredMobileDeviceHash} from "./mobileDeviceMySqlRegistry";
+import {mobileDeviceFingerprint,assertMobileChallengeProof,type MobileDeviceProof} from "./mobileDeviceProof";
+import {issueMobileAuthorizationCode} from "./mobileAuthCodes";
+import {createMySqlMobileCodeStore} from "./mobileCodeMySqlStore";
+import {createMySqlMobileSessionStore} from "./mobileSessionMySqlStore";
+import {exchangeMobileCodeWithDeviceProof,rotateMobileSessionWithDeviceProof} from "./mobileBoundSessionService";
+import {validateNativeSessionScope,type NativeAccessRequest} from "./mobileAuthContract";
+const hash=(s:string)=>createHash("sha256").update(s,"ascii").digest("hex");
+const opaque=()=>randomBytes(32).toString("base64url");
+const token=z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+const publicKeySpki=z.string().min(1).max(160);
+const proof=z.object({publicKeySpki,signature:z.string().min(1).max(112)}).strict();
+const config={enabled:true,clientId:"axe-despacho-android",issuer:"https://identity.axe.example",redirectUri:"https://app.axe.example/mobile/oauth/callback"};
+const codes=createMySqlMobileCodeStore(),sessions=createMySqlMobileSessionStore();
+function deny():never{throw new Error("Homologação móvel não autorizada.");}
+async function database(){const db=await getDb();if(!db)deny();return db;}
+type Scope={userId:number;organizationId:number;teamId:number};
+function same(a:Scope,b:Scope){return a.userId===b.userId&&a.organizationId===b.organizationId&&a.teamId===b.teamId;}
+async function livePrincipal(scope:Scope,deviceId:string):Promise<NativeAccessRequest>{
+  const db=await database();
+  const user=(await db.select().from(users).where(eq(users.id,scope.userId)).limit(1))[0];
+  const team=(await db.select().from(teams).where(eq(teams.id,scope.teamId)).limit(1))[0];
+  if(!user?.active||user.operationalRole!=="agente"||user.teamId!==scope.teamId||
+     !team?.active||team.organizationId!==scope.organizationId)deny();
+  await assertPermission(user,"occurrences.transition");
+  await assertTeamScope(user,scope.teamId,"occurrences.transition",scope.organizationId);
+  await assertHomologationRouteAccess(user.id,"incidents.transition");
+  if(!(await listAuthorizedTenants(user)).some(t=>t.id===scope.organizationId))deny();
+  return {...scope,deviceId,userActive:true,role:"agente",serverAuthorizesOrganization:true,serverAuthorizesTeam:true};
+}
+async function browser(req:Request){
+  const user=await authenticateLocalRequest(req);if(!user)deny();
+  const organizationId=await requireActiveTenant(user,req);
+  return {user,organizationId};
+}
+async function agent(req:Request,deviceId:string){
+  const {user,organizationId}=await browser(req);if(!user.teamId)deny();
+  return livePrincipal({userId:user.id,organizationId,teamId:user.teamId},deviceId);
+}
+async function approved(p:NativeAccessRequest){
+  const db=await database(),deviceHash=hash(p.deviceId);
+  const record=(await db.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash)).limit(1))[0];
+  if(!record||record.approvedAtMs===null||record.approvedByUserId===null||!same(record,p))deny();
+}
+async function nativePrincipal(handle:string,key:string,kind:"code"|"session"){
+  const db=await database(),deviceId=mobileDeviceFingerprint(key);
+  const hint=kind==="code"?(await db.select().from(mobileAuthorizationCodes).where(eq(mobileAuthorizationCodes.codeHash,hash(handle))).limit(1))[0]:
+    (await db.select().from(mobileSessions).where(eq(mobileSessions.sessionHash,hash(handle))).limit(1))[0];
+  if(!hint||hint.deviceHash!==hash(deviceId))deny();
+  const p=await livePrincipal(hint,deviceId);await approved(p);return p;
+}
+// Lock current device then session then challenge. The same first two locks
+// are taken by rotation and revocation. No successful probe can reuse a nonce.
+async function sessionChallenge(p:NativeAccessRequest,handle:string,operation:
+  {kind:"issue"}|{kind:"consume";nonce:string;proof:MobileDeviceProof}){
+  const db=await database(),sessionHash=hash(handle),deviceHash=hash(p.deviceId);
+  return db.transaction(async tx=>{
+    const device=(await tx.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash)).limit(1).for("update"))[0];
+    const row=(await tx.select().from(mobileSessions).where(eq(mobileSessions.sessionHash,sessionHash)).limit(1).for("update"))[0];
+    const now=Date.now();
+    if(!row||row.revokedAtMs!==null||row.deviceHash!==deviceHash||!same(row,p))deny();
+    assertRegisteredMobileDevice(device,row);
+    validateNativeSessionScope({...row,deviceId:p.deviceId},p,now);
+    const current=(await tx.select().from(mobileRequestNonces).where(eq(mobileRequestNonces.sessionHash,sessionHash)).limit(1).for("update"))[0];
+    if(operation.kind==="issue"){
+      const nonce=opaque(),expiresAtMs=Math.min(now+60_000,row.expiresAtMs);
+      const values={nonceHash:hash(nonce),issuedAtMs:now,expiresAtMs,consumedAtMs:null};
+      if(current)await tx.update(mobileRequestNonces).set(values).where(eq(mobileRequestNonces.sessionHash,sessionHash));
+      else await tx.insert(mobileRequestNonces).values({sessionHash,...values});
+      return {nonce,expiresAtMs};
+    }
+    if(!current||current.nonceHash!==hash(operation.nonce)||current.consumedAtMs!==null||
+      current.issuedAtMs>now||current.expiresAtMs<=now)deny();
+    assertMobileChallengeProof("session-probe",handle,p,operation.nonce,operation.proof);
+    await tx.update(mobileRequestNonces).set({consumedAtMs:now}).where(eq(mobileRequestNonces.sessionHash,sessionHash));
+    return {authorized:true,labOnly:true};
+  });
+}
+export function registerMobileHomologationRoutes(app:Express):boolean{
+  if(!mobileHomologationEnabled())return false;
+  const router=express.Router();
+  router.use((req,res,next)=>{
+    res.setHeader("Cache-Control","no-store");
+    if(!mobileHomologationEnabled()||!mobileHomologationLoopback(req.socket.remoteAddress,req.get("host"),req.headers)){
+      res.status(404).json({error:"Not found"});return;
+    }next();
+  });
+  router.use(express.json({limit:"16kb",strict:true}));
+  const route=<T>(path:string,schema:z.ZodType<T>,browserOnly:boolean,fn:(req:Request,input:T)=>Promise<unknown>)=>{
+    const handler=async(req:Request,res:Response)=>{
+      try{
+        if(!browserOnly&&(req.get("cookie")||req.get("origin")||req.get("sec-fetch-site")))deny();
+        res.json(await fn(req,schema.parse(req.body)));
+      }catch{res.status(403).json({error:"Homologação móvel não autorizada."});}
+    };
+    if(browserOnly)router.post(path,requireSameOriginTrpcMutation,handler);
+    else router.post(path,handler);
+  };
+  route("/enroll/begin",z.object({publicKeySpki}).strict(),true,async(req,input)=>{
+    const deviceId=mobileDeviceFingerprint(input.publicKeySpki),p=await agent(req,deviceId);
+    const nonce=opaque(),now=Date.now(),expiresAtMs=now+10*60_000,db=await database();
+    await db.insert(mobileDeviceEnrollments).values({deviceHash:hash(deviceId),nonceHash:hash(nonce),
+      userId:p.userId,organizationId:p.organizationId,teamId:p.teamId,issuedAtMs:now,expiresAtMs});
+    return {deviceId,nonce,expiresAtMs,userId:p.userId,organizationId:p.organizationId,teamId:p.teamId};
+  });
+  route("/enroll/confirm",z.object({nonce:token,proof}).strict(),true,async(req,input)=>{
+    const p=await agent(req,mobileDeviceFingerprint(input.proof.publicKeySpki)),db=await database();
+    await db.transaction(async tx=>{
+      const row=(await tx.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,hash(p.deviceId))).limit(1).for("update"))[0];
+      const now=Date.now();
+      if(!row||!same(row,p)||row.nonceHash!==hash(input.nonce)||row.provedAtMs!==null||
+         row.approvedAtMs!==null||row.issuedAtMs>now||row.expiresAtMs<=now)deny();
+      assertMobileChallengeProof("enrollment-confirm",input.nonce,p,input.nonce,input.proof);
+      await tx.update(mobileDeviceEnrollments).set({provedAtMs:now}).where(eq(mobileDeviceEnrollments.deviceHash,row.deviceHash));
+    });return {pendingApproval:true};
+  });
+  route("/enroll/approve",z.object({deviceId:token}).strict(),true,async(req,input)=>{
+    const {user,organizationId}=await browser(req);await assertSuperAdministrator(user);
+    const db=await database(),deviceHash=hash(input.deviceId);
+    const hint=(await db.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash)).limit(1))[0];
+    if(!hint||hint.organizationId!==organizationId||hint.userId===user.id)deny();
+    const p=await livePrincipal(hint,input.deviceId);
+    await db.transaction(async tx=>{
+      const row=(await tx.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash)).limit(1).for("update"))[0];
+      const now=Date.now();
+      if(!row||!same(row,p)||row.provedAtMs===null||row.provedAtMs>now||row.approvedAtMs!==null||row.expiresAtMs<=now)deny();
+      await tx.insert(mobileRegisteredDevices).values({deviceHash,userId:p.userId,organizationId:p.organizationId,
+        teamId:p.teamId,registeredAtMs:now,revokedAtMs:null});
+      await tx.update(mobileDeviceEnrollments).set({approvedAtMs:now,approvedByUserId:user.id}).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash));
+    });return {approved:true};
+  });
+  route("/enroll/revoke",z.object({deviceId:token}).strict(),true,async(req,input)=>{
+    const {user,organizationId}=await browser(req);await assertSuperAdministrator(user);
+    const db=await database(),deviceHash=hash(input.deviceId);
+    const row=(await db.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash)).limit(1))[0];
+    if(!row||row.organizationId!==organizationId||row.approvedAtMs===null)deny();
+    await revokeRegisteredMobileDeviceHash(deviceHash);return {revoked:true};
+  });
+  route("/authorize",z.object({deviceId:token,codeChallenge:token,state:z.string().regex(/^[A-Za-z0-9_-]{32,128}$/)}).strict(),true,async(req,input)=>{
+    const p=await agent(req,input.deviceId);await approved(p);
+    const result=await issueMobileAuthorizationCode(codes,{clientId:config.clientId,redirectUri:config.redirectUri,
+      responseType:"code",codeChallengeMethod:"S256",codeChallenge:input.codeChallenge,state:input.state},config,p);
+    return {...result,state:input.state,issuer:config.issuer,labOnly:true};
+  });
+  route("/exchange",z.object({code:token,codeVerifier:z.string().regex(/^[A-Za-z0-9._~-]{43,128}$/),
+    clientId:z.literal(config.clientId),redirectUri:z.literal(config.redirectUri),proof}).strict(),false,async(_req,input)=>{
+    const p=await nativePrincipal(input.code,input.proof.publicKeySpki,"code");
+    return exchangeMobileCodeWithDeviceProof(codes,sessions,input,p,input.proof);
+  });
+  route("/session/challenge",z.object({handle:token,publicKeySpki}).strict(),false,async(_req,input)=>{
+    const p=await nativePrincipal(input.handle,input.publicKeySpki,"session");
+    return sessionChallenge(p,input.handle,{kind:"issue"});
+  });
+  route("/session/probe",z.object({handle:token,nonce:token,proof}).strict(),false,async(_req,input)=>{
+    const p=await nativePrincipal(input.handle,input.proof.publicKeySpki,"session");
+    return sessionChallenge(p,input.handle,{kind:"consume",nonce:input.nonce,proof:input.proof});
+  });
+  route("/session/rotate",z.object({handle:token,proof}).strict(),false,async(_req,input)=>{
+    const p=await nativePrincipal(input.handle,input.proof.publicKeySpki,"session");
+    return rotateMobileSessionWithDeviceProof(sessions,input.handle,p,input.proof);
+  });
+  router.use((_req:Request,res:Response)=>{res.status(404).json({error:"Not found"});});
+  app.use("/api/mobile-homologation",router);return true;
+}

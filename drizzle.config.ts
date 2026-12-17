@@ -15,6 +15,7 @@ export default defineConfig({
     "./server/mobileAuthorizationCodeSchema.ts",
     "./server/mobileSessionSchema.ts",
     "./server/mobileDeviceRegistrySchema.ts",
+    "./server/mobileHomologationSchema.ts",
     "./drizzle/workspaceLayoutSchema.ts",
     "./server/rbac/rbacAssignmentSourceSchema.ts",
     "./server/workflow/workflowTaskSchema.ts",
