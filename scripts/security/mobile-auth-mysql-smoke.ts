@@ -11,7 +11,7 @@ import {execFileSync,spawn} from "node:child_process";
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {runNativeExchangeStreamLab,NATIVE_EXCHANGE_PATH,NATIVE_EXCHANGE_CONTENT_TYPE} from "../../server/mobileExchangeWire";
+import {readNativeExchangeBody,runNativeExchangeStreamLab,NATIVE_EXCHANGE_PATH,NATIVE_EXCHANGE_CONTENT_TYPE} from "../../server/mobileExchangeWire";
 import { randomUUID, generateKeyPairSync, sign, createHash } from "node:crypto";
 import {MOBILE_JAVA_SOURCES,MOBILE_JAVA_SOURCE_COMMIT} from "./mobile-native-java-fixture";
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
@@ -120,6 +120,69 @@ function runMobileJava(dir:string,port:number,certPath:string,input:unknown):Pro
     });
     child.stdin.end(stdin);
   });
+}
+
+/** F181: exercise the actual pinned Java GPS client over TLS against
+ * the native session's MySQL transaction. Synthetic identity only. */
+async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof actor>,
+  fix:{latitude:number;longitude:number;accuracyMeters:number;capturedAtMs:number},now:number){
+  isolatedUrl();
+  const dir=mkdtempSync(join(tmpdir(),"axe-gps-tls-"));
+  const path="/api/mobile/v1/gps";
+  try{
+    const keyPath=join(dir,"key.pem"),certPath=join(dir,"cert.pem");
+    execFileSync("openssl",["req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+      "-subj","/CN=localhost","-addext","subjectAltName=IP:127.0.0.1",
+      "-keyout",keyPath,"-out",certPath],{stdio:"ignore",timeout:20_000});
+    const cert=readFileSync(certPath);
+    compileMobileJava(dir);
+    const server=createServer({key:readFileSync(keyPath),cert,minVersion:"TLSv1.2"},async(req,res)=>{
+      let body:Uint8Array|undefined;
+      try{
+        if(req.url!==path||req.method!=="POST"||
+          req.headers["content-type"]!==NATIVE_EXCHANGE_CONTENT_TYPE||
+          req.headers["content-encoding"]!==undefined||
+          req.headersDistinct.authorization?.length!==1)throw Error("GPS request denied");
+        const auth=req.headers.authorization;
+        if(typeof auth!=="string"||auth.length!==50||!auth.startsWith("Bearer "))throw Error("GPS request denied");
+        body=await readNativeExchangeBody(req,req.headers["content-length"]);
+        const raw=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(body);
+        const result=await recordNativeLabPosition(auth.slice(7),principal,JSON.parse(raw),now);
+        const response=JSON.stringify(result);
+        res.writeHead(200,{"content-type":NATIVE_EXCHANGE_CONTENT_TYPE,"cache-control":"no-store",
+          "content-length":Buffer.byteLength(response),"connection":"close"});
+        res.end(response);
+      }catch{
+        if(!res.headersSent){res.writeHead(400,{"cache-control":"no-store","connection":"close"});res.end();}
+        else res.destroy();
+      }finally{body?.fill(0);}
+    });
+    server.requestTimeout=10_000;server.headersTimeout=5_000;
+    server.setTimeout(10_000,socket=>socket.destroy());
+    try{
+      await new Promise<void>((resolve,reject)=>{
+        server.once("error",reject);server.listen(0,"127.0.0.1",()=>resolve());
+      });
+      const addr=server.address();
+      assert.ok(addr&&typeof addr!=="string"&&addr.address==="127.0.0.1");
+      const call=(credential:string)=>new Promise<string>((resolve,reject)=>{
+        const child=spawn("java",["-cp",dir,"com.axesistemas.axedespacho.AxeNativeGpsLabClient",
+          "https://127.0.0.1:"+addr.port+path,certPath],{stdio:["pipe","pipe","ignore"]});
+        const timer=setTimeout(()=>{child.kill("SIGKILL");reject(Error("GPS Java lab timeout"));},30_000);
+        const chunks:Buffer[]=[];let size=0;
+        child.stdout.on("data",(chunk:Buffer)=>{size+=chunk.length;if(size>64){child.kill("SIGKILL");reject(Error("GPS response too large"));}else chunks.push(chunk);});
+        child.stdin.on("error",()=>{child.kill("SIGKILL");reject(Error("GPS input failed"));});
+        child.on("error",()=>{clearTimeout(timer);reject(Error("GPS Java process failed"));});
+        child.on("close",code=>{clearTimeout(timer);if(code!==0){reject(Error("GPS Java request denied"));return;}
+          resolve(Buffer.concat(chunks).toString("ascii"));});
+        child.stdin.end([credential,fix.latitude,fix.longitude,fix.accuracyMeters,fix.capturedAtMs].join("\n"));
+      });
+      await assert.rejects(call("A".repeat(43)));
+      assert.equal(await call(handle),"PASS");
+      await assert.rejects(call(handle));
+      console.log("PASS: pinned Mobile Java GPS over TLS to Central MySQL, replay denied",MOBILE_JAVA_SOURCE_COMMIT);
+    }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
+  }finally{rmSync(dir,{recursive:true,force:true});}
 }
 
 /** Loopback-only CI HTTPS server, ephemeral key, trusted synthetic principal
@@ -282,7 +345,7 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       assert.deepEqual(authenticated,snapshot);
       phase="native-gps-write";
       const fix={latitude:-27.6,longitude:-48.6,accuracyMeters:12,capturedAtMs:now+2};
-      assert.deepEqual(await recordNativeLabPosition(session.handle,fixturePrincipal,fix,now+2),{success:true});
+      await gpsOverIsolatedHttps(session.handle,fixturePrincipal,fix,now+2);
       await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,fix,now+3));
       await assert.rejects(recordNativeLabPosition(session.handle,{...fixturePrincipal,organizationId:orgs[1]},
         {...fix,capturedAtMs:now+3},now+3));
