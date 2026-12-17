@@ -85,6 +85,8 @@ jobs:
       - name: Apply complete migrations to isolated MySQL 8.4
         run: corepack pnpm db:migrate
       - name: Exercise real sessions, replay, password reset, race and DB outage
+        env:
+          AXE_CI_MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
         run: corepack pnpm exec tsx scripts/security/session-mysql-smoke.ts
 
       - name: Exercise real loopback storage HTTP PUT and recovery with MySQL

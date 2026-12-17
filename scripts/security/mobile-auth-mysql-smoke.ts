@@ -162,6 +162,16 @@ async function main():Promise<void> {
     assert.match(String(sessionRecords[0].session_hash),/^[0-9a-f]{64}$/);
     assert.notEqual(sessionRecords[0].session_hash,native.handle);
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,{...first,teamId:999},now+350));
+    // Competing reads must independently evaluate current tenant/team scope;
+    // a successful verification may never authorize a neighboring request.
+    const scopeRace=await Promise.allSettled([
+      verifyMobileSession(sessionStore,native.handle,first,now+351),
+      verifyMobileSession(sessionStore,native.handle,{...first,organizationId:999},now+351),
+      verifyMobileSession(sessionStore,native.handle,{...first,teamId:999},now+351),
+      verifyMobileSession(sessionStore,native.handle,{...first,serverAuthorizesOrganization:false},now+351),
+      verifyMobileSession(sessionStore,native.handle,second,now+351),
+    ]);
+    assert.deepEqual(scopeRace.map(x=>x.status),["fulfilled","rejected","rejected","rejected","rejected"]);
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,first,native.expiresAtMs));
 
     // Per-session logout must not revoke another session of the same device.

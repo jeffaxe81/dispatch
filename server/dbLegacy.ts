@@ -44,7 +44,7 @@ import { workShiftEvents, workShiftSessions } from "../drizzle/workShiftSchema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
-import { EVIDENCE_RESERVATION_STALE_MINUTES, evidenceRecoveryReason } from "./evidenceReconciliation";
+import { EVIDENCE_RESERVATION_STALE_MINUTES, evidenceRecoveryReason, classifyEvidenceIntegrity } from "./evidenceReconciliation";
 import { assertOperationalSessionAtWriteBoundary, hashLocalSessionId, type LocalSessionIdentity } from "./localAuthSessions";
 import { requirePriorityChangeJustification } from "./priorityChangeJustification";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
@@ -1054,6 +1054,11 @@ export async function getStoredObjectAuthorization(storageKey: string): Promise<
  * no recorded digest requires controlled reconciliation before verified reads. */
 export async function getIncidentEvidenceDownloadDigest(ref: EvidenceDownloadReference): Promise<string | null> {
   const db = await requireDb();
+  return db.transaction(async tx => (await inspectEvidenceIntegrity(tx,ref)).digest,
+    { isolationLevel:"repeatable read", accessMode:"read only" });
+}
+
+async function inspectEvidenceIntegrity(db: Pick<Awaited<ReturnType<typeof requireDb>>, "select">, ref: EvidenceDownloadReference) {
   const [audit, events] = await Promise.all([
     db.select({ data: auditLogs.afterData }).from(auditLogs)
       .where(and(eq(auditLogs.resourceType, "incident_evidence"), eq(auditLogs.resourceId, ref.id),
@@ -1062,16 +1067,30 @@ export async function getIncidentEvidenceDownloadDigest(ref: EvidenceDownloadRef
       .where(and(eq(incidentEvents.incidentId, ref.incidentId), eq(incidentEvents.eventType, "evidence_added"),
         sql`JSON_EXTRACT(${incidentEvents.metadata}, '$.evidenceId') = ${ref.id}`)).limit(2),
   ]);
-  if (audit.length !== 1 || events.length !== 1) return null;
-  const matches = (value: Record<string, unknown> | null) =>
-    value?.evidenceId === ref.id && value.fileName === ref.fileName &&
-    value.contentType === ref.contentType && value.byteSize === ref.byteSize &&
-    typeof value.contentSha256 === "string" && /^[a-f0-9]{64}$/.test(value.contentSha256);
-  const auditData = audit[0].data, eventData = events[0].data;
-  if (!matches(auditData) || !matches(eventData) ||
-      auditData?.incidentId !== ref.incidentId || auditData.storagePersisted !== true ||
-      auditData.contentSha256 !== eventData?.contentSha256) return null;
-  return auditData.contentSha256 as string;
+  return classifyEvidenceIntegrity(ref,audit.map(x=>x.data),events.map(x=>x.data));
+}
+
+/** Bounded, read-only keyset scan. It does not sign, fetch, backfill or modify
+ * objects or historical records. The caller must enforce Super Administrator. */
+export async function listEvidenceIntegrityReview(input:{afterId:number;pageSize:number}) {
+  if(!Number.isSafeInteger(input.afterId)||input.afterId<0||
+     !Number.isSafeInteger(input.pageSize)||input.pageSize<1||input.pageSize>50)
+    throw new Error("Paginação de integridade inválida.");
+  const db=await requireDb();
+  return db.transaction(async tx=>{
+    const refs=await tx.select({id:incidentEvidence.id,incidentId:incidentEvidence.incidentId,
+      fileName:incidentEvidence.fileName,contentType:incidentEvidence.contentType,byteSize:incidentEvidence.byteSize})
+      .from(incidentEvidence).where(sql`${incidentEvidence.id} > ${input.afterId}`)
+      .orderBy(incidentEvidence.id).limit(input.pageSize+1);
+    const rows=[];
+    for(const ref of refs.slice(0,input.pageSize)){
+      const {reason}=await inspectEvidenceIntegrity(tx,ref);
+      rows.push({id:ref.id,incidentId:ref.incidentId,reason,
+        requiresManualReview:reason!=="matching_historical_digest"});
+    }
+    return {rows,nextAfterId:refs.length>input.pageSize?rows[rows.length-1].id:null,
+      metadataOnly:true as const};
+  },{isolationLevel:"repeatable read",accessMode:"read only"});
 }
 
 export async function addIncidentEvidence(input: {

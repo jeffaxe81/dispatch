@@ -115,6 +115,22 @@ describe("Android native auth contract, disabled until secure backend integratio
     duplicate.searchParams.append("state",state);
     expect(()=>validateMobileCallback(duplicate.href,{redirectUri:config.redirectUri,state,issuer:config.issuer})).toThrow();
   });
+  it.each([
+    callback().replace("https://app.axe.example","https://APP.axe.example"),
+    callback().replace("https://app.axe.example","https://app.axe.example:443"),
+    callback().replace("/mobile/oauth/callback","/mobile/../mobile/oauth/callback"),
+    callback().replace("code=","c%6Fde="),
+    callback().replace("state=","st%61te="),
+    callback().replace("code="+code,"code="+code+"="),
+    callback().replace("code="+code,"code=%FF"),
+    callback().replace("code="+code,"code=abc+def"),
+  ])("rejects raw callback normalization %s",raw=>{
+    expect(()=>validateMobileCallback(raw,{redirectUri:config.redirectUri,state,issuer:config.issuer})).toThrow();
+  });
+  it.each(["https://identity.axe.example/","https://IDENTITY.axe.example","https://identity.axe.example:443","https://192.0.2.1"])(
+    "requires canonical hostname-only issuer %s",issuer=>{
+      expect(()=>validateMobileAuthorizationRequest(request,{...config,issuer})).toThrow();
+    });
   it("refuses mix-up, CSRF state mismatch or a callback error",()=>{
     for(const value of [
       callback({state:"A".repeat(43)}),

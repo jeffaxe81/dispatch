@@ -54,8 +54,43 @@ export function formatRecoveryDate(value: Date | string | null | undefined) {
   });
 }
 
+function HistoricalIntegrityReview() {
+  const [cursor,setCursor]=useState(0);
+  const query=trpc.settings.evidenceIntegrityReview.useQuery({afterId:cursor,pageSize:25},
+    {retry:false,refetchOnWindowFocus:false});
+  const labels={
+    matching_historical_digest:"Digest histórico consistente",
+    legacy_digest_unavailable:"Legada: sem digest histórico",
+    missing_history:"Histórico incompleto",
+    ambiguous_history:"Histórico duplicado",
+    inconsistent_history:"Histórico divergente",
+  } as const;
+  return <Card className="border-slate-200 shadow-sm">
+    <CardHeader>
+      <CardTitle className="text-lg">Integridade histórica</CardTitle>
+      <CardDescription>Consulta somente de metadados. Não confirma os bytes do provedor, não altera registros e não libera evidências bloqueadas.</CardDescription>
+    </CardHeader>
+    <CardContent>
+      <QueryState loading={query.isLoading} error={query.error} label="integridade histórica" />
+      {!query.error && !query.isLoading && <div role="list" aria-label="Integridade histórica das evidências" className="space-y-2">
+        {(query.data?.rows ?? []).map(row=><div role="listitem" key={row.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
+          <span>Evidência #{row.id} · ocorrência #{row.incidentId}</span>
+          <Badge variant={row.requiresManualReview?"secondary":"outline"}>{labels[row.reason]}</Badge>
+        </div>)}
+        {query.data?.rows.length===0 && <p>Nenhum registro nesta página.</p>}
+      </div>}
+      <div className="mt-4 flex gap-2">
+        <Button type="button" variant="outline" disabled={cursor===0||query.isFetching} onClick={()=>setCursor(0)}>Reiniciar consulta histórica</Button>
+        <Button type="button" variant="outline" disabled={query.data?.nextAfterId==null||query.isFetching}
+          onClick={()=>{if(query.data?.nextAfterId!=null)setCursor(query.data.nextAfterId);}}>Avançar consulta histórica</Button>
+      </div>
+    </CardContent>
+  </Card>;
+}
+
 function EvidenceRecoveryContent() {
   const [page, setPage] = useState(1);
+  const [showIntegrity,setShowIntegrity]=useState(false);
   const [pageSize, setPageSize] = useState(25);
   const [state, setState] = useState<RecoveryFilter>("all");
   const access = trpc.access.me.useQuery(undefined, { retry: false });
@@ -119,6 +154,9 @@ function EvidenceRecoveryContent() {
       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
       <span>Uma pendência não comprova que o arquivo existe no provedor. Antes de qualquer limpeza física, é necessária conferência técnica e autorização. Nenhuma exclusão é realizada nesta tela.</span>
     </div>
+
+    <Button type="button" variant="outline" aria-expanded={showIntegrity} onClick={()=>setShowIntegrity(value=>!value)}>{showIntegrity?"Ocultar análise histórica":"Consultar integridade histórica"}</Button>
+    {showIntegrity&&<HistoricalIntegrityReview/>}
 
     <Card className="overflow-hidden border-slate-200 shadow-sm">
       <CardHeader className="border-b border-slate-100 pb-4">

@@ -27,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   }],
   requests: [] as Array<{ page: number; pageSize: number; state: string; enabled: boolean }>,
   refetch: vi.fn(),
+  integrityRequests: [] as number[],
 }));
 
 vi.mock("@/components/DashboardLayout", () => ({
@@ -42,6 +43,7 @@ vi.mock("@/lib/trpc", () => ({
       }) },
     },
     settings: {
+      evidenceIntegrityReview: {useQuery: (input:{afterId:number})=>{mocks.integrityRequests.push(input.afterId);return {data:{rows:[{id:26,incidentId:45,reason:"legacy_digest_unavailable",requiresManualReview:true}],nextAfterId:26},isLoading:false,isFetching:false,error:null};}},
       evidenceRecovery: {
         useQuery: (input: { page: number; pageSize: number; state: string }, opts: { enabled: boolean }) => {
           mocks.requests.push({ ...input, enabled: opts.enabled });
@@ -92,6 +94,7 @@ beforeEach(() => {
     reason: "cleanup_pending_review",
   }];
   mocks.requests.length = 0;
+  mocks.integrityRequests.length=0;
   mocks.refetch.mockReset();
 });
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
@@ -116,6 +119,7 @@ describe("EvidenceRecoveryPage — painel exclusivo de Super Administrador", () 
     expect(screen.getByRole("alert").textContent).toContain("Acesso restrito");
     expect(screen.queryByRole("list", { name: "Tentativas de conciliação" })).toBeNull();
     expect(mocks.requests.every(request => request.enabled === false)).toBe(true);
+    expect(mocks.integrityRequests).toEqual([]);
   });
 
   it("filters on the server by incident recovery state, resetting page to one", async () => {
@@ -150,6 +154,16 @@ describe("EvidenceRecoveryPage — painel exclusivo de Super Administrador", () 
     expect(screen.getByRole("alert").textContent).toContain("Falha de consulta");
   });
 
+  it("opens the historical review on demand, pages without mutation and labels legacy",async()=>{
+    const user=userEvent.setup();
+    render(<EvidenceRecoveryPage/>);
+    expect(mocks.integrityRequests).toEqual([]);
+    await user.click(screen.getByRole("button",{name:"Consultar integridade histórica"}));
+    expect(screen.getByText("Legada: sem digest histórico")).toBeTruthy();
+    expect(mocks.integrityRequests.at(-1)).toBe(0);
+    await user.click(screen.getByRole("button",{name:"Avançar consulta histórica"}));
+    expect(mocks.integrityRequests.at(-1)).toBe(26);
+  });
   it("handles unknown timestamps without displaying an invalid date", () => {
     expect(formatRecoveryDate("not-a-date")).toBe("—");
     expect(formatRecoveryDate(null)).toBe("—");

@@ -55,27 +55,25 @@ function deny(): never {
   throw new Error("Contrato de autenticação móvel não autorizado.");
 }
 
-function secureRedirect(uri: string): URL {
-  let url: URL;
-  try { url = new URL(uri); } catch { return deny(); }
-  if (url.protocol !== "https:" || !url.hostname ||
-      url.username !== "" || url.password !== "" ||
-      url.search !== "" || url.hash !== "" ||
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
-      url.port !== "" || !url.pathname.startsWith("/") || url.pathname === "/" ||
-      url.pathname.includes("//") || url.pathname.includes("/../")) return deny();
+// Match the native Java raw URI contract. Do not let WHATWG URL
+// canonicalization accept an alternate port, host case, dot segment or key.
+const HOST = "[a-z0-9]+(?:[.-][a-z0-9]+)*";
+const ENDPOINT = new RegExp("^https://("+HOST+")(/[^?#]*)?$");
+function secureEndpoint(uri:string,issuer:boolean):URL {
+  if(typeof uri!=="string"||uri.length>512) return deny();
+  const match=ENDPOINT.exec(uri);
+  if(!match||match[0]!==uri||!match[1].includes(".")||match[1].startsWith("127.")||
+     /^\d+(?:\.\d+)+$/.test(match[1])) return deny();
+  const path=match[2]??"";
+  if(issuer ? path!=="" : !/^\/[A-Za-z0-9/_-]+$/.test(path)||path.includes("//")) return deny();
+  let url:URL;
+  try{url=new URL(uri);}catch{return deny();}
+  if(url.hostname!==match[1]||url.origin!=="https://"+match[1]||
+     (!issuer&&url.href!==uri))return deny();
   return url;
 }
-
-function secureIssuer(uri: string): string {
-  let url: URL;
-  try { url = new URL(uri); } catch { return deny(); }
-  if (url.protocol !== "https:" || !url.hostname ||
-      url.username || url.password || url.search || url.hash ||
-      url.port || url.pathname !== "/" ||
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return deny();
-  return url.origin;
-}
+function secureRedirect(uri:string):URL {return secureEndpoint(uri,false);}
+function secureIssuer(uri:string):string {return secureEndpoint(uri,true).origin;}
 
 function exactEqual(a: string, b: string): boolean {
   const left = Buffer.from(a, "utf8");
@@ -120,26 +118,26 @@ export function validateMobileCallback(
   callbackUri: string,
   expected: { redirectUri: string; state: string; issuer: string },
 ): string {
-  const redirect = secureRedirect(expected.redirectUri);
-  const issuer = secureIssuer(expected.issuer);
-  let callback: URL;
-  try { callback = new URL(callbackUri); } catch { return deny(); }
-  if (callback.origin !== redirect.origin || callback.pathname !== redirect.pathname ||
-      callback.username || callback.password || callback.hash) return deny();
-  if (!STATE_RE.test(expected.state)) return deny();
-
-  const keys = [...callback.searchParams.keys()];
-  if (keys.length !== 3 ||
-      keys.some(key => !["code", "state", "iss"].includes(key)) ||
-      callback.searchParams.getAll("code").length !== 1 ||
-      callback.searchParams.getAll("state").length !== 1 ||
-      callback.searchParams.getAll("iss").length !== 1) return deny();
-
-  const state = callback.searchParams.get("state") ?? "";
-  const code = callback.searchParams.get("code") ?? "";
-  const actualIssuer = callback.searchParams.get("iss") ?? "";
-  if (!STATE_RE.test(state) || !exactEqual(state, expected.state) ||
-      !CODE_RE.test(code) || !exactEqual(actualIssuer, issuer)) return deny();
+  secureRedirect(expected.redirectUri);
+  const issuer=secureIssuer(expected.issuer);
+  if(typeof callbackUri!=="string"||callbackUri.length>4096||/[\r\n#]/.test(callbackUri)||
+     !callbackUri.startsWith(expected.redirectUri+"?")||!STATE_RE.test(expected.state))return deny();
+  const raw=callbackUri.slice(expected.redirectUri.length+1).split("&");
+  if(raw.length!==3)return deny();
+  const params=new Map<string,string>();
+  for(const pair of raw){
+    const n=pair.indexOf("=");
+    if(n<1||pair.indexOf("=",n+1)>=0)return deny();
+    const name=pair.slice(0,n),value=pair.slice(n+1);
+    if(!["code","state","iss"].includes(name)||params.has(name)||!value||value.includes("+"))return deny();
+    let decoded:string;
+    try{decoded=decodeURIComponent(value);}catch{return deny();}
+    if(!/^[\x21-\x7e]+$/.test(decoded))return deny();
+    params.set(name,decoded);
+  }
+  const state=params.get("state")??"",code=params.get("code")??"",actualIssuer=params.get("iss")??"";
+  if(!STATE_RE.test(state)||!exactEqual(state,expected.state)||!CODE_RE.test(code)||
+     !exactEqual(actualIssuer,issuer))return deny();
 
   return code;
 }

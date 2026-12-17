@@ -5,6 +5,7 @@ import type { TrpcContext } from "./_core/context";
 const mocks = vi.hoisted(() => ({
   assertSuperAdministrator: vi.fn(),
   listEvidenceReconciliationCandidates: vi.fn(),
+  listEvidenceIntegrityReview: vi.fn(),
 }));
 
 vi.mock("./accessControl", async importOriginal => ({
@@ -14,6 +15,7 @@ vi.mock("./accessControl", async importOriginal => ({
 vi.mock("./db", async importOriginal => ({
   ...(await importOriginal<typeof import("./db")>()),
   listEvidenceReconciliationCandidates: mocks.listEvidenceReconciliationCandidates,
+  listEvidenceIntegrityReview: mocks.listEvidenceIntegrityReview,
 }));
 
 import { appRouter } from "./routers";
@@ -86,5 +88,23 @@ describe("Super Administrator evidence recovery listing", () => {
       page: 1, pageSize: 101,
     })).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(mocks.listEvidenceReconciliationCandidates).not.toHaveBeenCalled();
+  });
+});
+
+describe("historical integrity review RBAC",()=>{
+  beforeEach(()=>{vi.clearAllMocks();mocks.assertSuperAdministrator.mockResolvedValue(undefined);
+    mocks.listEvidenceIntegrityReview.mockResolvedValue({rows:[{id:1,incidentId:3,reason:"legacy_digest_unavailable",requiresManualReview:true}],nextAfterId:null,metadataOnly:true});});
+  it("allows only a bounded and redacted administrator review",async()=>{
+    const result=await appRouter.createCaller(actor()).settings.evidenceIntegrityReview({afterId:3,pageSize:10});
+    expect(mocks.assertSuperAdministrator).toHaveBeenCalledTimes(1);
+    expect(mocks.listEvidenceIntegrityReview).toHaveBeenCalledWith({afterId:3,pageSize:10});
+    expect(result.rows[0]).not.toHaveProperty("digest");
+    expect(result.rows[0]).not.toHaveProperty("storageKey");
+  });
+  it("rejects forbidden access and oversized scans",async()=>{
+    mocks.assertSuperAdministrator.mockRejectedValue(new TRPCError({code:"FORBIDDEN"}));
+    await expect(appRouter.createCaller(actor()).settings.evidenceIntegrityReview({})).rejects.toMatchObject({code:"FORBIDDEN"});
+    await expect(appRouter.createCaller(actor()).settings.evidenceIntegrityReview({pageSize:51})).rejects.toMatchObject({code:"BAD_REQUEST"});
+    expect(mocks.listEvidenceIntegrityReview).not.toHaveBeenCalled();
   });
 });

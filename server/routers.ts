@@ -74,6 +74,7 @@ import {
   importSimulatedOpenapiSpec,
   listFutureGeneralSettingEntries,
   listEvidenceReconciliationCandidates,
+  listEvidenceIntegrityReview,
   listOperationLogs,
   getDashboardData,
   hasAnyOrganization,
@@ -914,6 +915,13 @@ export const appRouter = router({
       .query(async ({ ctx, input }) => {
         await assertSuperAdministrator(ctx.user);
         return listEvidenceReconciliationCandidates(input);
+      }),
+    evidenceIntegrityReview: operationalProcedure
+      .input(z.object({afterId:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+        pageSize:z.number().int().min(1).max(50).default(25)}))
+      .query(async ({ctx,input})=>{
+        await assertSuperAdministrator(ctx.user);
+        return listEvidenceIntegrityReview(input);
       }),
     resetPreview: operationalProcedure.input(z.object({ scope: z.enum(["operational", "total"]).default("operational") })).query(async ({ ctx, input }) => {
       await assertSuperAdministrator(ctx.user);

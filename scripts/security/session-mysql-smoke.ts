@@ -3,6 +3,7 @@
  * Guard rails prevent accidental execution against any real client database.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { Request } from "express";
 import mysql, { type Connection, type RowDataPacket, type ResultSetHeader } from "mysql2/promise";
@@ -41,7 +42,8 @@ function guardedTestDatabaseUrl(): string {
 async function main(): Promise<void> {
   const url = guardedTestDatabaseUrl();
   // Independent connection simulates a second node observing the shared registry.
-  const independent = await mysql.createConnection(url);
+  let independent = await mysql.createConnection(url);
+  let stoppedServiceId: string | undefined;
   let userId: number | null = null;
   let unrelatedUserId: number | null = null;
   let incidentId: number | null = null;
@@ -316,6 +318,65 @@ async function main(): Promise<void> {
     assert.equal(Number(interruptedEvents[0]?.total),0);
     console.log("PASS: audit unavailable rolls back real mutation; killed MySQL transaction rolls back status and history.");
 
+    // The Actions job supplies ONLY its own ephemeral mysql service ID.
+    // Never infer a container from a name or accept a remote DB.
+    const serviceId=process.env.AXE_CI_MYSQL_SERVICE_ID;
+    if(serviceId !== undefined){
+      assert.equal(process.env.CI,"true");
+      assert.equal(process.env.GITHUB_ACTIONS,"true");
+      assert.match(serviceId,/^[a-f0-9]{64}$/);
+      const parsed=new URL(url);
+      assert.equal(parsed.hostname,"127.0.0.1");
+      assert.equal(parsed.port,"3306");
+      const inspect=JSON.parse(execFileSync("docker",["inspect",serviceId],{encoding:"utf8",timeout:15_000}))[0];
+      assert.equal(inspect.Id,serviceId);
+      assert.equal(inspect.Config.Image,"mysql:8.4");
+      assert.ok(inspect.Config.Env.includes("MYSQL_DATABASE=dispatch_auth_ci"));
+      assert.ok(inspect.NetworkSettings.Ports["3306/tcp"].some((p:{HostPort:string})=>p.HostPort==="3306"));
+      assert.equal(inspect.State.Running,true);
+
+      interrupted=await mysql.createConnection(url);
+      await interrupted.beginTransaction();
+      await interrupted.execute("UPDATE incidents SET incident_status='em_atendimento',status_revision=status_revision+1 WHERE id=?",[incidentId]);
+      await interrupted.execute("INSERT INTO incident_events (incident_id,actor_user_id,event_type,previous_status,next_status,message) VALUES (?,?,'status_changed','aceita','em_atendimento','Uncommitted before service restart')",[incidentId,userId]);
+      // Stop the full CI service with an open transaction. Mark it before
+      // stopping so finally can restore it even when the command fails.
+      stoppedServiceId=serviceId;
+      execFileSync("docker",["stop","--time","10",serviceId],{timeout:30_000,stdio:"ignore"});
+      interrupted.destroy();interrupted=undefined;
+      independent.destroy();
+      await assert.rejects(async()=>{
+        const unexpectedlyConnected=await mysql.createConnection(url);
+        await unexpectedlyConnected.end();
+      });
+      await assert.rejects(authenticateLocalRequest(newestReq));
+      await assert.rejects(transitionIncident(nextTransition));
+      execFileSync("docker",["start",serviceId],{timeout:30_000,stdio:"ignore"});
+      stoppedServiceId=undefined;
+      let restarted:Connection|undefined;
+      for(let attempt=0;attempt<45;attempt++){
+        try{
+          const connection=await mysql.createConnection(url);
+          try{await connection.query("SELECT 1");restarted=connection;break;}
+          catch{connection.destroy();}
+        }catch{}
+        await new Promise(resolve=>setTimeout(resolve,1000));
+      }
+      assert.ok(restarted,"disposable MySQL service must recover");
+      independent=restarted;
+      const [afterRestart]=await independent.execute<RowDataPacket[]>(
+        "SELECT incident_status AS status,status_revision AS revision FROM incidents WHERE id=?",[incidentId]);
+      assert.deepEqual(afterRestart,beforeDown);
+      const [eventsAfterRestart]=await independent.execute<RowDataPacket[]>(
+        "SELECT COUNT(*) AS total FROM incident_events WHERE incident_id=? AND event_type='status_changed' AND next_status='em_atendimento'",[incidentId]);
+      assert.equal(Number(eventsAfterRestart[0]?.total),0);
+      // Reuse the original application pool, not a newly injected DB handle.
+      assert.equal((await authenticateLocalRequest(newestReq))?.id,userId);
+      console.log("PASS: full disposable MySQL service stopped, denied auth/write, restarted; uncommitted mutation rolled back and application pool recovered.");
+    } else if(process.env.GITHUB_ACTIONS==="true") {
+      throw new Error("Missing isolated MySQL service ID in CI.");
+    }
+
     const recovered=await transitionIncident(nextTransition);
     assert.equal(recovered.status,"em_atendimento");
     assert.equal(recovered.statusRevision,revision+1);
@@ -334,6 +395,9 @@ async function main(): Promise<void> {
     assert.equal(await authenticateLocalRequest(newestReq), null);
     console.log("PASS: MySQL 8.4 sessions, dispatch transitions/assignment/acceptance, concurrent revocation, replay, RBAC changes, reset, fail-closed.");
   } finally {
+    if(stoppedServiceId) {
+      try { execFileSync("docker",["start",stoppedServiceId],{timeout:30_000,stdio:"ignore"}); } catch {}
+    }
     if (lockConnection) {
       await lockConnection.rollback().catch(() => {});
       await lockConnection.end().catch(() => {});
@@ -352,7 +416,7 @@ async function main(): Promise<void> {
       await independent.execute("DELETE FROM users WHERE id = ?", [unrelatedUserId]).catch(() => {});
     if (userId !== null)
       await independent.execute("DELETE FROM users WHERE id = ?", [userId]).catch(() => {});
-    await independent.end();
+    await independent.end().catch(() => {});
   }
 }
 

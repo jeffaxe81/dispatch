@@ -39,7 +39,7 @@ async function main() {
   // Module dependencies read the Forge URL when imported; it is a CI-only
   // localhost endpoint. No environment switches after import are supported.
   const [{ hashLocalPassword, createLocalSessionToken, verifyLocalSessionToken },
-    { revokeAllLocalAuthSessions }, { addIncidentEvidence, listEvidenceReconciliationCandidates }] = await Promise.all([
+    { revokeAllLocalAuthSessions }, { addIncidentEvidence, listEvidenceReconciliationCandidates, listEvidenceIntegrityReview }] = await Promise.all([
     import("../../server/localAuth"),
     import("../../server/localAuthSessions"),
     import("../../server/db"),
@@ -313,6 +313,8 @@ async function main() {
     objects.set(referenceKey, saved);
 
     // A corrupted or absent event digest must not silently downgrade download.
+    const initialReview=await listEvidenceIntegrityReview({afterId:successful.id-1,pageSize:1});
+    assert.deepEqual(initialReview.rows,[{id:successful.id,incidentId,reason:"matching_historical_digest",requiresManualReview:false}]);
     const beforeMetadataDenial = readPresignRequests;
     await conn.execute(
       "UPDATE incident_events SET metadata=JSON_SET(metadata,'$.contentSha256',?) WHERE incident_id=? AND event_type='evidence_added'",
@@ -324,7 +326,18 @@ async function main() {
       [incidentId],
     );
     assert.equal((await download()).status, 409);
+    await conn.execute(
+      "UPDATE audit_logs SET after_data=JSON_REMOVE(after_data,'$.contentSha256') WHERE resource_type='incident_evidence' AND resource_id=? AND action='create'",
+      [successful.id],
+    );
+    const legacy=await listEvidenceIntegrityReview({afterId:successful.id-1,pageSize:1});
+    assert.deepEqual(legacy.rows,[{id:successful.id,incidentId,reason:"legacy_digest_unavailable",requiresManualReview:true}]);
+    assert.equal((await download()).status,409);
     assert.equal(readPresignRequests, beforeMetadataDenial);
+    await conn.execute(
+      "UPDATE audit_logs SET after_data=JSON_SET(after_data,'$.contentSha256',?) WHERE resource_type='incident_evidence' AND resource_id=? AND action='create'",
+      [digest,successful.id],
+    );
     await conn.execute(
       "UPDATE incident_events SET metadata=JSON_SET(metadata,'$.contentSha256',?) WHERE incident_id=? AND event_type='evidence_added'",
       [digest, incidentId],
