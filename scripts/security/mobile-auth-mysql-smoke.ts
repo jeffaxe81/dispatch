@@ -397,7 +397,7 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       // already verified above. All writes remain in the disposable database.
       for(const id of incidentIds.slice(2,4)){
         await conn.execute("UPDATE incidents SET incident_status='despachada',status_revision=1 WHERE id=?",[id]);
-        await conn.execute("INSERT INTO incident_assignments (incident_id,team_id,dispatched_by_user_id,status) VALUES (?,?,?,'pendente')",
+        await conn.execute("INSERT INTO incident_assignments (incident_id,team_id,dispatched_by_user_id,assignment_status) VALUES (?,?,?,'pendente')",
           [id,binding.teamId,binding.userId]);
       }
       const cmd=(incidentId:number,action:string,revision:number)=>executeNativeLabIncidentCommand(
