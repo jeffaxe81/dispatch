@@ -6,7 +6,9 @@
  * It refuses all non-local, non-isolated, non-test databases.
  */
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
+import { createMySqlDeviceProofStore } from "../../server/mobileDeviceProofMySqlStore";
+import { deviceProofCodeHash, deviceProofMessage, issueDeviceProofChallenge, verifyAndConsumeDeviceProof } from "../../server/mobileDeviceProof";
 import mysql, { type Connection, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 import { pkceS256Challenge } from "../../server/mobileAuthContract";
 import { issueMobileAuthorizationCode, redeemMobileAuthorizationCode } from "../../server/mobileAuthCodes";
@@ -119,6 +121,16 @@ async function main():Promise<void> {
       };
       await registerApprovedMobileDevice(record);
     }
+    // Candidate fixture: intentionally not a production migration.
+    await observer.query(`CREATE TABLE mobile_device_proof_challenges (
+      nonce_hash varchar(64) NOT NULL PRIMARY KEY,
+      code_hash varchar(64) NOT NULL,
+      device_hash varchar(64) NOT NULL,
+      user_id int NOT NULL, organization_id int NOT NULL, team_id int NOT NULL,
+      issued_at_ms bigint NOT NULL, expires_at_ms bigint NOT NULL, consumed_at_ms bigint NULL,
+      UNIQUE KEY mobile_proof_code_unique (code_hash),
+      KEY mobile_proof_device_idx (device_hash), KEY mobile_proof_expiry_idx (expires_at_ms)
+    ) ENGINE=InnoDB`);
     const first=actor(firstId);
     const second=actor(secondId);
     await assert.rejects(registerApprovedMobileDevice({
@@ -164,6 +176,39 @@ async function main():Promise<void> {
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,{...first,teamId:999},now+350));
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,first,native.expiresAtMs));
 
+    // Actual MySQL proof adapter, separate from the mock used by Vitest.
+    const proofs=createMySqlDeviceProofStore();
+    const key=generateKeyPairSync("ec",{namedCurve:"prime256v1"});
+    const approval={registration:{deviceHash:firstHash,userId:31,organizationId:44,teamId:55,
+      registeredAtMs:now-10_000,revokedAtMs:null},
+      publicKeySpki:key.publicKey.export({type:"spki",format:"der"}).toString("base64url")};
+    const grant=await issueMobileAuthorizationCode(codeStore,request,config,first,now+360);
+    const scope={deviceHash:firstHash,userId:31,organizationId:44,teamId:55,
+      codeHash:deviceProofCodeHash(grant.code)};
+    const challenge=await issueDeviceProofChallenge(proofs,scope,now+361);
+    await assert.rejects(issueDeviceProofChallenge(proofs,scope,now+362));
+    const [proofRows]=await observer.execute<RowDataPacket[]>(
+      "SELECT nonce_hash,consumed_at_ms FROM mobile_device_proof_challenges WHERE code_hash=?", [scope.codeHash]);
+    assert.equal(proofRows.length,1);
+    assert.match(String(proofRows[0].nonce_hash),/^[0-9a-f]{64}$/);
+    assert.notEqual(proofRows[0].nonce_hash,challenge.nonce);
+    const signature=sign("sha256",deviceProofMessage(challenge),key.privateKey).toString("base64url");
+    const proofAttempts=await Promise.allSettled(Array.from({length:12},()=>
+      verifyAndConsumeDeviceProof(proofs,challenge.nonce,signature,scope,approval,now+363)));
+    assert.equal(proofAttempts.filter(x=>x.status==="fulfilled").length,1);
+    assert.equal(proofAttempts.filter(x=>x.status==="rejected").length,11);
+    const [spentProof]=await observer.execute<RowDataPacket[]>(
+      "SELECT consumed_at_ms FROM mobile_device_proof_challenges WHERE code_hash=?", [scope.codeHash]);
+    assert.equal(Number(spentProof[0]?.consumed_at_ms),now+363);
+    await assert.rejects(verifyAndConsumeDeviceProof(proofs,challenge.nonce,signature,scope,approval,now+364));
+    // A spent PKCE code cannot acquire a new proof.
+    await redeemMobileAuthorizationCode(codeStore,credentials(grant.code),first,now+365);
+    await assert.rejects(issueDeviceProofChallenge(proofs,scope,now+366));
+    const revocable=await issueMobileAuthorizationCode(codeStore,request,config,second,now+380);
+    const secondScope={...scope,deviceHash:secondHash,codeHash:deviceProofCodeHash(revocable.code)};
+    const secondProof=await issueDeviceProofChallenge(proofs,secondScope,now+381);
+    const secondSignature=sign("sha256",deviceProofMessage(secondProof),key.privateKey).toString("base64url");
+
     // Revocation invalidates both already issued grants and future issuance.
     const pendingSecond=await issueMobileAuthorizationCode(codeStore,request,config,second,now+400);
     const existingSecond=await issueMobileAuthorizationCode(codeStore,request,config,second,now+401);
@@ -171,6 +216,8 @@ async function main():Promise<void> {
       codeStore,sessionStore,credentials(existingSecond.code),second,now+402
     );
     await revokeRegisteredMobileDeviceHash(secondHash,now+500);
+    await assert.rejects(verifyAndConsumeDeviceProof(proofs,secondProof.nonce,secondSignature,
+      secondScope,{...approval,registration:{...approval.registration,deviceHash:secondHash}},now+501));
     const [blockedDevices]=await observer.execute<RowDataPacket[]>(
       "SELECT revoked_at_ms FROM mobile_registered_devices WHERE device_hash=?",[secondHash]
     );
@@ -236,6 +283,7 @@ async function main():Promise<void> {
   } finally {
     if(transactionOpen)await locker.rollback().catch(()=>{});
     // All mutation is confined to the per-run throwaway CI database.
+    await observer.execute("DROP TABLE IF EXISTS mobile_device_proof_challenges").catch(()=>{});
     for(const hash of hashes){
       await observer.execute("DELETE FROM mobile_sessions WHERE device_hash=?",[hash]).catch(()=>{});
       await observer.execute("DELETE FROM mobile_authorization_codes WHERE device_hash=?",[hash]).catch(()=>{});
