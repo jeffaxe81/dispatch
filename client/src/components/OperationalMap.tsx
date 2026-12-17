@@ -66,7 +66,15 @@ export function OperationalMap({ incidents, teams, settings, route }: { incident
   const [openStreetMapUnavailable, setOpenStreetMapUnavailable] = useState(false);
   const [mapAttempt, setMapAttempt] = useState(0);
   const [staleAfterMinutes, setStaleAfterMinutes] = useState(5);
-  const freshnessSummary = summarizeTeamPositionFreshness(teams, new Date(), staleAfterMinutes);
+  // A stopped or paused query must not leave a GPS marker marked current forever.
+  const [positionClock, setPositionClock] = useState(() => Date.now());
+  useEffect(() => {
+    const refreshClock = () => setPositionClock(Date.now());
+    const timer = window.setInterval(refreshClock, 15_000);
+    document.addEventListener("visibilitychange", refreshClock);
+    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", refreshClock); };
+  }, []);
+  const freshnessSummary = summarizeTeamPositionFreshness(teams, new Date(positionClock), staleAfterMinutes);
   const markerRefs = useRef<google.maps.marker.AdvancedMarkerElement[]>([]);
 
   useEffect(() => {
@@ -93,7 +101,7 @@ export function OperationalMap({ incidents, teams, settings, route }: { incident
     teams.forEach(team => {
       const latitude = Number(team.lastLatitude);
       const longitude = Number(team.lastLongitude);
-      const freshness = evaluateTeamPositionFreshness(team, new Date(), staleAfterMinutes);
+      const freshness = evaluateTeamPositionFreshness(team, new Date(positionClock), staleAfterMinutes);
       // F060: never render a missing/invalid team location as phantom (0,0).
       if (freshness === "unavailable" || !Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
       markers.push(
@@ -110,7 +118,7 @@ export function OperationalMap({ incidents, teams, settings, route }: { incident
     return () => markers.forEach(marker => {
       marker.map = null;
     });
-  }, [incidents, map, teams, staleAfterMinutes]);
+  }, [incidents, map, teams, staleAfterMinutes, positionClock]);
 
   const fallbackMode = settings?.fallbackMode ?? "automatic";
   const { useOpenStreetMap, showGoogleOnlyUnavailable: googleOnlyUnavailable, degraded } = resolveOperationalMapMode(fallbackMode, mapUnavailable, openStreetMapUnavailable);
@@ -130,7 +138,7 @@ export function OperationalMap({ incidents, teams, settings, route }: { incident
         }}
         onMapError={() => { setMap(null); setMapUnavailable(true); }}
       />}
-      {useOpenStreetMap && <Suspense fallback={<div role="status" className="flex h-[430px] w-full items-center justify-center bg-slate-100 text-sm text-slate-500">Carregando mapa OpenStreetMap...</div>}><LeafletOperationalMap center={{ lat: settings?.centerLatitude ?? -27.0976, lng: settings?.centerLongitude ?? -48.9104 }} zoom={settings?.defaultZoom ?? 13} incidents={incidents} teams={teams.map(team => ({ id: team.id, latitude: team.lastLatitude, longitude: team.lastLongitude, code: team.code, name: team.name, status: team.status + (evaluateTeamPositionFreshness(team, new Date(), staleAfterMinutes) === "stale" ? " · posição desatualizada" : "") }))} route={route} onTileError={() => setOpenStreetMapUnavailable(true)} /></Suspense>}
+      {useOpenStreetMap && <Suspense fallback={<div role="status" className="flex h-[430px] w-full items-center justify-center bg-slate-100 text-sm text-slate-500">Carregando mapa OpenStreetMap...</div>}><LeafletOperationalMap center={{ lat: settings?.centerLatitude ?? -27.0976, lng: settings?.centerLongitude ?? -48.9104 }} zoom={settings?.defaultZoom ?? 13} incidents={incidents} teams={teams.flatMap(team => { const freshness = evaluateTeamPositionFreshness(team, new Date(positionClock), staleAfterMinutes); return freshness === "unavailable" ? [] : [{ id: team.id, latitude: team.lastLatitude, longitude: team.lastLongitude, code: team.code, name: team.name, status: team.status + (freshness === "stale" ? " · posição desatualizada" : freshness === "unknown" ? " · horário desconhecido" : "") }]; })} route={route} onTileError={() => setOpenStreetMapUnavailable(true)} /></Suspense>}
       {degraded && <div role="alert" className="absolute left-4 top-16 max-w-sm rounded-lg border border-amber-300/90 bg-amber-50/95 px-3 py-2 text-xs text-amber-950 shadow-sm backdrop-blur"><p className="font-semibold">GIS degradado</p><p className="mt-0.5 leading-4">O mapa base externo apresentou falha. Ocorrências, equipes e demais funções operacionais continuam disponíveis; valide rotas externas antes de usá-las para decisão.</p></div>}
       {googleOnlyUnavailable && <div role="status" className="absolute right-4 top-4 max-w-xs rounded-lg border border-amber-200/90 bg-amber-50/95 px-3 py-2 text-xs text-amber-950 shadow-sm backdrop-blur"><p className="font-semibold">Google Maps indisponível</p><p className="mt-0.5 leading-4">Modo somente Google ativo. Altere a contingência nas Configurações.</p></div>}
       <div className="pointer-events-auto absolute bottom-14 right-4 z-10 max-w-xs rounded-lg border border-white/80 bg-white/95 px-3 py-2 text-xs text-slate-800 shadow-sm backdrop-blur" role="status">
