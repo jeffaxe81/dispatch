@@ -15,6 +15,7 @@ import {runNativeExchangeStreamLab,NATIVE_EXCHANGE_PATH,NATIVE_EXCHANGE_CONTENT_
 import { randomUUID, generateKeyPairSync, sign, createHash } from "node:crypto";
 import {MOBILE_JAVA_SOURCES,MOBILE_JAVA_SOURCE_COMMIT} from "./mobile-native-java-fixture";
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
+import {recordNativeLabPosition} from "../../server/mobileNativeGpsLab";
 import { readCandidateFieldSnapshot,readAuthenticatedLabFieldSnapshot } from "../../server/mobileFieldSnapshot";
 import { issueAtomicProofBoundLabSession } from "../../server/mobileAtomicProofExchange";
 import { createMySqlDeviceProofStore } from "../../server/mobileDeviceProofMySqlStore";
@@ -279,6 +280,18 @@ async function checkFieldSnapshot(conn:Connection,now:number){
         read:readCandidateFieldSnapshot,now:()=>now+2};
       const authenticated=await readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,deps);
       assert.deepEqual(authenticated,snapshot);
+      phase="native-gps-write";
+      const fix={latitude:-27.6,longitude:-48.6,accuracyMeters:12,capturedAtMs:now+2};
+      assert.deepEqual(await recordNativeLabPosition(session.handle,fixturePrincipal,fix,now+2),{success:true});
+      await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,fix,now+3));
+      await assert.rejects(recordNativeLabPosition(session.handle,{...fixturePrincipal,organizationId:orgs[1]},
+        {...fix,capturedAtMs:now+3},now+3));
+      await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,
+        {...fix,capturedAtMs:now+3,accuracyMeters:251},now+3));
+      const [gps]=await conn.execute<RowDataPacket[]>("SELECT last_latitude,last_longitude FROM teams WHERE id=?",[binding.teamId]);
+      assert.equal(Number(gps[0]?.last_latitude),fix.latitude);
+      assert.equal(Number(gps[0]?.last_longitude),fix.longitude);
+
       await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,orgs[1],binding.deviceId,deps));
       // Revoke between query and return: the snapshot must never escape.
       await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,{
@@ -289,7 +302,11 @@ async function checkFieldSnapshot(conn:Connection,now:number){
         },
       }));
       await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,deps));
+      await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,
+        {...fix,capturedAtMs:now+4},now+4));
     }finally{
+      await conn.execute("DELETE FROM team_locations WHERE team_id=?",[binding.teamId]);
+      await conn.execute("DELETE FROM audit_logs WHERE resource_type='team' AND resource_id=? AND action='location_received'",[binding.teamId]);
       await conn.execute("DELETE FROM mobile_sessions WHERE device_hash=?",[fixtureHash]);
       await conn.execute("DELETE FROM mobile_authorization_codes WHERE device_hash=?",[fixtureHash]);
       await conn.execute("DELETE FROM mobile_registered_devices WHERE device_hash=?",[fixtureHash]);
