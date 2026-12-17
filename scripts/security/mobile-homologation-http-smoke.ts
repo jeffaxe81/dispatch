@@ -239,6 +239,7 @@ async function main(){
       await assert.rejects(recordTeamLocation(liveGps),{code:"FORBIDDEN"});
       await assert.rejects(recordTeamLocation({...liveGps,captureId:randomUUID()}),{code:"FORBIDDEN"});
       await assert.rejects(transitionIncident(pause),{code:"FORBIDDEN"});
+      await assert.rejects(transitionIncident({...pause,expectedStatusRevision:8}),{code:"FORBIDDEN"});
       await assert.rejects(respondToAssignment(responseInput),{code:"FORBIDDEN"});
     }finally{await db.update(teams).set({organizationalUnitId:unitA.insertId}).where(eq(teams.id,teamId));}
     await db.update(userRoleAssignments).set({expiresAt:new Date(Date.now()-60000)}).where(eq(userRoleAssignments.id,managed.insertId));

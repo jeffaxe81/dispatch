@@ -772,11 +772,13 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
     const before = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update"))[0];
     if (!before) throw new TRPCError({code:"NOT_FOUND",message:"Ocorrência não encontrada."});
     await assertIncidentWriteTenant(tx,input.incidentId,input.expectedTenantId);
-    if(input.expectedAssignedTeamId!==undefined && before.assignedTeamId!==input.expectedAssignedTeamId)
-      throw new TRPCError({code:"CONFLICT",message:"Equipe da ocorrência alterada. Atualize os dados."});
     assertCanTransitionIncident(liveActor,before,input.nextStatus);
     const team=before.assignedTeamId!==null?
       await assertIncidentWriteTeam(tx,before.assignedTeamId,input.expectedTenantId,liveActor.operationalRole==="agente"):undefined;
+    // Authorization is authoritative before stale-state diagnostics.
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    if(input.expectedAssignedTeamId!==undefined && before.assignedTeamId!==input.expectedAssignedTeamId)
+      throw new TRPCError({code:"CONFLICT",message:"Equipe da ocorrência alterada. Atualize os dados."});
     assertCurrentIncidentTransition(before.status, input.nextStatus, input.expectedStatus);
     assertExpectedIncidentStatusRevision(before.statusRevision, input.expectedStatusRevision);
     // F030: gate happens inside the same incident-row-lock transaction, before changes/events/audit.
@@ -847,6 +849,7 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
     const team = (await tx.select().from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update"))[0];
     if (!team || (input.expectedTenantId !== undefined && team.organizationId !== input.expectedTenantId))
       throw new TRPCError({code:"FORBIDDEN",message:"Equipe fora da organização autorizada."});
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     if (input.vehicleId !== undefined) {
       // Lock the actual vehicle before relying on its current availability.
       const [vehicle] = await tx.select({active:vehicles.active,status:vehicles.status})
@@ -931,6 +934,8 @@ export async function respondToAssignment(input: { incidentId: number; teamId: n
     await assertIncidentWriteTenant(tx,input.incidentId,input.expectedTenantId);
     assertCanReadIncident(liveActor,before);
     const team=await assertIncidentWriteTeam(tx,input.teamId,input.expectedTenantId);
+    // Do not expose a revision conflict or assignment state to a revoked scope.
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     // A refusal followed by a new dispatch to the same team can return to
     // "despachada" (ABA). Check the observed revision under the incident lock
     // before selecting or modifying the latest assignment.
