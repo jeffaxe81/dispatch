@@ -15,6 +15,7 @@ import {assertRegisteredMobileDevice,hashMobileDeviceIdentifier} from "./mobileD
 import {canonicalMobilePublicKey} from "./mobileDeviceKeyRegistry";
 import {deviceProofCodeHash,deviceProofMessage} from "./mobileDeviceProof";
 import {parseMobileProofExchange} from "./mobileProofExchange";
+import {resolveMobileLabPrincipal} from "./mobilePrincipalResolver";
 import {MOBILE_AUTH_CODE_TTL_MS} from "./mobileAuthCodes";
 import {MOBILE_SESSION_TTL_MS} from "./mobileSessionService";
 import {validateNativeSessionScope,verifyPkceS256,type NativeAccessRequest} from "./mobileAuthContract";
@@ -89,4 +90,18 @@ export async function issueAtomicProofBoundLabSession(
   });
   if(!result)deny();
   return result;
+}
+
+/**
+ * Candidate boundary for a future system-browser authorization flow.
+ * trustedUserId is supplied by verified server authentication, NEVER parsed
+ * from the native request. The permission snapshot is freshly resolved but
+ * not locked jointly with session issuance; operational use remains blocked.
+ */
+export async function issueResolvedAtomicLabSession(
+  raw:unknown,trustedUserId:number,organizationId:number,deviceId:string,
+):Promise<{handle:string;expiresAtMs:number}> {
+  const input=parseMobileProofExchange(raw);
+  const principal=await resolveMobileLabPrincipal(trustedUserId,organizationId,deviceId);
+  return issueAtomicProofBoundLabSession(input,principal,Date.now());
 }
