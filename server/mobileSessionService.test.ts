@@ -249,3 +249,28 @@ describe("dormant durable Android mobile sessions (no routes enabled)",()=>{
     await expect(verifyMobileSession(env.sessions,handle,actor,now+1000)).rejects.toThrow();
   });
 });
+
+describe("F131 native session wire consistency",()=>{
+  it("rejects noncanonical base64url handles before lookup or revocation",async()=>{
+    const env=stores();
+    const reader=vi.spyOn(env.sessions,"readActive");
+    const revoker=vi.spyOn(env.sessions,"revokeSession");
+    for(const handle of ["B".repeat(43),"A".repeat(42)+"B"]){
+      await expect(verifyMobileSession(env.sessions,handle,actor,now)).rejects.toThrow();
+      await expect(revokeMobileSession(env.sessions,handle,now)).rejects.toThrow();
+    }
+    expect(reader).not.toHaveBeenCalled();
+    expect(revoker).not.toHaveBeenCalled();
+  });
+  it("rejects rows with altered session lifetime",async()=>{
+    const env=await activeSession();
+    const read=env.sessions.readActive.bind(env.sessions);
+    for(const delta of [-1,1]){
+      const modified:MobileSessionStore={...env.sessions,readActive:async(hash,time)=>{
+        const row=await read(hash,time);
+        return row?{...row,expiresAtMs:row.expiresAtMs+delta}:null;
+      }};
+      await expect(verifyMobileSession(modified,env.handle,actor,now+200)).rejects.toThrow();
+    }
+  });
+});
