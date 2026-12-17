@@ -416,9 +416,21 @@ async function checkFieldSnapshot(conn:Connection,now:number){
         await assert.rejects(cmd(incidentIds[2],"accept",2));
         const accepted=await Promise.allSettled([cmd(incidentIds[2],"accept",1),cmd(incidentIds[2],"accept",1)]);
         assert.equal(accepted.filter(x=>x.status==="fulfilled").length,1);
+        const verifyActiveSnapshot=async(status:string,revision:number)=>{
+          const view=await readCandidateFieldSnapshot(binding);
+          const row=view.rows.find(row=>row.incident.id===incidentIds[2]);
+          assert.ok(row,"Active occurrence must appear in the bounded snapshot");
+          assert.equal(row.incident.status,status);
+          assert.equal(row.incident.statusRevision,revision);
+          assert.equal(await readSnapshot(session.handle),createHash("sha256").update(JSON.stringify(view),"utf8").digest("hex"));
+        };
+        await verifyActiveSnapshot("aceita",2);
         assert.equal(await cmd(incidentIds[2],"start",2),"PASS");
+        await verifyActiveSnapshot("em_atendimento",3);
         assert.equal(await cmd(incidentIds[2],"pause",3),"PASS");
+        await verifyActiveSnapshot("pausada",4);
         assert.equal(await cmd(incidentIds[2],"resume",4),"PASS");
+        await verifyActiveSnapshot("em_atendimento",5);
         await assert.rejects(cmd(incidentIds[2],"pause",3));
         assert.equal(await cmd(incidentIds[2],"close",5),"PASS");
         assert.equal(await cmd(incidentIds[3],"decline",1),"PASS");
