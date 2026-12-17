@@ -444,6 +444,15 @@ async function checkFieldSnapshot(conn:Connection,now:number){
         const refreshed=await readCandidateFieldSnapshot(binding);
         assert.ok(!refreshed.rows.some(row=>row.incident.id===incidentIds[3]));
         assert.equal(await readSnapshot(session.handle),createHash("sha256").update(JSON.stringify(refreshed),"utf8").digest("hex"));
+        // A different grant is revoked while the HTTPS endpoint is still live.
+        // Verify the transport refuses subsequent reads AND mutations; retain
+        // the original session for the separate revoke-during-read regression.
+        const otherGrant=await issueMobileAuthorizationCode(fixtureCodes,request,config,fixturePrincipal,now);
+        const revoked=await issueSessionAfterCodeRedemption(fixtureCodes,fixtureSessions,credentials(otherGrant.code),fixturePrincipal,now+1);
+        await revokeMobileSession(fixtureSessions,revoked.handle,now+2);
+        await assert.rejects(readSnapshot(revoked.handle));
+        await assert.rejects(cmd(incidentIds[0],"start",1,revoked.handle));
+        console.log("PASS: revoked native session denied on both HTTPS field endpoints.");
       });
       await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,fix,now+3));
       await assert.rejects(recordNativeLabPosition(session.handle,{...fixturePrincipal,organizationId:orgs[1]},
