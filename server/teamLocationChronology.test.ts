@@ -30,8 +30,18 @@ describe("R055: monotonic GPS latest-position snapshot", () => {
     );
     expect(implementation).toContain("await tx.insert(teamLocations)");
     expect(implementation).toContain("Math.floor(input.capturedAt.getTime()/1000)*1000");
-    expect(implementation).toContain("if(duplicate)return;");
-    expect(implementation.indexOf("if(duplicate)return;")).toBeLessThan(implementation.indexOf("await tx.insert(teamLocations)"));
+    // The idempotent return must not bypass a live authorization or freshness
+    // check after the duplicate lookup has waited for a database lock.
+    const duplicate = implementation.match(/if\s*\(duplicate\)\s*\{([^}]+)\}/);
+    expect(duplicate).not.toBeNull();
+    const duplicateBody = duplicate![1];
+    const boundary = duplicateBody.indexOf("await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session)");
+    const freshness = duplicateBody.indexOf("assertRecentTeamLocation(input.capturedAt)");
+    const earlyReturn = duplicateBody.indexOf("return;");
+    expect(boundary).toBeGreaterThanOrEqual(0);
+    expect(freshness).toBeGreaterThan(boundary);
+    expect(earlyReturn).toBeGreaterThan(freshness);
+    expect(duplicate!.index!).toBeLessThan(implementation.indexOf("await tx.insert(teamLocations)"));
   });
 });
 
