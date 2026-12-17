@@ -1,5 +1,5 @@
 import {describe,it,expect,vi} from "vitest";
-import {decodeNativeExchangeWire,encodeNativeExchangeResult,runNativeExchangeWireLab,NATIVE_EXCHANGE_CONTENT_TYPE} from "./mobileExchangeWire";
+import {decodeNativeExchangeWire,encodeNativeExchangeResult,runNativeExchangeWireLab,runNativeExchangeStreamLab,NATIVE_EXCHANGE_CONTENT_TYPE} from "./mobileExchangeWire";
 const value={code:"A".repeat(43),codeVerifier:"v".repeat(43),clientId:"dispatch-lab",redirectUri:"https://app.example.test/callback",nonce:"B".repeat(42)+"A",signature:"AA"};
 const bytes=(s:string)=>new TextEncoder().encode(s);
 const body=bytes(JSON.stringify(value));
@@ -26,5 +26,34 @@ describe("native canonical exchange wire",()=>{
   it.each([{handle:"invalid",expiresAtMs:now+1},{handle:"A".repeat(43),expiresAtMs:now},
     {handle:"A".repeat(43),expiresAtMs:now+900_001},{handle:"B".repeat(43),expiresAtMs:now+1}])("rejects invalid session response",result=>{
     expect(()=>encodeNativeExchangeResult(result,now)).toThrow();
+  });
+});
+
+describe("bounded streaming native exchange",()=>{
+  async function* chunks(...parts:Uint8Array[]){yield* parts;}
+  const req=(parts:Uint8Array[],contentLength?:string)=>({
+    method:"POST",contentType:NATIVE_EXCHANGE_CONTENT_TYPE,contentLength,chunks:chunks(...parts),
+  });
+  it.each([undefined,String(body.length)])("accepts fragmented canonical body (%s)",async(contentLength)=>{
+    const resolve=vi.fn(async()=>principal);
+    const exchange=vi.fn(async()=>({handle:"A".repeat(43),expiresAtMs:now+900_000}));
+    const response=await runNativeExchangeStreamLab(req([body.slice(0,17),body.slice(17)],contentLength),resolve,now,exchange);
+    expect(response.status).toBe(200);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(exchange).toHaveBeenCalledWith(value,principal,now);
+  });
+  it.each(["0","-1","01","4097","1, 2",String(body.length-1),String(body.length+1)])("rejects invalid length %s before resolving identity",async(length)=>{
+    const resolve=vi.fn(async()=>principal);const exchange=vi.fn();
+    await expect(runNativeExchangeStreamLab(req([body],length),resolve,now,exchange)).rejects.toThrow();
+    expect(resolve).not.toHaveBeenCalled();expect(exchange).not.toHaveBeenCalled();
+  });
+  it("rejects empty, malformed, oversized and interrupted bodies before resolving identity",async()=>{
+    const resolve=vi.fn(async()=>principal);const exchange=vi.fn();
+    async function* interrupted(){yield body.slice(0,10);throw Error("transport interrupted");}
+    for(const request of [req([]),req([bytes("{}")]),req([new Uint8Array(4097)]),
+      {...req([]),chunks:interrupted()}]){
+      await expect(runNativeExchangeStreamLab(request,resolve,now,exchange)).rejects.toThrow();
+    }
+    expect(resolve).not.toHaveBeenCalled();expect(exchange).not.toHaveBeenCalled();
   });
 });
