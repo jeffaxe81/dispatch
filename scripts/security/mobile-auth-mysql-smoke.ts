@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
-import { issueProofBoundLabSession } from "../../server/mobileProofExchange";
+import { issueAtomicProofBoundLabSession } from "../../server/mobileAtomicProofExchange";
 import { createMySqlDeviceProofStore } from "../../server/mobileDeviceProofMySqlStore";
 import { deviceProofCodeHash, deviceProofMessage, issueDeviceProofChallenge, verifyAndConsumeDeviceProof } from "../../server/mobileDeviceProof";
 import mysql, { type Connection, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
@@ -231,12 +231,30 @@ async function main():Promise<void> {
     const exchangeInput={...credentials(exchangeGrant.code),nonce:exchangeProof.nonce,
       signature:sign("sha256",deviceProofMessage(exchangeProof),key.privateKey).toString("base64url")};
     const exchanges=await Promise.allSettled(Array.from({length:12},()=>
-      issueProofBoundLabSession(proofs,codeStore,sessionStore,exchangeInput,first,now+385)));
+      issueAtomicProofBoundLabSession(exchangeInput,first,now+385)));
     assert.equal(exchanges.filter(x=>x.status==="fulfilled").length,1);
     assert.equal(exchanges.filter(x=>x.status==="rejected").length,11);
     const result=exchanges.find(x=>x.status==="fulfilled");
     assert.ok(result && result.status==="fulfilled");
     await verifyMobileSession(sessionStore,result.value.handle,first,now+386);
+    const failedGrant=await issueMobileAuthorizationCode(codeStore,request,config,first,now+387);
+    const failedScope={...scope,codeHash:deviceProofCodeHash(failedGrant.code)};
+    const failedProof=await issueDeviceProofChallenge(proofs,failedScope,now+388);
+    const failedInput={...credentials(failedGrant.code),nonce:failedProof.nonce,
+      signature:sign("sha256",deviceProofMessage(failedProof),otherKey.privateKey).toString("base64url")};
+    await assert.rejects(issueAtomicProofBoundLabSession(failedInput,first,now+389));
+    const [spentCode]=await observer.execute<RowDataPacket[]>(
+      "SELECT consumed_at_ms FROM mobile_authorization_codes WHERE code_hash=?", [failedScope.codeHash]);
+    assert.equal(Number(spentCode[0]?.consumed_at_ms),now+389);
+    const [spentFailedProof]=await observer.execute<RowDataPacket[]>(
+      "SELECT consumed_at_ms FROM mobile_device_proof_challenges WHERE code_hash=?", [failedScope.codeHash]);
+    assert.equal(Number(spentFailedProof[0]?.consumed_at_ms),now+389);
+    const correctSignature=sign("sha256",deviceProofMessage(failedProof),key.privateKey).toString("base64url");
+    await assert.rejects(issueAtomicProofBoundLabSession({...failedInput,signature:correctSignature},first,now+390));
+    const [afterAtomic]=await observer.execute<RowDataPacket[]>(
+      "SELECT COUNT(*) AS count FROM mobile_sessions WHERE device_hash=?", [firstHash]);
+    assert.equal(Number(afterAtomic[0]?.count),2);
+
 
 
     // Revocation invalidates both already issued grants and future issuance.
@@ -249,6 +267,9 @@ async function main():Promise<void> {
     await assert.rejects(verifyAndConsumeDeviceProof(proofs,secondProof.nonce,secondSignature,
       secondScope,secondApproval,now+501));
     await assert.rejects(loadApprovedMobileKey({...secondKeyScope,issuedAtMs:now+501}));
+    await assert.rejects(issueAtomicProofBoundLabSession({...credentials(revocable.code),
+      nonce:secondProof.nonce,signature:secondSignature},second,now+502));
+
     const [blockedDevices]=await observer.execute<RowDataPacket[]>(
       "SELECT revoked_at_ms FROM mobile_registered_devices WHERE device_hash=?",[secondHash]
     );
