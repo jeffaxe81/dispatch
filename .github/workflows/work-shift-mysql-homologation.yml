@@ -4,6 +4,8 @@ on:
     branches: [integration/master-30-frentes]
     paths:
       - 'server/workShiftOperations*'
+      - 'server/workShiftSchedule*'
+      - 'server/workShiftService*'
       - 'server/test/workShiftMysqlEnvironment.ts'
       - 'server/localAuth*'
       - 'drizzle/**'

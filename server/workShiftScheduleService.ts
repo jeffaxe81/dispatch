@@ -192,7 +192,13 @@ export function createWorkShiftScheduleService(store: WorkShiftScheduleStore) {
       const exceptions = await store.findExceptions(assignment.id, searchFrom, searchUntil);
       const relevantExceptions = exceptions.filter(exception => {
         if (exception.exceptionType !== "replacement_shift" && exception.exceptionType !== "extra_call") return true;
-        return exception.startsAt <= instant && instant < exception.endsAt;
+        // A previously valid exception can outlive a shortened assignment or
+        // schedule. Never use that stale exception to authorize an extra shift.
+        return exception.startsAt >= assignment.effectiveFrom &&
+          exception.startsAt >= schedule.effectiveFrom &&
+          (assignment.effectiveUntil === null || exception.endsAt <= assignment.effectiveUntil) &&
+          (schedule.effectiveUntil === null || exception.endsAt <= schedule.effectiveUntil) &&
+          exception.startsAt <= instant && instant < exception.endsAt;
       });
       const resolved = applyScheduleExceptions(baseWindow, relevantExceptions);
 

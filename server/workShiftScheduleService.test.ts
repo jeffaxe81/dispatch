@@ -214,3 +214,38 @@ it("rejeita novos vínculos fora da vigência da escala e aceita os limites exat
     effectiveFrom: start, effectiveUntil: end,
   });
 });
+
+it("rejeita exceções fora dos limites da associação e aceita os limites exatos", async () => {
+  const service = createWorkShiftScheduleService(createMemoryStore());
+  const actor = { userId: 1, organizationId: 1, organizationalUnitId: null, permissions: ["*"] };
+  const start = new Date("2026-09-05T10:00:00Z");
+  const end = new Date("2026-09-05T14:00:00Z");
+  const assignment = await service.createAssignment({
+    scheduleId: 10, userId: 7, teamId: null, effectiveFrom: start, effectiveUntil: end,
+  }, actor);
+  const input = { assignmentId: assignment.id, exceptionType: "extra_call" as const,
+    startsAt: start, endsAt: end, reason: "Reforço autorizado" };
+  await expect(service.createException({ ...input, startsAt: new Date(start.getTime() - 1) }, actor))
+    .rejects.toThrow("Vigência da exceção");
+  await expect(service.createException({ ...input, endsAt: new Date(end.getTime() + 1) }, actor))
+    .rejects.toThrow("Vigência da exceção");
+  await expect(service.createException(input, actor)).resolves.toMatchObject({ startsAt: start, endsAt: end });
+});
+
+it("não autoriza convocação antiga quando a vigência da escala é posteriormente reduzida", async () => {
+  const store = createMemoryStore();
+  const service = createWorkShiftScheduleService(store);
+  const actor = { userId: 1, organizationId: 1, organizationalUnitId: null, permissions: ["*"] };
+  const assignment = await service.createAssignment({
+    scheduleId: 10, userId: 7, teamId: null,
+    effectiveFrom: new Date("2026-09-01T00:00:00Z"), effectiveUntil: null,
+  }, actor);
+  const startsAt = new Date("2026-09-05T10:00:00Z");
+  const endsAt = new Date("2026-09-05T14:00:00Z");
+  const instant = new Date("2026-09-05T12:00:00Z");
+  await service.createException({ assignmentId: assignment.id, exceptionType: "extra_call",
+    startsAt, endsAt, reason: "Reforço autorizado" }, actor);
+  await expect(service.resolveForUser(7, instant)).resolves.toMatchObject({ source: "exception", inPlannedWindow: true });
+  store.findScheduleById = async () => ({ ...schedule, effectiveUntil: new Date("2026-09-05T13:00:00Z") });
+  await expect(service.resolveForUser(7, instant)).resolves.toMatchObject({ source: "none", inPlannedWindow: false });
+});
