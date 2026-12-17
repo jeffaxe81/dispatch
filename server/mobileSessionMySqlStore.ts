@@ -14,6 +14,7 @@ import { assertRegisteredMobileDevice } from "./mobileDeviceRegistry";
 import { revokeRegisteredMobileDeviceHash } from "./mobileDeviceMySqlRegistry";
 import type { MobileSessionRow } from "./mobileSessionService";
 import type { MobileSessionRotationStore } from "./mobileBoundSessionService";
+import { lockNativeSessionAuthorization } from "./mobileNativeAuthorizationBoundary";
 
 async function requiredDatabase() {
   const db=await getDb();
@@ -35,12 +36,16 @@ export function createMySqlMobileSessionStore():MobileSessionRotationStore {
     async create(record:MobileSessionRow):Promise<void> {
       const db=await requiredDatabase();
       await db.transaction(async tx=>{
+        const assertCurrent=await lockNativeSessionAuthorization(tx,record);
         // No session can be inserted after revocation commits, even if the
         // authorization code was spent just before the device was blocked.
         const device=(await tx.select().from(mobileRegisteredDevices)
           .where(eq(mobileRegisteredDevices.deviceHash,record.deviceHash))
           .limit(1).for("update"))[0];
         assertSessionDevice(device,record);
+        const boundaryNow=Math.max(Date.now(),record.issuedAtMs);
+        assertCurrent(boundaryNow);
+        if(record.expiresAtMs<=boundaryNow)throw new Error("Sessão móvel expirada.");
         await tx.insert(mobileSessions).values(record);
       });
     },
@@ -53,6 +58,7 @@ export function createMySqlMobileSessionStore():MobileSessionRotationStore {
           .where(eq(mobileSessions.sessionHash,sessionHash))
           .limit(1))[0];
         if(!hint)return null;
+        const assertCurrent=await lockNativeSessionAuthorization(tx,hint);
         const device=(await tx.select().from(mobileRegisteredDevices)
           .where(eq(mobileRegisteredDevices.deviceHash,hint.deviceHash))
           .limit(1).for("update"))[0];
@@ -63,7 +69,11 @@ export function createMySqlMobileSessionStore():MobileSessionRotationStore {
             isNull(mobileSessions.revokedAtMs),
             gt(mobileSessions.expiresAtMs,now),
           )).limit(1).for("update"))[0];
-        if(!row || row.deviceHash!==hint.deviceHash)return null;
+        const boundaryNow=Math.max(Date.now(),now);
+        assertCurrent(boundaryNow);
+        if(!row || row.deviceHash!==hint.deviceHash || row.userId!==hint.userId ||
+           row.organizationId!==hint.organizationId || row.teamId!==hint.teamId ||
+           row.issuedAtMs>now || row.expiresAtMs<=boundaryNow)return null;
         assertSessionDevice(device,row);
         return row;
       });
@@ -79,13 +89,16 @@ export function createMySqlMobileSessionStore():MobileSessionRotationStore {
         throw new Error("Rotação móvel recusada.");
       const db=await requiredDatabase();
       await db.transaction(async tx=>{
+        const assertCurrent=await lockNativeSessionAuthorization(tx,replacement);
         // All rotation, logout and device revocation contend on the same device row.
         const device=(await tx.select().from(mobileRegisteredDevices)
           .where(eq(mobileRegisteredDevices.deviceHash,replacement.deviceHash)).limit(1).for("update"))[0];
         assertSessionDevice(device,replacement);
         const old=(await tx.select().from(mobileSessions)
           .where(eq(mobileSessions.sessionHash,oldHash)).limit(1).for("update"))[0];
-        if(!old||old.revokedAtMs!==null||old.issuedAtMs>now||old.expiresAtMs<=now||
+        const boundaryNow=Math.max(Date.now(),now);
+        assertCurrent(boundaryNow);
+        if(!old||old.revokedAtMs!==null||old.issuedAtMs>now||old.expiresAtMs<=boundaryNow||
            old.deviceHash!==replacement.deviceHash||old.userId!==replacement.userId||
            old.organizationId!==replacement.organizationId||old.teamId!==replacement.teamId||
            replacement.issuedAtMs!==now||replacement.expiresAtMs!==old.expiresAtMs||

@@ -18,6 +18,8 @@ import {mobileDeviceFingerprint,mobileChallengeProofMessage,mobileDeviceProofMes
 import {pkceS256Challenge} from "../../server/mobileAuthContract";
 import {mobileDeviceEnrollments,mobileRequestNonces} from "../../server/mobileHomologationSchema";
 import {mobileSessions} from "../../server/mobileSessionSchema";
+import {localAuthSessions} from "../../drizzle/localAuthSessionsSchema";
+import {hashLocalSessionId} from "../../server/localAuthSessions";
 import {mobileAuthorizationCodes} from "../../server/mobileAuthorizationCodeSchema";
 import {mobileRegisteredDevices} from "../../server/mobileDeviceRegistrySchema";
 import {hashMobileDeviceIdentifier} from "../../server/mobileDeviceRegistry";
@@ -77,6 +79,24 @@ async function main(){
     assert.equal((await post("/enroll/approve",{deviceId},agent)).status,403);
     const approvals=await Promise.all([post("/enroll/approve",{deviceId},admin),post("/enroll/approve",{deviceId},admin,s2)]);
     assert.deepEqual(approvals.map(r=>r.status).sort(),[200,403]);
+    // Browser code issuance must also contend with the originating signed
+    // cookie's durable registry row. A pre-authorized request cannot insert a
+    // grant after a concurrent logout commits.
+    const otherCookie=await createLocalSessionToken(userId,pw);
+    const otherIdentity=await verifyLocalSessionToken(otherCookie);assert(otherIdentity);
+    const codeCountBefore=(await db.select().from(mobileAuthorizationCodes).where(eq(mobileAuthorizationCodes.deviceHash,deviceHash))).length;
+    let delayedGrant:Promise<{status:number;body:Record<string,unknown>}>|undefined;
+    await db.transaction(async tx=>{
+      await tx.update(localAuthSessions).set({revokedAt:new Date()})
+        .where(eq(localAuthSessions.sessionHash,hashLocalSessionId(otherIdentity.jti)));
+      let settled=false;
+      delayedGrant=post("/authorize",auth,otherCookie,s2).then(result=>{settled=true;return result;});
+      await new Promise(resolve=>setTimeout(resolve,150));
+      assert.equal(settled,false,"PKCE authorization must wait for originating browser session");
+    });
+    assert.equal((await delayedGrant)?.status,403);
+    assert.equal((await db.select().from(mobileAuthorizationCodes).where(eq(mobileAuthorizationCodes.deviceHash,deviceHash))).length,codeCountBefore);
+    console.log("PASS: concurrent browser logout blocks PKCE code issuance at SQL boundary");
     const grant=await post("/authorize",auth,agent);assert.equal(grant.status,200);
     const code=String(grant.body.code),codeWire=mobileDeviceProofMessage("pkce-exchange",code,principal,challenge);
     const exchange={code,codeVerifier,clientId:"axe-despacho-android",redirectUri:"https://app.axe.example/mobile/oauth/callback",proof:makeProof(codeWire)};

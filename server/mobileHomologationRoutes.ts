@@ -2,10 +2,10 @@ import express,{type Express,type Request,type Response} from "express";
 import {createHash,randomBytes} from "node:crypto";
 import {eq} from "drizzle-orm";
 import {z} from "zod";
-import {users,teams,organizations,organizationalUnits} from "../drizzle/schema";
+import {users,teams} from "../drizzle/schema";
 import {getDb} from "./dbLegacy";
-import {authenticateLocalRequest} from "./localAuth";
-import {assertPermission,assertTeamScope,assertSuperAdministrator,getLockedMutationPermission,assertLockedMutationTarget} from "./accessControl";
+import {authenticateLocalRequest,requireOperationalSessionIdentity} from "./localAuth";
+import {assertPermission,assertTeamScope,assertSuperAdministrator} from "./accessControl";
 import {requireActiveTenant,listAuthorizedTenants} from "./tenantOperational";
 import {assertHomologationRouteAccess} from "./qaAccessGate";
 import {requireSameOriginTrpcMutation} from "./_core/trpcCsrf";
@@ -22,6 +22,7 @@ import {createMySqlMobileCodeStore} from "./mobileCodeMySqlStore";
 import {createMySqlMobileSessionStore} from "./mobileSessionMySqlStore";
 import {exchangeMobileCodeWithDeviceProof,rotateMobileSessionWithDeviceProof} from "./mobileBoundSessionService";
 import {validateNativeSessionScope,type NativeAccessRequest} from "./mobileAuthContract";
+import {lockNativeSessionAuthorization} from "./mobileNativeAuthorizationBoundary";
 const hash=(s:string)=>createHash("sha256").update(s,"ascii").digest("hex");
 const opaque=()=>randomBytes(32).toString("base64url");
 const token=z.string().regex(/^[A-Za-z0-9_-]{43}$/);
@@ -73,19 +74,7 @@ async function sessionChallenge(p:NativeAccessRequest,handle:string,operation:
   {kind:"issue"}|{kind:"consume";nonce:string;proof:MobileDeviceProof}){
   const db=await database(),sessionHash=hash(handle),deviceHash=hash(p.deviceId);
   return db.transaction(async tx=>{
-    const user=(await tx.select().from(users).where(eq(users.id,p.userId)).limit(1).for("update"))[0];
-    if(!user?.active||user.operationalRole!=="agente"||user.teamId!==p.teamId)deny();
-    const grants=await getLockedMutationPermission(tx,user,"occurrences.transition","incidents.transition");
-    const team=(await tx.select().from(teams).where(eq(teams.id,p.teamId)).limit(1).for("share"))[0];
-    if(!team?.active||team.organizationId!==p.organizationId)deny();
-    const organization=(await tx.select({active:organizations.active}).from(organizations)
-      .where(eq(organizations.id,p.organizationId)).limit(1).for("share"))[0];
-    if(!organization?.active)deny();
-    if(team.organizationalUnitId!==null){
-      const unit=(await tx.select({active:organizationalUnits.active,organizationId:organizationalUnits.organizationId})
-        .from(organizationalUnits).where(eq(organizationalUnits.id,team.organizationalUnitId)).limit(1).for("share"))[0];
-      if(!unit?.active||unit.organizationId!==p.organizationId)deny();
-    }
+    const assertCurrent=await lockNativeSessionAuthorization(tx,p);
     const device=(await tx.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash)).limit(1).for("update"))[0];
     const row=(await tx.select().from(mobileSessions).where(eq(mobileSessions.sessionHash,sessionHash)).limit(1).for("update"))[0];
     if(!row||row.revokedAtMs!==null||row.deviceHash!==deviceHash||!same(row,p))deny();
@@ -93,7 +82,7 @@ async function sessionChallenge(p:NativeAccessRequest,handle:string,operation:
     const current=(await tx.select().from(mobileRequestNonces).where(eq(mobileRequestNonces.sessionHash,sessionHash)).limit(1).for("update"))[0];
     // Time may have advanced while any of the preceding locking reads waited.
     const now=Date.now();
-    assertLockedMutationTarget(grants,team,p.organizationId,now);
+    assertCurrent(now);
     validateNativeSessionScope({...row,deviceId:p.deviceId},p,now);
     if(operation.kind==="issue"){
       const nonce=opaque(),expiresAtMs=Math.min(now+60_000,row.expiresAtMs);
@@ -186,7 +175,8 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
   });
   route("/authorize",z.object({deviceId:token,codeChallenge:token,state:z.string().regex(/^[A-Za-z0-9_-]{32,128}$/)}).strict(),true,async(req,input)=>{
     const p=await agent(req,input.deviceId);await approved(p);
-    const result=await issueMobileAuthorizationCode(codes,{clientId:config.clientId,redirectUri:config.redirectUri,
+    const browserSession=await requireOperationalSessionIdentity(req,p.userId);
+    const result=await issueMobileAuthorizationCode(createMySqlMobileCodeStore(browserSession),{clientId:config.clientId,redirectUri:config.redirectUri,
       responseType:"code",codeChallengeMethod:"S256",codeChallenge:input.codeChallenge,state:input.state},config,p);
     return {...result,state:input.state,issuer:config.issuer,labOnly:true};
   });

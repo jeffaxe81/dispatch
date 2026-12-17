@@ -62,9 +62,9 @@ const request={
 function credentials(code:string) {
   return {code,codeVerifier:verifier,clientId:config.clientId,redirectUri:config.redirectUri};
 }
-function actor(deviceId:string) {
+function actor(deviceId:string,scope:{userId:number;organizationId:number;teamId:number}) {
   return {
-    deviceId,userId:31,organizationId:44,teamId:55,
+    deviceId,...scope,
     userActive:true,role:"agente",
     serverAuthorizesOrganization:true,serverAuthorizesTeam:true,
   };
@@ -145,32 +145,44 @@ async function main():Promise<void> {
   const thirdHash=hashMobileDeviceIdentifier(thirdId);
   const pair=generateKeyPairSync("ec",{namedCurve:"prime256v1"});
   const publicKeySpki=pair.publicKey.export({format:"der",type:"spki"}).toString("base64url");
-  const bound=actor(mobileDeviceFingerprint(publicKeySpki));
-  const boundHash=hashMobileDeviceIdentifier(bound.deviceId);
+  const boundDevice=mobileDeviceFingerprint(publicKeySpki);
+  const boundHash=hashMobileDeviceIdentifier(boundDevice);
   const hashes=[firstHash,secondHash,thirdHash,boundHash];
   const handleHash=(value:string)=>createHash("sha256").update(value,"ascii").digest("hex");
-  const proof=(operation:"pkce-exchange"|"session-rotate",credential:string,challenge:string)=>
-    ({publicKeySpki,signature:sign("sha256",mobileDeviceProofMessage(operation,credential,bound,challenge),pair.privateKey).toString("base64url")});
   const codeStore=createMySqlMobileCodeStore();
   const sessionStore=createMySqlMobileSessionStore();
   let transactionOpen=false;
+  let orgId:number|undefined,teamId:number|undefined,userId:number|undefined;
   try {
     const [identity]=await observer.query<RowDataPacket[]>("SELECT DATABASE() AS db");
     assert.equal(identity[0]?.db,"dispatch_mobile_auth_ci");
     await assertMigration(observer);
     await assertGpsCaptureUniqueness(observer,locker);
 
+    // Session adapters now require a real current actor, organization and team.
+    const fixture="NATIVE"+randomUUID().replaceAll("-","").slice(0,16);
+    const [org]=await observer.execute<ResultSetHeader>("INSERT INTO organizations(code,name) VALUES (?,?)",[fixture,fixture]);
+    orgId=org.insertId;
+    const [team]=await observer.execute<ResultSetHeader>("INSERT INTO teams(code,name,agency,organization_id) VALUES (?,?,?,?)",[fixture,fixture,"CI",orgId]);
+    teamId=team.insertId;
+    const [user]=await observer.execute<ResultSetHeader>("INSERT INTO users(openId,operationalRole,teamId) VALUES (?,?,?)",[fixture,"agente",teamId]);
+    userId=user.insertId;
+    const scope={userId,organizationId:orgId,teamId};
+    const bound=actor(boundDevice,scope);
+    const proof=(operation:"pkce-exchange"|"session-rotate",credential:string,challenge:string)=>
+      ({publicKeySpki,signature:sign("sha256",mobileDeviceProofMessage(operation,credential,bound,challenge),pair.privateKey).toString("base64url")});
+
     for(const deviceHash of hashes) {
       const record:RegisteredMobileDevice={
-        deviceHash,userId:31,organizationId:44,teamId:55,
+        deviceHash,...scope,
         registeredAtMs:now-10_000,revokedAtMs:null,
       };
       await registerApprovedMobileDevice(record);
     }
-    const first=actor(firstId);
-    const second=actor(secondId);
+    const first=actor(firstId,scope);
+    const second=actor(secondId,scope);
     await assert.rejects(registerApprovedMobileDevice({
-      deviceHash:firstHash,userId:31,organizationId:44,teamId:55,
+      deviceHash:firstHash,...scope,
       registeredAtMs:now-1,revokedAtMs:null
     }),"Unique device hash must prohibit duplicate provisioning");
 
@@ -201,8 +213,8 @@ async function main():Promise<void> {
       codeStore,sessionStore,credentials(sessionGrant.code),first,now+301
     );
     const verified=await verifyMobileSession(sessionStore,native.handle,first,now+350);
-    assert.equal(verified.organizationId,44);
-    assert.equal(verified.teamId,55);
+    assert.equal(verified.organizationId,scope.organizationId);
+    assert.equal(verified.teamId,scope.teamId);
     const [sessionRecords]=await observer.execute<RowDataPacket[]>(
       "SELECT session_hash,device_hash FROM mobile_sessions WHERE device_hash = ?",[firstHash]
     );
@@ -239,7 +251,7 @@ async function main():Promise<void> {
     assert.equal(revokedOnce.length,1);
     assert.equal(Number(revokedOnce[0].revoked_at_ms),now+370);
     await assert.rejects(verifyMobileSession(sessionStore,logoutSession.handle,first,now+381));
-    assert.equal((await verifyMobileSession(sessionStore,native.handle,first,now+381)).teamId,55);
+    assert.equal((await verifyMobileSession(sessionStore,native.handle,first,now+381)).teamId,scope.teamId);
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,{...first,organizationId:999},now+381));
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,second,now+381));
 
@@ -278,7 +290,7 @@ async function main():Promise<void> {
     // A code is consumed in one transaction, then a session is created in
     // another. Force revocation exactly between the two boundaries using
     // real persistent adapters; no session may escape the revoked device.
-    const third=actor(thirdId);
+    const third=actor(thirdId,scope);
     const gapGrant=await issueMobileAuthorizationCode(codeStore,request,config,third,now+710);
     let createReached=false;
     const revokeDuringCreate={...sessionStore,async create(row:Parameters<typeof sessionStore.create>[0]){
@@ -311,6 +323,34 @@ async function main():Promise<void> {
       await assert.rejects(exchangeMobileCodeWithDeviceProof(codeStore,sessionStore,credentials(grant.code),bound,p,time+2));
       return session;
     };
+    // An initially valid exchange can lose permission after consuming its code,
+    // before the separate INSERT transaction starts. Force the SQL user lock
+    // to hold withdrawal until the real session adapter is waiting.
+    const actorGrant=await issueMobileAuthorizationCode(codeStore,request,config,bound,now+714);
+    let actorBoundaryConfirmed=false;
+    const actorDenied={...sessionStore,async create(row:Parameters<typeof sessionStore.create>[0]){
+      await locker.beginTransaction();transactionOpen=true;
+      await locker.execute("UPDATE users SET active=false WHERE id=?",[scope.userId]);
+      let settled=false;
+      const pending=sessionStore.create(row).then(()=>{settled=true;return "allowed";},()=>{settled=true;return "denied";});
+      await sleep(120);
+      assert.equal(settled,false,"session INSERT must wait for locked actor");
+      await locker.commit();transactionOpen=false;
+      try{assert.equal(await pending,"denied");}
+      finally{await observer.execute("UPDATE users SET active=true WHERE id=?",[scope.userId]);}
+      actorBoundaryConfirmed=true;
+      throw new Error("Actor withdrawal confirmed");
+    }};
+    await assert.rejects(exchangeMobileCodeWithDeviceProof(codeStore,actorDenied,credentials(actorGrant.code),bound,
+      proof("pkce-exchange",actorGrant.code,request.codeChallenge),now+715));
+    assert.equal(actorBoundaryConfirmed,true);
+    const [actorSpent]=await observer.execute<RowDataPacket[]>(
+      "SELECT consumed_at_ms FROM mobile_authorization_codes WHERE code_hash=?",[handleHash(actorGrant.code)]);
+    assert.equal(Number(actorSpent[0].consumed_at_ms),now+715);
+    const [actorSessions]=await observer.execute<RowDataPacket[]>("SELECT COUNT(*) AS total FROM mobile_sessions WHERE device_hash=?",[boundHash]);
+    assert.equal(Number(actorSessions[0].total),0);
+    console.log("PASS: actor withdrawal between code consumption and SQL session issuance leaves code spent and no session");
+
     const rotating=await makeBoundSession(now+720);
     const independent=await makeBoundSession(now+730);
     // Force a duplicate primary key INSERT after retirement; MySQL must undo retirement.
@@ -319,6 +359,26 @@ async function main():Promise<void> {
       organizationId:bound.organizationId,teamId:bound.teamId,issuedAtMs:now+740,
       expiresAtMs:rotating.expiresAtMs,revokedAtMs:null
     },now+740));
+    await verifyMobileSession(sessionStore,rotating.handle,bound,now+741);
+    // Withdrawal after the initial active read must still prevent retirement
+    // and successor insertion at the rotation transaction boundary.
+    let rotationBoundaryConfirmed=false;
+    const denyRotation={...sessionStore,async rotate(old:Parameters<typeof sessionStore.rotate>[0],replacement:Parameters<typeof sessionStore.rotate>[1],time:number){
+      await locker.beginTransaction();transactionOpen=true;
+      await locker.execute("UPDATE organizations SET active=false WHERE id=?",[scope.organizationId]);
+      let settled=false;
+      const pending=sessionStore.rotate(old,replacement,time).then(()=>{settled=true;return "allowed";},()=>{settled=true;return "denied";});
+      await sleep(120);
+      assert.equal(settled,false,"rotation must wait for locked organization");
+      await locker.commit();transactionOpen=false;
+      try{assert.equal(await pending,"denied");}
+      finally{await observer.execute("UPDATE organizations SET active=true WHERE id=?",[scope.organizationId]);}
+      rotationBoundaryConfirmed=true;
+      throw new Error("Organization withdrawal confirmed");
+    }};
+    await assert.rejects(rotateMobileSessionWithDeviceProof(denyRotation,rotating.handle,bound,
+      proof("session-rotate",rotating.handle,"-"),now+741));
+    assert.equal(rotationBoundaryConfirmed,true);
     await verifyMobileSession(sessionStore,rotating.handle,bound,now+741);
     const rp=proof("session-rotate",rotating.handle,"-");
     const attemptsRotate=await Promise.allSettled(Array.from({length:12},()=>
@@ -396,7 +456,7 @@ async function main():Promise<void> {
 
     // A known, revoked device remains blocked even after attempted re-enroll.
     await assert.rejects(registerApprovedMobileDevice({
-      deviceHash:firstHash,userId:31,organizationId:44,teamId:55,
+      deviceHash:firstHash,...scope,
       registeredAtMs:now+900,revokedAtMs:null
     }));
     process.stdout.write("PASS: MySQL 8.4 migration 0025; PKCE single-use; multi-connection lock; session and device revocation.\\n");
@@ -408,6 +468,9 @@ async function main():Promise<void> {
       await observer.execute("DELETE FROM mobile_authorization_codes WHERE device_hash=?",[hash]).catch(()=>{});
       await observer.execute("DELETE FROM mobile_registered_devices WHERE device_hash=?",[hash]).catch(()=>{});
     }
+    if(userId!==undefined)await observer.execute("DELETE FROM users WHERE id=?",[userId]).catch(()=>{});
+    if(teamId!==undefined)await observer.execute("DELETE FROM teams WHERE id=?",[teamId]).catch(()=>{});
+    if(orgId!==undefined)await observer.execute("DELETE FROM organizations WHERE id=?",[orgId]).catch(()=>{});
     await locker.end().catch(()=>{});
     await observer.end().catch(()=>{});
   }

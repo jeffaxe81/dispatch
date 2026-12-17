@@ -11,6 +11,8 @@ import { mobileRegisteredDevices } from "./mobileDeviceRegistrySchema";
 import { assertRegisteredMobileDevice } from "./mobileDeviceRegistry";
 import { revokeRegisteredMobileDeviceHash } from "./mobileDeviceMySqlRegistry";
 import type { MobileCodeRecord, MobileCodeStore } from "./mobileAuthCodes";
+import { lockNativeSessionAuthorization } from "./mobileNativeAuthorizationBoundary";
+import type { LocalSessionIdentity } from "./localAuthSessions";
 
 async function requireMobileDatabase() {
   const db=await getDb();
@@ -27,17 +29,21 @@ function assertGrantDevice(device:typeof mobileRegisteredDevices.$inferSelect|un
     issuedAtMs:grant.issuedAtMs,
   });
 }
-export function createMySqlMobileCodeStore():MobileCodeStore {
+export function createMySqlMobileCodeStore(browserIdentity?:LocalSessionIdentity):MobileCodeStore {
   return {
     async put(record:MobileCodeRecord) {
       const db=await requireMobileDatabase();
       await db.transaction(async tx=>{
+        const assertCurrent=await lockNativeSessionAuthorization(tx,record,browserIdentity);
         // Lock enrollment BEFORE inserting the code. A concurrent revoke
         // cannot interleave between checking the device and insertion.
         const device=(await tx.select().from(mobileRegisteredDevices)
           .where(eq(mobileRegisteredDevices.deviceHash,record.deviceHash))
           .limit(1).for("update"))[0];
         assertGrantDevice(device,record);
+        const boundaryNow=Math.max(Date.now(),record.issuedAtMs);
+        assertCurrent(boundaryNow);
+        if(record.expiresAtMs<=boundaryNow)throw new Error("Código móvel expirado.");
         await tx.insert(mobileAuthorizationCodes).values(record);
       });
     },
@@ -50,6 +56,7 @@ export function createMySqlMobileCodeStore():MobileCodeStore {
           .where(eq(mobileAuthorizationCodes.codeHash,codeHash))
           .limit(1))[0];
         if(!hint)return null;
+        const assertCurrent=await lockNativeSessionAuthorization(tx,hint);
         const device=(await tx.select().from(mobileRegisteredDevices)
           .where(eq(mobileRegisteredDevices.deviceHash,hint.deviceHash))
           .limit(1).for("update"))[0];
@@ -58,9 +65,12 @@ export function createMySqlMobileCodeStore():MobileCodeStore {
         const found=(await tx.select().from(mobileAuthorizationCodes)
           .where(eq(mobileAuthorizationCodes.codeHash,codeHash))
           .limit(1).for("update"))[0];
-        if(!found || found.deviceHash!==hint.deviceHash ||
+        const boundaryNow=Math.max(Date.now(),now);
+        assertCurrent(boundaryNow);
+        if(!found || found.deviceHash!==hint.deviceHash || found.userId!==hint.userId ||
+           found.organizationId!==hint.organizationId || found.teamId!==hint.teamId ||
            found.consumedAtMs!==null || found.revokedAtMs!==null ||
-           found.expiresAtMs<=now || found.issuedAtMs>now)return null;
+           found.expiresAtMs<=boundaryNow || found.issuedAtMs>now)return null;
         assertGrantDevice(device,found);
         await tx.update(mobileAuthorizationCodes)
           .set({consumedAtMs:now})
