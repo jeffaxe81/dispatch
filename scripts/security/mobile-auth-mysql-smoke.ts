@@ -103,6 +103,7 @@ async function assertMigration(conn:Connection) {
 async function checkFieldSnapshot(conn:Connection,now:number){
   const prefix="FS"+randomUUID().replaceAll("-","").slice(0,12);
   const orgs:number[]=[],teamIds:number[]=[],userIds:number[]=[],incidentIds:number[]=[];
+  let phase="fixture";
   try {
     for(let n=0;n<2;n++){
       const [org]=await conn.execute<ResultSetHeader>(
@@ -113,7 +114,7 @@ async function checkFieldSnapshot(conn:Connection,now:number){
         [prefix+n,"Synthetic team","CI",org.insertId]);
       teamIds.push(team.insertId);
       const [user]=await conn.execute<ResultSetHeader>(
-        "INSERT INTO users (openId,operationalRole,teamId,active) VALUES (?,'agente',?,true)",
+        "INSERT INTO users (openId,operational_role,teamId,active) VALUES (?,'agente',?,true)",
         [prefix+n,team.insertId]);
       userIds.push(user.insertId);
     }
@@ -121,7 +122,7 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       const n=i===52?1:0;
       const state=i===0||i===1||i===52?"aceita":"concluida";
       const [created]=await conn.execute<ResultSetHeader>(
-        "INSERT INTO incidents (code,status,category,address,description,latitude,longitude,assigned_team_id,created_by_user_id) VALUES (?,?,?,?,?,0,0,?,?)",
+        "INSERT INTO incidents (code,incident_status,category,address,description,latitude,longitude,assigned_team_id,created_by_user_id) VALUES (?,?,?,?,?,0,0,?,?)",
         [prefix+"-"+i,state,"Synthetic category","Synthetic address","Synthetic description",teamIds[n],userIds[n]]);
       incidentIds.push(created.insertId);
       await conn.execute("INSERT INTO incident_tenant_scopes (incident_id,organization_id) VALUES (?,?)",
@@ -131,6 +132,7 @@ async function checkFieldSnapshot(conn:Connection,now:number){
     await conn.execute("UPDATE incident_tenant_scopes SET organization_id=? WHERE incident_id=?",[orgs[1],incidentIds[51]]);
     const binding={userId:userIds[0],teamId:teamIds[0],organizationId:orgs[0],
       deviceId:"CI_FIELD_SNAPSHOT_DEVICE",issuedAtMs:now,expiresAtMs:now+60_000};
+    phase="query-and-counts";
     const snapshot=await readCandidateFieldSnapshot(binding);
     assert.equal(snapshot.total,51);
     assert.equal(snapshot.activeCount,2);
@@ -141,9 +143,16 @@ async function checkFieldSnapshot(conn:Connection,now:number){
     assert.ok(!("requesterContact" in snapshot.rows[0].incident));
     assert.deepEqual(await readCandidateFieldSnapshot({...binding,organizationId:orgs[1]}),
       {rows:[],total:0,activeCount:0});
+    phase="inactive-team";
     await conn.execute("UPDATE teams SET active=false WHERE id=?",[teamIds[0]]);
     assert.deepEqual(await readCandidateFieldSnapshot(binding),{rows:[],total:0,activeCount:0});
     console.log("PASS: single-statement field snapshot — bounded rows, full counts, tenant isolation and inactive team.");
+  } catch(error) {
+    // Safe diagnostic: report a fixed phase and allowlisted SQL error code only.
+    const e=error as {code?:unknown;cause?:{code?:unknown}};
+    const code=e?.cause?.code??e?.code;
+    console.error("Field snapshot phase:",phase,"code:",typeof code==="string"&&/^(ER_[A-Z0-9_]+|ERR_ASSERTION)$/.test(code)?code:"UNKNOWN");
+    throw error;
   } finally {
     for(const id of incidentIds)await conn.execute("DELETE FROM incidents WHERE id=?",[id]);
     for(const id of userIds)await conn.execute("DELETE FROM users WHERE id=?",[id]);
