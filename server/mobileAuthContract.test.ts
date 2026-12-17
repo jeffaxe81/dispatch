@@ -47,6 +47,12 @@ describe("Android native auth contract, disabled until secure backend integratio
       expect(()=>pkceS256Challenge(bad)).toThrow(/não autorizado/);
       expect(verifyPkceS256(bad,challenge)).toBe(false);
     });
+  it.each(["\n","\r","\u2028","\u2029"])("rejects trailing line terminators in OAuth fields",suffix=>{
+    expect(()=>pkceS256Challenge(verifier+suffix)).toThrow();
+    expect(verifyPkceS256(verifier+suffix,challenge)).toBe(false);
+    expect(()=>validateMobileAuthorizationRequest({...request,state:state+suffix},config)).toThrow();
+    expect(()=>validateMobileAuthorizationRequest({...request,codeChallenge:challenge+suffix},config)).toThrow();
+  });
   it("prevents algorithm downgrade to PKCE plain",()=>{
     expect(()=>validateMobileAuthorizationRequest({...request,codeChallengeMethod:"plain" as "S256"},config)).toThrow();
   });
