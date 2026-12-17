@@ -229,6 +229,19 @@ describe("dormant durable Android mobile sessions (no routes enabled)",()=>{
     };
     await expect(verifyMobileSession(fake,env.handle,actor,now+200)).rejects.toThrow();
   });
+  it("rejects control suffixes before consulting session storage",async()=>{
+    const env=await activeSession();
+    const reader=vi.spyOn(env.sessions,"readActive");
+    await expect(verifyMobileSession(env.sessions,env.handle+"\n",actor,now+200)).rejects.toThrow();
+    await expect(verifyMobileSession(env.sessions,env.handle,{...actor,deviceId:deviceId+"\r"},now+200)).rejects.toThrow();
+    expect(reader).not.toHaveBeenCalled();
+  });
+  it("rejects a session returned under the wrong digest",async()=>{
+    const env=await activeSession();
+    const original=env.sessions.readActive;
+    env.sessions.readActive=async(hash,time)=>{const row=await original(hash,time);return row?{...row,sessionHash:"0".repeat(64)}:null;};
+    await expect(verifyMobileSession(env.sessions,env.handle,actor,now+200)).rejects.toThrow();
+  });
   it("revocation is durable: already-issued handles remain denied after client relaunch",async()=>{
     const env=await activeSession();
     const handle=env.handle;
