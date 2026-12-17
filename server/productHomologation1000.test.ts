@@ -80,14 +80,16 @@ describe("Module C: 100 tenant/team authorization scope cases",()=>{
     const allowedOrg=activeOrg===undefined||activeOrg===null||activeOrg===2;
     // Explicit fixture truth table: matchModes order is same tenant/unit/team,
     // foreign tenant, foreign unit with same team, other team, foreign tenant.
-    // Composite grants cannot bypass tenant isolation or a mismatched unit
-    // through an equal team identifier. Malformed global grants are denied.
+    // Every supplied scope identifier constrains the grant, including optional
+    // unit/team identifiers on organization, unit and group roles.
+    // Neither an equal team nor a broader role can override a mismatch.
+    // Malformed global grants are denied.
     const expectedMatches: Record<(typeof scopes)[number], readonly boolean[]> = {
       global: [false, false, false, false, false],
-      organizacao: [true, false, false, true, false],
-      unidade: [true, false, false, true, false],
+      organizacao: [true, false, false, false, false],
+      unidade: [true, false, false, false, false],
       equipe: [true, false, false, false, false],
-      grupo: [true, false, false, true, false],
+      grupo: [true, false, false, false, false],
     };
     const allowed = expectedMatches[scope][matchModes.indexOf(match)];
     expect(evaluateTeamScope([assigned],team,activeOrg)).toBe(allowedOrg&&allowed);

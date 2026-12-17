@@ -6,6 +6,7 @@ on:
       - 'server/workShiftOperations*'
       - 'server/accessControl*'
       - 'server/accessPolicies*'
+      - 'server/productHomologation1000.test.ts'
       - 'server/workShiftSchedule*'
       - 'server/workShiftService*'
       - 'server/test/workShiftMysqlEnvironment.ts'
