@@ -150,7 +150,7 @@ export function validateMobileCallback(
         !rawValue || rawValue.includes("+")) return deny();
     let value: string;
     try { value = decodeURIComponent(rawValue); } catch { return deny(); }
-    if (!/^[\x21-\x7e]+$/.test(value)) return deny();
+    if (!value || /[^\x21-\x7e]/.test(value)) return deny();
     params.set(name, value);
   }
 
