@@ -20,7 +20,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant } from "./tenantOperational";
-import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, recordTeamLocation, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, setDbForTesting } from "./dbLegacy";
+import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -765,6 +765,9 @@ async function pwaCase() {
       move(b,"aceita","em_atendimento",accepted.statusRevision),
     ]);
     expect(competingTransitions.map(result=>result.status).sort((x,y)=>x-y)).toEqual([200,409]);
+    // Retry after a lost response: the same explicit CAS may not create a second event.
+    expect((await move(b,"aceita","em_atendimento",accepted.statusRevision)).status).toBe(409);
+    expect((await respond(a,secondDispatch.statusRevision,true)).status).toBe(409);
     const startedRevision=accepted.statusRevision+1;
     expect((await move(a,"em_atendimento","pausada",startedRevision)).status).toBe(200);
     expect((await move(b,"pausada","em_atendimento",startedRevision+1)).status).toBe(200);
@@ -774,6 +777,10 @@ async function pwaCase() {
     expect(resumed).toMatchObject({status:"em_atendimento",statusRevision:startedRevision+2});
     expect(await db.select().from(incidentEvents).where(and(
       eq(incidentEvents.incidentId,occurrence.id),eq(incidentEvents.eventType,"status_changed"),
+    ))).toHaveLength(3);
+
+    expect(await db.select().from(auditLogs).where(and(
+      eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,occurrence.id),eq(auditLogs.action,"status_transition"),
     ))).toHaveLength(3);
 
     const gps = { teamId: team.id, latitude: -27.0, longitude: -48.0, accuracyMeters: 10, capturedAt: new Date() };
@@ -953,12 +960,24 @@ async function pwaCase() {
       expect((await centralRequest(node, "teams.recordLocation", {
         ...authorized, mutation: true, input: gps,
       })).status).toBe(401);
+      expect((await move(node,"em_atendimento","pausada",resumed.statusRevision)).status).toBe(401);
+      expect((await respond(node,secondDispatch.statusRevision,true)).status).toBe(401);
     }
     // Simulate a GPS operation which passed earlier HTTP authorization but
     // reaches the write boundary after the profile replacement committed.
     await expect(recordTeamLocation({
       ...gps,capturedAt:new Date(),userId:agent.id,session:dispatchSession,expectedTenantId:orgA.id,
     })).rejects.toThrow(/expirada ou revogada/);
+    await expect(transitionIncident({
+      incidentId:occurrence.id,actorUserId:agent.id,session:dispatchSession,
+      expectedStatus:"em_atendimento",expectedStatusRevision:resumed.statusRevision,nextStatus:"pausada",
+      note:"Synthetic delayed write after revocation",
+    })).rejects.toThrow(/expirada ou revogada/);
+    const [afterReplay]=await db.select().from(incidents).where(eq(incidents.id,occurrence.id));
+    expect(afterReplay).toMatchObject({status:"em_atendimento",statusRevision:resumed.statusRevision});
+    expect(await db.select().from(incidentEvents).where(and(
+      eq(incidentEvents.incidentId,occurrence.id),eq(incidentEvents.eventType,"status_changed"),
+    ))).toHaveLength(3);
     const locations = await db.select({ id: teamLocations.id }).from(teamLocations)
       .where(eq(teamLocations.teamId, team.id));
     expect(locations).toHaveLength(2);

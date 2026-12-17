@@ -88,6 +88,7 @@ function baseIncident(id: number, teamId: number): Incident {
     id,
     code: "DSP-HOMO-" + id,
     status: "triagem",
+    statusRevision: 1,
     priority: "alta",
     category: "Teste operacional",
     origin: "central",
@@ -130,7 +131,7 @@ function initialize(id: number) {
     actorUserId,
     teamId: assignedTeamId,
   }: { actorUserId: number; teamId: number }) => {
-    current = { ...current, status: "despachada", assignedTeamId };
+    current = { ...current, status: "despachada", assignedTeamId, statusRevision: current.statusRevision + 1 };
     log.push({ operation: "assign", actor: actorUserId, status: current.status });
     return { ...current };
   });
@@ -138,7 +139,7 @@ function initialize(id: number) {
     actorUserId,
     accepted,
   }: { actorUserId: number; accepted: boolean }) => {
-    current = { ...current, status: accepted ? "aceita" : "aguardando_despacho" };
+    current = { ...current, status: accepted ? "aceita" : "aguardando_despacho", statusRevision: current.statusRevision + 1 };
     log.push({ operation: "response", actor: actorUserId, status: current.status });
     return { ...current };
   });
@@ -146,7 +147,7 @@ function initialize(id: number) {
     actorUserId,
     nextStatus,
   }: { actorUserId: number; nextStatus: Incident["status"] }) => {
-    current = { ...current, status: nextStatus };
+    current = { ...current, status: nextStatus, statusRevision: current.statusRevision + 1 };
     log.push({ operation: "transition", actor: actorUserId, status: nextStatus });
     return { ...current };
   });
@@ -202,13 +203,14 @@ describe("Homologacao isolada do ciclo operacional de Despacho", () => {
     });
     expect(accepted.status).toBe("aceita");
     const inProgress = await agent.incidents.transition({
-      incidentId, nextStatus: "em_atendimento", note: "Chegada simulada ao local",
+      incidentId, nextStatus: "em_atendimento", expectedStatus: "aceita", expectedStatusRevision: accepted.statusRevision, note: "Chegada simulada ao local",
     });
     expect(inProgress.status).toBe("em_atendimento");
     const completed = await agent.incidents.transition({
-      incidentId, nextStatus: "concluida", note: "Atendimento simulado concluido",
+      incidentId, nextStatus: "concluida", expectedStatus: "em_atendimento", expectedStatusRevision: inProgress.statusRevision, note: "Atendimento simulado concluido",
     });
     expect(completed.status).toBe("concluida");
+    expect(completed.statusRevision).toBe(newIncident.statusRevision + 4);
     const audit = await admin.incidents.audit({ incidentId });
     const timeline = await admin.incidents.timeline({ incidentId });
     expect(audit).toHaveLength(5);
@@ -222,6 +224,30 @@ describe("Homologacao isolada do ciclo operacional de Despacho", () => {
     expect(mocks.assertTeamScope).toHaveBeenCalledWith(
       expect.objectContaining({ teamId }), teamId, "occurrences.close",
     );
+  });
+
+  it("blocks stale revisions, stale status and duplicate explicit transition without persistence", async () => {
+    const incidentId=17001, teamId=initialize(incidentId);
+    current={...current,status:"aceita",statusRevision:7,assignedTeamId:teamId};
+    const agent=appRouter.createCaller(actor("agente",teamId,777));
+    const input={incidentId,nextStatus:"em_atendimento" as const,expectedStatus:"aceita" as const,expectedStatusRevision:7,note:"Synthetic transition"};
+    await expect(agent.incidents.transition({...input,expectedStatusRevision:6})).rejects.toMatchObject({code:"CONFLICT"});
+    await expect(agent.incidents.transition({...input,expectedStatus:"pausada"})).rejects.toMatchObject({code:"CONFLICT"});
+    expect(mocks.transitionIncident).not.toHaveBeenCalled();
+    await expect(agent.incidents.transition(input)).resolves.toMatchObject({status:"em_atendimento",statusRevision:8});
+    await expect(agent.incidents.transition(input)).rejects.toMatchObject({code:"CONFLICT"});
+    expect(mocks.transitionIncident).toHaveBeenCalledTimes(1);
+    expect(log).toHaveLength(1);
+  });
+
+  it("authorization precedes stale revision disclosure", async () => {
+    const incidentId=17002, teamId=initialize(incidentId);
+    current={...current,status:"aceita",statusRevision:7,assignedTeamId:teamId};
+    const outsider=appRouter.createCaller(actor("agente",teamId+1,778));
+    await expect(outsider.incidents.transition({
+      incidentId,nextStatus:"em_atendimento",expectedStatus:"aceita",expectedStatusRevision:6,note:"Synthetic outsider",
+    })).rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(mocks.transitionIncident).not.toHaveBeenCalled();
   });
 
   it.each(cases(12021))("$key - despacho duplicado ou após encerramento não alcança persistência", async ({ i }) => {

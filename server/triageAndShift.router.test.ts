@@ -62,6 +62,7 @@ const triageIncident = {
     id: 21,
     code: "OCR-2026-TRIAGE",
     status: "triagem" as const,
+    statusRevision: 1,
     priority: "alta" as const,
     category: "Triagem urbana",
     origin: "central" as const,
@@ -92,7 +93,7 @@ describe("triagem e jornada operacional após a migração", () => {
     mocks.assertPermission.mockResolvedValue(undefined);
     mocks.assertTeamScope.mockResolvedValue(undefined);
     mocks.getIncidentById.mockResolvedValue(triageIncident);
-    mocks.transitionIncident.mockResolvedValue({ ...triageIncident.incident, status: "aguardando_despacho" });
+    mocks.transitionIncident.mockResolvedValue({ ...triageIncident.incident, status: "aguardando_despacho", statusRevision: 2 });
     mocks.updateTeamShift.mockResolvedValue(undefined);
   });
 
