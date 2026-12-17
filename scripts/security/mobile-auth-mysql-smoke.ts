@@ -22,7 +22,7 @@ import {
 } from "../../server/mobileDeviceMySqlRegistry";
 import {
   issueSessionAfterCodeRedemption,
-  verifyMobileSession,
+  verifyMobileSession, revokeMobileSession,
 } from "../../server/mobileSessionService";
 
 function isolatedUrl(): string {
@@ -164,6 +164,27 @@ async function main():Promise<void> {
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,{...first,teamId:999},now+350));
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,first,native.expiresAtMs));
 
+    // Per-session logout must not revoke another session of the same device.
+    // Concurrent retries must preserve the first committed logout timestamp.
+    const logoutGrant=await issueMobileAuthorizationCode(codeStore,request,config,first,now+360);
+    const logoutSession=await issueSessionAfterCodeRedemption(
+      codeStore,sessionStore,credentials(logoutGrant.code),first,now+361
+    );
+    await Promise.all(Array.from({length:12},()=>
+      revokeMobileSession(sessionStore,logoutSession.handle,now+370)
+    ));
+    await revokeMobileSession(sessionStore,logoutSession.handle,now+380);
+    const [revokedOnce]=await observer.execute<RowDataPacket[]>(
+      "SELECT revoked_at_ms FROM mobile_sessions WHERE device_hash=? AND revoked_at_ms IS NOT NULL",
+      [firstHash]
+    );
+    assert.equal(revokedOnce.length,1);
+    assert.equal(Number(revokedOnce[0].revoked_at_ms),now+370);
+    await assert.rejects(verifyMobileSession(sessionStore,logoutSession.handle,first,now+381));
+    assert.equal((await verifyMobileSession(sessionStore,native.handle,first,now+381)).teamId,55);
+    await assert.rejects(verifyMobileSession(sessionStore,native.handle,{...first,organizationId:999},now+381));
+    await assert.rejects(verifyMobileSession(sessionStore,native.handle,second,now+381));
+
     // Revocation invalidates both already issued grants and future issuance.
     const pendingSecond=await issueMobileAuthorizationCode(codeStore,request,config,second,now+400);
     const existingSecond=await issueMobileAuthorizationCode(codeStore,request,config,second,now+401);
@@ -223,7 +244,7 @@ async function main():Promise<void> {
     await revokeRegisteredMobileDeviceHash(firstHash,now+802);
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,first,now+803));
     const [firstSessions]=await observer.execute<RowDataPacket[]>(
-      "SELECT revoked_at_ms FROM mobile_sessions WHERE device_hash=?",[firstHash]
+      "SELECT revoked_at_ms FROM mobile_sessions WHERE session_hash=?",[sessionRecords[0].session_hash]
     );
     assert.equal(Number(firstSessions[0]?.revoked_at_ms),now+800);
 

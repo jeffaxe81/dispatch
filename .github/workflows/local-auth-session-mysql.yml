@@ -14,6 +14,20 @@ on:
       - 'server/tenantAwareAppRouter.ts'
       - 'server/_core/storageProxy.ts'
       - '.github/workflows/local-auth-session-mysql.yml'
+  push:
+    branches: ["integration/master-30-frentes"]
+    paths:
+      - 'server/localAuth*'
+      - 'server/dbLegacy.ts'
+      - 'server/routers.ts'
+      - 'drizzle/**'
+      - 'drizzle.config.ts'
+      - 'scripts/security/session-mysql-smoke.ts'
+      - 'scripts/security/storage-http-mysql-smoke.ts'
+      - 'server/storage.ts'
+      - 'server/tenantAwareAppRouter.ts'
+      - 'server/_core/storageProxy.ts'
+      - '.github/workflows/local-auth-session-mysql.yml'
   workflow_dispatch: {}
 
 permissions:
@@ -54,6 +68,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Node.js 24
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:

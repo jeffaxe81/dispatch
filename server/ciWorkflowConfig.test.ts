@@ -99,3 +99,27 @@ describe("workflow de qualidade do GitHub", () => {
     expect(workflowSource).not.toContain("pull_request_target");
   });
 });
+
+describe("isolated MySQL authentication gates on the integration branch", () => {
+  it.each([
+    ["mobile-auth-mysql.yml", "dispatch_mobile_auth_ci", "scripts/security/mobile-auth-mysql-smoke.ts"],
+    ["local-auth-session-mysql.yml", "dispatch_auth_ci", "scripts/security/session-mysql-smoke.ts"],
+  ])("%s runs authenticated-session regressions before integration", (file, db, smoke) => {
+    const source = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8");
+    const config = YAML.parse(source);
+    expect(config.on.push.branches).toContain("integration/master-30-frentes");
+    expect(config.on.push.paths).toContain(smoke);
+    expect(config.permissions).toEqual({ contents: "read" });
+    const job = Object.values(config.jobs)[0] as {
+      env: Record<string, string>;
+      services: { mysql: { image: string } };
+      steps: Array<{ uses?: string; with?: Record<string, unknown>; run?: string }>;
+    };
+    expect(job.services.mysql.image).toBe("mysql:8.4");
+    expect(job.env.DATABASE_URL).toContain("127.0.0.1:3306/" + db);
+    expect(job.env.NODE_ENV).toBe("test");
+    expect(job.steps.find(step => step.uses?.startsWith("actions/checkout@"))?.with?.["persist-credentials"]).toBe(false);
+    expect(job.steps.some(step => step.run?.includes(smoke))).toBe(true);
+    expect(source).not.toMatch(/\bsecrets\s*\./i);
+  });
+});
