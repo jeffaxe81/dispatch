@@ -73,6 +73,9 @@ export async function readAuthenticatedLabFieldSnapshot(handle:string,trustedUse
     current.deviceId!==deviceId||current.teamId!==binding.teamId)deny();
   const after=deps.now();
   if(after<before)deny();
-  await verifyMobileSession(deps.store,handle,current,after);
+  const confirmed=await verifyMobileSession(deps.store,handle,current,after);
+  // A response must remain bound to the same session issuance, not merely
+  // the same user/team. A replaced or prolonged row cannot release old data.
+  if(confirmed.issuedAtMs!==binding.issuedAtMs||confirmed.expiresAtMs!==binding.expiresAtMs)deny();
   return snapshot;
 }
