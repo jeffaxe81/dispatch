@@ -477,8 +477,38 @@ async function checkFieldSnapshot(conn:Connection,now:number){
     try{
       await registerApprovedMobileDevice({deviceHash:fixtureHash,userId:binding.userId,
         organizationId:binding.organizationId,teamId:binding.teamId,registeredAtMs:now-1000,revokedAtMs:null});
+      // Authenticate the exact field principal using native-generated PKCE and
+      // the enrolled test key. Use the resulting session for the ENTIRE field flow.
+      const fixtureKey=generateKeyPairSync("ec",{namedCurve:"prime256v1"});
+      const fixtureScope={deviceHash:fixtureHash,userId:binding.userId,
+        organizationId:binding.organizationId,teamId:binding.teamId};
+      await enrollApprovedMobileKey({...fixtureScope,issuedAtMs:now-1},
+        fixtureKey.publicKey.export({type:"spki",format:"der"}).toString("base64url"));
+      const fixtureProofs=createMySqlDeviceProofStore();
       const grant=await issueMobileAuthorizationCode(fixtureCodes,request,config,fixturePrincipal,now);
-      const session=await issueSessionAfterCodeRedemption(fixtureCodes,fixtureSessions,credentials(grant.code),fixturePrincipal,now+1);
+      const proof=await issueDeviceProofChallenge(fixtureProofs,{...fixtureScope,codeHash:deviceProofCodeHash(grant.code)},now);
+      const baseline={...credentials(grant.code),nonce:proof.nonce,
+        signature:sign("sha256",deviceProofMessage(proof),fixtureKey.privateKey).toString("base64url")};
+      let fieldCodeHash="";
+      const exchanged=await exchangeOverIsolatedHttps(baseline,fixturePrincipal,now+1,async(codeChallenge,state)=>{
+        const generatedGrant=await issueMobileAuthorizationCode(fixtureCodes,{...request,codeChallenge,state},config,fixturePrincipal,now);
+        fieldCodeHash=deviceProofCodeHash(generatedGrant.code);
+        const generatedProof=await issueDeviceProofChallenge(fixtureProofs,{...fixtureScope,codeHash:fieldCodeHash},now);
+        const callback=config.redirectUri+"?code="+encodeURIComponent(generatedGrant.code)+"&state="+encodeURIComponent(state)+"&iss="+encodeURIComponent(config.issuer);
+        return [callback,generatedProof.nonce,generatedProof.deviceHash,String(generatedProof.userId),
+          String(generatedProof.organizationId),String(generatedProof.teamId),generatedProof.codeHash,
+          String(generatedProof.issuedAtMs),String(generatedProof.expiresAtMs),
+          sign("sha256",deviceProofMessage(generatedProof),fixtureKey.privateKey).toString("base64url")];
+      });
+      assert.ok(exchanged.generated);
+      const session=exchanged.generated;
+      assert.notEqual(session.handle,exchanged.session.handle);
+      await revokeMobileSession(fixtureSessions,exchanged.session.handle,now+2);
+      await assert.rejects(verifyMobileSession(fixtureSessions,exchanged.session.handle,fixturePrincipal,now+2));
+      await verifyMobileSession(fixtureSessions,session.handle,fixturePrincipal,now+2);
+      const [fieldConsumed]=await conn.execute<RowDataPacket[]>(
+        "SELECT consumed_at_ms FROM mobile_device_proof_challenges WHERE code_hash=?",[fieldCodeHash]);
+      assert.equal(Number(fieldConsumed[0]?.consumed_at_ms),now+1);
       const deps={store:fixtureSessions,resolve:async()=>fixturePrincipal,
         read:readCandidateFieldSnapshot,now:()=>now+2};
       const authenticated=await readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,deps);
@@ -539,6 +569,7 @@ async function checkFieldSnapshot(conn:Connection,now:number){
         await assert.rejects(cmd(incidentIds[0],"start",1,revoked.handle));
         console.log("PASS: revoked native session denied on both HTTPS field endpoints.");
       });
+      console.log("PASS: same native PKCE session authorized identity, GPS, six commands and synchronized field snapshots.");
       await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,fix,now+3));
       // A fresh fix alone does not bypass the durable team cadence.
       await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,{...fix,capturedAtMs:now+1_002},now+1_002));
@@ -576,6 +607,8 @@ async function checkFieldSnapshot(conn:Connection,now:number){
     }finally{
       await conn.execute("DELETE FROM team_locations WHERE team_id=?",[binding.teamId]);
       await conn.execute("DELETE FROM audit_logs WHERE resource_type='team' AND resource_id=? AND action='location_received'",[binding.teamId]);
+      await conn.execute("DELETE FROM mobile_device_proof_challenges WHERE device_hash=?",[fixtureHash]);
+      await conn.execute("DELETE FROM mobile_device_keys WHERE device_hash=?",[fixtureHash]);
       await conn.execute("DELETE FROM mobile_sessions WHERE device_hash=?",[fixtureHash]);
       await conn.execute("DELETE FROM mobile_authorization_codes WHERE device_hash=?",[fixtureHash]);
       await conn.execute("DELETE FROM mobile_registered_devices WHERE device_hash=?",[fixtureHash]);
@@ -615,15 +648,6 @@ async function main():Promise<void> {
     const [identity]=await observer.query<RowDataPacket[]>("SELECT DATABASE() AS db");
     assert.equal(identity[0]?.db,"dispatch_mobile_auth_ci");
     await assertMigration(observer);
-    await checkFieldSnapshot(observer,now);
-
-    for(const deviceHash of hashes) {
-      const record:RegisteredMobileDevice={
-        deviceHash,userId:31,organizationId:44,teamId:55,
-        registeredAtMs:now-10_000,revokedAtMs:null,
-      };
-      await registerApprovedMobileDevice(record);
-    }
     // Candidate fixture: intentionally not a production migration.
     await observer.query(`CREATE TABLE mobile_device_proof_challenges (
       nonce_hash varchar(64) NOT NULL PRIMARY KEY,
@@ -634,6 +658,22 @@ async function main():Promise<void> {
       UNIQUE KEY mobile_proof_code_unique (code_hash),
       KEY mobile_proof_device_idx (device_hash), KEY mobile_proof_expiry_idx (expires_at_ms)
     ) ENGINE=InnoDB`);
+    await observer.query(`CREATE TABLE mobile_device_keys (
+      device_hash varchar(64) NOT NULL PRIMARY KEY,
+      public_key_spki varchar(256) NOT NULL,
+      key_hash varchar(64) NOT NULL UNIQUE,
+      enrolled_at_ms bigint NOT NULL
+    ) ENGINE=InnoDB`);
+    await checkFieldSnapshot(observer,now);
+
+    for(const deviceHash of hashes) {
+      const record:RegisteredMobileDevice={
+        deviceHash,userId:31,organizationId:44,teamId:55,
+        registeredAtMs:now-10_000,revokedAtMs:null,
+      };
+      await registerApprovedMobileDevice(record);
+    }
+
     const first=actor(firstId);
     const second=actor(secondId);
     await assert.rejects(registerApprovedMobileDevice({
@@ -682,12 +722,7 @@ async function main():Promise<void> {
     // Actual MySQL proof adapter, separate from the mock used by Vitest.
     const proofs=createMySqlDeviceProofStore();
     const key=generateKeyPairSync("ec",{namedCurve:"prime256v1"});
-    await observer.query(`CREATE TABLE mobile_device_keys (
-      device_hash varchar(64) NOT NULL PRIMARY KEY,
-      public_key_spki varchar(256) NOT NULL,
-      key_hash varchar(64) NOT NULL UNIQUE,
-      enrolled_at_ms bigint NOT NULL
-    ) ENGINE=InnoDB`);
+
     const firstKeyScope={deviceHash:firstHash,userId:31,organizationId:44,teamId:55,issuedAtMs:now+355};
     const secondKeyScope={...firstKeyScope,deviceHash:secondHash};
     const spki=key.publicKey.export({type:"spki",format:"der"}).toString("base64url");
