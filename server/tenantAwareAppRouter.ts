@@ -176,7 +176,7 @@ const tenantOverrides = router({
         await assertPermission(ctx.user, "occurrences.edit");
         const tenantId = await tenantFor(ctx);
         assertCanEditIncident(ctx.user, requireIncident(await getIncidentForTenant(tenantId, input.incidentId)));
-        return updateIncident({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return updateIncident({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     permanentlyDelete: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), reason: z.string().trim().min(10).max(1000) }))

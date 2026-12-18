@@ -36,27 +36,41 @@ export function mobileDeviceFingerprint(publicKeySpki:string):string {
 /** Shared ASCII wire protocol. All untrusted fields are strictly bounded;
  * the secret itself is never part of the signed message or logs.
  */
-export function mobileDeviceProofMessage(operation:MobileProofOperation,credential:string,
-  principal:Pick<NativeAccessRequest,"deviceId"|"userId"|"organizationId"|"teamId">,challenge:string):Buffer {
+type ProofPrincipal=Pick<NativeAccessRequest,"deviceId"|"userId"|"organizationId"|"teamId">;
+function deviceProofForDigest(operation:MobileProofOperation,digest:string,
+  principal:ProofPrincipal,challenge:string):Buffer {
   const validId=(n:number)=>Number.isSafeInteger(n)&&n>0;
   if((operation!=="pkce-exchange"&&operation!=="session-rotate"&&operation!=="session-revoke")||
-     typeof credential!=="string"||credential.length!==43||!FINGERPRINT.test(credential)||
+     typeof digest!=="string"||!/^[0-9a-f]{64}$/.test(digest)||
      typeof principal.deviceId!=="string"||principal.deviceId.length!==43||!FINGERPRINT.test(principal.deviceId)||
      !validId(principal.userId)||!validId(principal.organizationId)||!validId(principal.teamId)||
      (operation==="pkce-exchange"?(typeof challenge!=="string"||challenge.length!==43||!FINGERPRINT.test(challenge)):challenge!=="-"))deny();
   return Buffer.from(["AXE-DISPATCH-DEVICE-PROOF-V1",operation,principal.deviceId,
-    hash(credential).toString("hex"),String(principal.userId),String(principal.organizationId),
+    digest,String(principal.userId),String(principal.organizationId),
     String(principal.teamId),challenge].join("\n"),"ascii");
 }
-export function assertMobileDeviceProof(operation:MobileProofOperation,credential:string,
-  principal:Pick<NativeAccessRequest,"deviceId"|"userId"|"organizationId"|"teamId">,challenge:string,proof:MobileDeviceProof):void {
+export function mobileDeviceProofMessage(operation:MobileProofOperation,credential:string,
+  principal:ProofPrincipal,challenge:string):Buffer {
+  if(typeof credential!=="string"||credential.length!==43||!FINGERPRINT.test(credential))deny();
+  return deviceProofForDigest(operation,hash(credential).toString("hex"),principal,challenge);
+}
+function assertProofMessage(message:Buffer,principal:ProofPrincipal,proof:MobileDeviceProof):void {
   try {
     if(!proof||!match(mobileDeviceFingerprint(proof.publicKeySpki),principal.deviceId))deny();
     const key=createPublicKey({key:b64(proof.publicKeySpki,160),type:"spki",format:"der"});
     const signature=b64(proof.signature,112);
-    if(signature.length<8||signature.length>72||
-      !verify("sha256",mobileDeviceProofMessage(operation,credential,principal,challenge),{key,dsaEncoding:"der"},signature))deny();
+    if(signature.length<8||signature.length>72||!verify("sha256",message,{key,dsaEncoding:"der"},signature))deny();
   } catch {deny();}
+}
+export function assertMobileDeviceProof(operation:MobileProofOperation,credential:string,
+  principal:ProofPrincipal,challenge:string,proof:MobileDeviceProof):void {
+  assertProofMessage(mobileDeviceProofMessage(operation,credential,principal,challenge),principal,proof);
+}
+// A recovery receipt contains only the digest and the already signed
+// destructive proof. No bearer handle is needed after local credential wipe.
+// This verifier cannot authorize rotation, exchange or an operational probe.
+export function assertMobileRevocationDigestProof(sessionHash:string,principal:ProofPrincipal,proof:MobileDeviceProof):void {
+  assertProofMessage(deviceProofForDigest("session-revoke",sessionHash,principal,"-"),principal,proof);
 }
 
 export type MobileChallengeOperation="enrollment-confirm"|"session-probe";

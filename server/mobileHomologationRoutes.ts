@@ -16,7 +16,7 @@ import {mobileAuthorizationCodes} from "./mobileAuthorizationCodeSchema";
 import {mobileSessions} from "./mobileSessionSchema";
 import {assertRegisteredMobileDevice} from "./mobileDeviceRegistry";
 import {revokeRegisteredMobileDeviceInTransaction} from "./mobileDeviceMySqlRegistry";
-import {mobileDeviceFingerprint,assertMobileChallengeProof,assertMobileDeviceProof,type MobileDeviceProof} from "./mobileDeviceProof";
+import {mobileDeviceFingerprint,assertMobileChallengeProof,assertMobileRevocationDigestProof,type MobileDeviceProof} from "./mobileDeviceProof";
 import {issueMobileAuthorizationCode} from "./mobileAuthCodes";
 import {createMySqlMobileCodeStore} from "./mobileCodeMySqlStore";
 import {createMySqlMobileSessionStore} from "./mobileSessionMySqlStore";
@@ -199,19 +199,31 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
       await tx.update(mobileDeviceEnrollments).set({approvedAtMs:now,approvedByUserId:user.id}).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash));
     });return {approved:true};
   });
-  route("/enroll/revoke",z.object({deviceId:token}).strict(),true,async(req,input)=>{
+  const revokeDevices=async(req:Request,deviceIds:string[])=>{
     const {user,organizationId}=await browser(req);await assertSuperAdministrator(user);
-    const db=await database(),deviceHash=hash(input.deviceId);
-    const identity=await requireOperationalSessionIdentity(req,user.id);
+    if(deviceIds.length<1||deviceIds.length>8||new Set(deviceIds).size!==deviceIds.length)deny();
+    const db=await database(),identity=await requireOperationalSessionIdentity(req,user.id);
+    // Bounded set, deterministic hash order across overlapping batches.
+    // A missing/foreign device or expired admin grant rolls back EVERY write.
+    const hashes=deviceIds.map(hash).sort();
     await db.transaction(async tx=>{
       const assertAdmin=await lockNativeAdministrativeAuthorization(tx,user.id,organizationId,identity);
-      const row=(await tx.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash)).limit(1).for("update"))[0];
-      if(!row||row.organizationId!==organizationId||row.approvedAtMs===null||row.approvedByUserId===null)deny();
-      await revokeRegisteredMobileDeviceInTransaction(tx,deviceHash,device=>{
-        if(!same(device,row))deny();
-        const now=Date.now();assertAdmin(now);return now;
-      });
-    });return {revoked:true};
+      for(const deviceHash of hashes){
+        const row=(await tx.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash)).limit(1).for("update"))[0];
+        if(!row||row.organizationId!==organizationId||row.approvedAtMs===null||row.approvedByUserId===null)deny();
+        await revokeRegisteredMobileDeviceInTransaction(tx,deviceHash,device=>{
+          if(!same(device,row))deny();
+          const now=Date.now();assertAdmin(now);return now;
+        });
+      }
+      assertAdmin(Date.now());
+    });
+  };
+  route("/enroll/revoke",z.object({deviceId:token}).strict(),true,async(req,input)=>{
+    await revokeDevices(req,[input.deviceId]);return {revoked:true};
+  });
+  route("/enroll/revoke-batch",z.object({deviceIds:z.array(token).min(1).max(8)}).strict(),true,async(req,input)=>{
+    await revokeDevices(req,input.deviceIds);return {revoked:true,count:input.deviceIds.length,labOnly:true};
   });
   route("/authorize",z.object({deviceId:token,codeChallenge:token,state:z.string().regex(/^[A-Za-z0-9_-]{32,128}$/)}).strict(),true,async(req,input)=>{
     const p=await agent(req,input.deviceId);await approved(p);
@@ -241,9 +253,8 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
   // after team/RBAC withdrawal and when a rotation ACK was lost. Authenticate
   // the immutable stored scope and dedicated device signature, NOT a caller
   // supplied principal. It never renews or authorizes an operational session.
-  route("/session/revoke",z.object({handle:token,proof}).strict(),false,async(_req,input)=>{
-    const db=await database(),sessionHash=hash(input.handle),
-      deviceId=mobileDeviceFingerprint(input.proof.publicKeySpki),deviceHash=hash(deviceId);
+  const revokeFamily=async(sessionHash:string,keyProof:MobileDeviceProof)=>{
+    const db=await database(),deviceId=mobileDeviceFingerprint(keyProof.publicKeySpki),deviceHash=hash(deviceId);
     await db.transaction(async tx=>{
       // Device -> session is the shared lock order with rotation and admin
       // revocation. Retired handles identify only their original family.
@@ -252,7 +263,7 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
       const row=(await tx.select().from(mobileSessions)
         .where(eq(mobileSessions.sessionHash,sessionHash)).limit(1).for("update"))[0];
       if(!device||!row||row.deviceHash!==deviceHash||!same(device,row))deny();
-      assertMobileDeviceProof("session-revoke",input.handle,{...row,deviceId},"-",input.proof);
+      assertMobileRevocationDigestProof(sessionHash,{...row,deviceId},keyProof);
       const now=Date.now();
       if(!Number.isSafeInteger(now)||now<row.issuedAtMs)deny();
       const family=row.familyHash??row.sessionHash;
@@ -263,7 +274,11 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
         isNull(mobileSessions.revokedAtMs)));
     });
     return {revoked:true,labOnly:true};
-  });
+  };
+  route("/session/revoke",z.object({handle:token,proof}).strict(),false,async(_req,input)=>
+    revokeFamily(hash(input.handle),input.proof));
+  route("/session/revoke-confirm",z.object({sessionHash:z.string().regex(/^[0-9a-f]{64}$/),proof}).strict(),false,async(_req,input)=>
+    revokeFamily(input.sessionHash,input.proof));
   router.use((_req:Request,res:Response)=>{res.status(404).json({error:"Not found"});});
   app.use("/api/mobile-homologation",router);return true;
 }

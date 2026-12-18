@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {generateKeyPairSync,randomUUID,sign} from "node:crypto";
+import {generateKeyPairSync,randomBytes,randomUUID,sign} from "node:crypto";
 import express from "express";
 import {and,eq} from "drizzle-orm";
 import superjson from "superjson";
@@ -10,7 +10,7 @@ import {requireSameOriginTrpcMutation} from "../../server/_core/trpcCsrf";
 import {COOKIE_NAME} from "../../shared/const";
 import {users,teams,organizations,teamLocations,auditLogs,incidents,incidentAssignments,incidentEvents,organizationalUnits,accessRoles,accessPermissions,rolePermissions,userRoleAssignments} from "../../drizzle/schema";
 import {incidentTenantScopes} from "../../drizzle/tenantScopeSchema";
-import {getDb,respondToAssignment,transitionIncident,recordTeamLocation} from "../../server/dbLegacy";
+import {getDb,respondToAssignment,transitionIncident,recordTeamLocation,updateIncident} from "../../server/dbLegacy";
 import {createLocalSessionToken,revokeLocalSessionFromRequest,verifyLocalSessionToken} from "../../server/localAuth";
 import {registerMobileHomologationRoutes} from "../../server/mobileHomologationRoutes";
 import {mobileHomologationEnabled} from "../../server/mobileHomologationGate";
@@ -44,6 +44,7 @@ async function main(){
   const publicKeySpki=pair.publicKey.export({type:"spki",format:"der"}).toString("base64url");
   const deviceId=mobileDeviceFingerprint(publicKeySpki),deviceHash=hashMobileDeviceIdentifier(deviceId);
   const principal={userId,organizationId,teamId,deviceId};
+  const fixtureDeviceHashes=[deviceHash];
   const agent=await createLocalSessionToken(userId,pw),admin=await createLocalSessionToken(adminId,pw);
   const app=express(),app2=express();assert(registerMobileHomologationRoutes(app));assert(registerMobileHomologationRoutes(app2));
   // Exercise the same tRPC runtime and cookie authorization as the web Mobile.
@@ -66,6 +67,7 @@ async function main(){
   let fixtureIncidentId:number|undefined,fixtureAssignmentId:number|undefined,otherOrganizationId:number|undefined;
   let dynamicRoleId:number|undefined,dynamicAssignmentId:number|undefined,createdPermissionId:number|undefined;
   const fixtureUnitIds:number[]=[];
+  let editRoleId:number|undefined,editAssignmentId:number|undefined,createdEditPermissionId:number|undefined;
   try{
     assert.equal((await post("/enroll/begin",{publicKeySpki})).status,403);
     assert.equal((await post("/enroll/begin",{publicKeySpki},agent,s,{"x-forwarded-for":"127.0.0.1"})).status,404);
@@ -226,6 +228,11 @@ async function main(){
       post("/session/rotate",{handle:successor,proof:makeProof(mobileDeviceProofMessage("session-rotate",successor,principal,"-"))},undefined,s2),
       post("/session/revoke",familyRevoke)]);
     assert.equal(familyLogout.status,200);
+    const receipt={sessionHash:hashMobileDeviceIdentifier(handle),proof:familyRevoke.proof};
+    assert.equal((await post("/session/revoke-confirm",receipt,undefined,s2)).status,200);
+    assert.equal((await post("/session/revoke-confirm",{...receipt,sessionHash:hashMobileDeviceIdentifier(independent)},undefined,s2)).status,403);
+    assert.equal((await post("/session/revoke-confirm",{...receipt,proof:rotateProof},undefined,s2)).status,403);
+    console.log("PASS: digest-only logout recovery is idempotent and operation/family-bound");
     assert([200,403].includes(familyRotation.status));
     assert.equal((await post("/session/challenge",{handle:successor,publicKeySpki})).status,403);
     if(familyRotation.status===200)
@@ -258,18 +265,80 @@ async function main(){
       assert.equal(stillActive.revokedAtMs,null);
     }finally{await db.update(users).set({active:true}).where(eq(users.id,adminId));}
     console.log("PASS: concurrent administrator logout and withdrawal cannot revoke another device");
-    const [rotateAgain,revoked]=await Promise.all([
-      post("/session/rotate",{handle:independent,proof:makeProof(mobileDeviceProofMessage("session-rotate",independent,principal,"-"))},undefined,s2),
-      post("/enroll/revoke",{deviceId},admin)
+    // Provision additional genuine P-256 devices for the same actor. All
+    // plaintext keys and handles are confined to this disposable test process.
+    const enrollAdditional=async()=>{
+      const key=generateKeyPairSync("ec",{namedCurve:"prime256v1"});
+      const spki=key.publicKey.export({type:"spki",format:"der"}).toString("base64url");
+      const id=mobileDeviceFingerprint(spki),deviceHash=hashMobileDeviceIdentifier(id);
+      fixtureDeviceHashes.push(deviceHash);
+      const scope={...principal,deviceId:id};
+      const proofFor=(message:Buffer)=>({publicKeySpki:spki,signature:sign("sha256",message,key.privateKey).toString("base64url")});
+      const e=await post("/enroll/begin",{publicKeySpki:spki},agent,s2);assert.equal(e.status,200);
+      const enrollmentNonce=String(e.body.nonce);
+      assert.equal((await post("/enroll/confirm",{nonce:enrollmentNonce,proof:proofFor(mobileChallengeProofMessage("enrollment-confirm",enrollmentNonce,scope,enrollmentNonce))},agent)).status,200);
+      assert.equal((await post("/enroll/approve",{deviceId:id},admin,s2)).status,200);
+      const request={...auth,deviceId:id};
+      const g=await post("/authorize",request,agent);assert.equal(g.status,200);
+      const code=String(g.body.code);
+      const exchanged=await post("/exchange",{...exchange,code,proof:proofFor(mobileDeviceProofMessage("pkce-exchange",code,scope,challenge))},undefined,s2);
+      assert.equal(exchanged.status,200);
+      const pending=await post("/authorize",request,agent);assert.equal(pending.status,200);
+      const pendingCode=String(pending.body.code);
+      return {id,deviceHash,scope,spki,proofFor,handle:String(exchanged.body.handle),pendingCode};
+    };
+    const deviceB=await enrollAdditional(),deviceC=await enrollAdditional();
+    const loadDevices=[{id:deviceId,deviceHash,scope:principal,spki:publicKeySpki,proofFor:makeProof,handle:independent},deviceB,deviceC];
+    let missing:string;
+    // Ensure the actual existing device sorts first: a denial after its
+    // attempted revocation must roll back the entire batch.
+    do{missing=randomBytes(32).toString("base64url");}
+    while(hashMobileDeviceIdentifier(missing)<=deviceHash);
+    assert.equal((await post("/enroll/revoke-batch",{deviceIds:[deviceId,missing]},admin)).status,403);
+    assert.equal((await post("/enroll/revoke-batch",{deviceIds:[deviceId,deviceId]},admin)).status,403);
+    await raceRevokedCookie("/enroll/revoke-batch",{deviceIds:[deviceId,deviceB.id]},adminId);
+    for(const item of loadDevices){
+      const [registered]=await db.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,item.deviceHash));
+      assert.equal(registered.revokedAtMs,null);
+    }
+    // Twenty-four valid DB-backed requests across two HTTP replicas, eight
+    // per device. Unlike malformed admission tests, each takes SQL locks.
+    const pressured=await Promise.all(Array.from({length:24},(_,i)=>{
+      const item=loadDevices[i%3];
+      return post("/session/challenge",{handle:item.handle,publicKeySpki:item.spki},undefined,i%2?s:s2)
+        .then(response=>({item,response}));
+    }));
+    const winnersByDevice=loadDevices.map(item=>pressured.filter(x=>x.item.id===item.id&&x.response.status===200));
+    assert(winnersByDevice.every(group=>group.length===1));
+    assert.equal(pressured.filter(x=>x.response.status===403).length,21);
+    const revocationRace=await Promise.all([
+      post("/enroll/revoke-batch",{deviceIds:[deviceId,deviceB.id]},admin,s),
+      post("/enroll/revoke-batch",{deviceIds:[deviceC.id,deviceB.id]},admin,s2),
+      ...loadDevices.map((item,i)=>post("/session/rotate",{handle:item.handle,
+        proof:item.proofFor(mobileDeviceProofMessage("session-rotate",item.handle,item.scope,"-"))},undefined,i%2?s:s2)),
+      ...winnersByDevice.map(([winner],i)=>{
+        const {item,response}=winner,nonce=String(response.body.nonce);
+        return post("/session/probe",{handle:item.handle,nonce,
+          proof:item.proofFor(mobileChallengeProofMessage("session-probe",item.handle,item.scope,nonce))},undefined,i%2?s2:s);
+      })
     ]);
-    assert.equal(revoked.status,200);
-    assert([200,403].includes(rotateAgain.status));
-    assert.equal((await post("/session/challenge",{handle:independent,publicKeySpki})).status,403);
-    assert.equal((await post("/session/challenge",{handle:successor,publicKeySpki})).status,403);
-    if(rotateAgain.status===200)
-      assert.equal((await post("/session/challenge",{handle:String(rotateAgain.body.handle),publicKeySpki})).status,403);
-    console.log("PASS: HTTP rotation contention and concurrent administrative device revocation");
-
+    assert.deepEqual(revocationRace.slice(0,2).map(x=>x.status),[200,200]);
+    assert(revocationRace.slice(2).every(x=>[200,403].includes(x.status)));
+    for(const item of loadDevices){
+      const [registered]=await db.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,item.deviceHash));
+      assert.notEqual(registered.revokedAtMs,null);
+      const sessions=await db.select().from(mobileSessions).where(eq(mobileSessions.deviceHash,item.deviceHash));
+      assert(sessions.length>0&&sessions.every(x=>x.revokedAtMs!==null));
+      assert.equal((await post("/session/challenge",{handle:item.handle,publicKeySpki:item.spki},undefined,s2)).status,403);
+    }
+    for(const item of [deviceB,deviceC]){
+      const [pending]=await db.select().from(mobileAuthorizationCodes).where(eq(mobileAuthorizationCodes.codeHash,hashMobileDeviceIdentifier(item.pendingCode)));
+      assert.notEqual(pending.revokedAtMs,null);
+      assert.equal((await post("/exchange",{...exchange,code:item.pendingCode,
+        proof:item.proofFor(mobileDeviceProofMessage("pkce-exchange",item.pendingCode,item.scope,challenge))})).status,403);
+    }
+    console.log("PASS: 24 DB-backed requests across two replicas, 3 devices, 3 winners, 21 denials; overlapping atomic batch revocation and no surviving session/code");
+    
     // Reproduce a previously authorized command delayed until after its
     // actor/team/incident scope changed, on the actual MySQL write boundary.
     const [otherOrg]=await db.insert(organizations).values({code:label+"B",name:label+"B"});
@@ -524,6 +593,48 @@ async function main(){
     console.log("PASS: real HTTP tRPC GPS duplicate, conflict, tenant denial and durable logout with denied known-ID replays");
     assert.equal((await post("/session/challenge",{handle,publicKeySpki})).status,403);
     assert.equal((await post("/authorize",auth,agent)).status,403);
+    // Metadata edits previously relied on the unlocked router authorization.
+    // A managed admin with an explicit organization grant may edit, but a
+    // transaction queued behind withdrawal must not update data/events/audit.
+    const [editRole]=await db.insert(accessRoles).values({code:label+"edit",name:label+"edit",defaultScope:"organizacao"});
+    editRoleId=editRole.insertId;
+    const [existingEdit]=await db.select().from(accessPermissions).where(eq(accessPermissions.code,"occurrences.edit"));
+    let editPermissionId=existingEdit?.id;
+    if(!editPermissionId){
+      const [created]=await db.insert(accessPermissions).values({code:"occurrences.edit",resource:"occurrences",action:"edit"});
+      editPermissionId=createdEditPermissionId=created.insertId;
+    }else assert(existingEdit.active);
+    await db.insert(rolePermissions).values({roleId:editRoleId,permissionId:editPermissionId});
+    const [editAssignment]=await db.insert(userRoleAssignments).values({userId:adminId,activeUserId:adminId,
+      roleId:editRoleId,organizationId,assignedByUserId:adminId});
+    editAssignmentId=editAssignment.insertId;
+    const adminIdentity=await verifyLocalSessionToken(admin);assert(adminIdentity);
+    const editInput={incidentId,actorUserId:adminId,session:adminIdentity,expectedTenantId:organizationId,
+      expectedActor:{role:"admin" as const,operationalRole:"administrador" as const,teamId:null},
+      description:"Synthetic authorized edit"};
+    const editHttp=await fetch(base(s2)+"/api/trpc/incidents.update",{method:"POST",
+      headers:{"content-type":"application/json",origin:base(s2),cookie:COOKIE_NAME+"="+admin,"x-organization-id":String(organizationId)},
+      body:JSON.stringify(superjson.serialize({incidentId,description:editInput.description}))});
+    assert.equal(editHttp.status,200);await editHttp.text();
+    const editEventCount=(await db.select().from(incidentEvents).where(eq(incidentEvents.incidentId,incidentId))).length;
+    const editAuditCount=(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,incidentId)))).length;
+    let deniedEdits:Promise<string[]>|undefined;
+    await db.transaction(async tx=>{
+      await tx.select({id:users.id}).from(users).where(eq(users.id,adminId)).limit(1).for("update");
+      await tx.delete(rolePermissions).where(and(eq(rolePermissions.roleId,editRoleId!),eq(rolePermissions.permissionId,editPermissionId!)));
+      let settled=false;
+      deniedEdits=Promise.all(Array.from({length:8},(_,i)=>updateIncident({...editInput,description:"Denied synthetic edit "+i})
+        .then(()=>"accepted",(error:unknown)=>(error as {code?:string}).code??"unknown")))
+        .then(result=>{settled=true;return result;});
+      await new Promise(resolve=>setTimeout(resolve,150));
+      assert.equal(settled,false,"Occurrence edits must wait behind live permission withdrawal");
+    });
+    assert.deepEqual(await deniedEdits,Array(8).fill("FORBIDDEN"));
+    const [afterEdit]=await db.select().from(incidents).where(eq(incidents.id,incidentId));
+    assert.equal(afterEdit.description,editInput.description);
+    assert.equal((await db.select().from(incidentEvents).where(eq(incidentEvents.incidentId,incidentId))).length,editEventCount);
+    assert.equal((await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,incidentId)))).length,editAuditCount);
+    console.log("PASS: authorized real HTTP occurrence edit and eight queued metadata writes denied after committed permission withdrawal");
     // Dedicated router: exact admission boundary without consuming the auth fixture budget.
     const saturationApp=express();
     assert(registerMobileHomologationRoutes(saturationApp));
@@ -548,12 +659,14 @@ async function main(){
     console.log("PASS mobile homologation HTTP: administrative approval, PKCE, RBAC, 8-way replay, revocation and isolation");
   }finally{
     await Promise.all([stop(s),stop(s2)]);
-    const rows=await db.select().from(mobileSessions).where(eq(mobileSessions.deviceHash,deviceHash));
-    for(const row of rows)await db.delete(mobileRequestNonces).where(eq(mobileRequestNonces.sessionHash,row.sessionHash));
-    await db.delete(mobileSessions).where(eq(mobileSessions.deviceHash,deviceHash));
-    await db.delete(mobileAuthorizationCodes).where(eq(mobileAuthorizationCodes.deviceHash,deviceHash));
-    await db.delete(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash));
-    await db.delete(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash));
+    for(const fixtureHash of fixtureDeviceHashes){
+      const rows=await db.select().from(mobileSessions).where(eq(mobileSessions.deviceHash,fixtureHash));
+      for(const row of rows)await db.delete(mobileRequestNonces).where(eq(mobileRequestNonces.sessionHash,row.sessionHash));
+      await db.delete(mobileSessions).where(eq(mobileSessions.deviceHash,fixtureHash));
+      await db.delete(mobileAuthorizationCodes).where(eq(mobileAuthorizationCodes.deviceHash,fixtureHash));
+      await db.delete(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,fixtureHash));
+      await db.delete(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,fixtureHash));
+    }
     if(fixtureAssignmentId!==undefined)
       await db.delete(auditLogs).where(and(eq(auditLogs.resourceType,"assignment"),eq(auditLogs.resourceId,fixtureAssignmentId)));
     if(fixtureIncidentId!==undefined){
@@ -562,6 +675,9 @@ async function main(){
     }
     await db.delete(teamLocations).where(eq(teamLocations.teamId,teamId));
     await db.delete(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
+    if(editAssignmentId!==undefined)await db.delete(userRoleAssignments).where(eq(userRoleAssignments.id,editAssignmentId));
+    if(editRoleId!==undefined)await db.delete(accessRoles).where(eq(accessRoles.id,editRoleId));
+    if(createdEditPermissionId!==undefined)await db.delete(accessPermissions).where(eq(accessPermissions.id,createdEditPermissionId));
     if(dynamicAssignmentId!==undefined)await db.delete(userRoleAssignments).where(eq(userRoleAssignments.id,dynamicAssignmentId));
     if(dynamicRoleId!==undefined)await db.delete(accessRoles).where(eq(accessRoles.id,dynamicRoleId));
     if(createdPermissionId!==undefined)await db.delete(accessPermissions).where(eq(accessPermissions.id,createdPermissionId));

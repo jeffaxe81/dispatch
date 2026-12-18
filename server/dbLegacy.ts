@@ -68,7 +68,7 @@ import {
 } from "../shared/homologationProfiles";
 import { parseOpenapiDocument } from "./openapi";
 import { storageGet, storagePut, storagePutReservedIncidentEvidence } from "./storage";
-import { assertCanAddIncidentEvidence, assertCanReadIncident, assertCanTransitionIncident, assertOwnTeam } from "./authorization";
+import { assertCanAddIncidentEvidence, assertCanEditIncident, assertCanReadIncident, assertCanTransitionIncident, assertOwnTeam } from "./authorization";
 import type {LockedMutationPermissionScope} from "./accessControl";
 import { TRPCError } from "@trpc/server";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
@@ -385,6 +385,7 @@ export async function updateIncident(input: {
   actorUserId: number;
   session: LocalSessionIdentity;
   expectedTenantId?: number;
+  expectedActor?: IncidentWriteActorSnapshot;
   category?: string;
   priority?: IncidentPriority;
   priorityChangeReason?: string;
@@ -399,11 +400,13 @@ export async function updateIncident(input: {
   return db.transaction(async tx => {
     // Guard the actual write boundary, not just the earlier tRPC read.
     // User and session rows are locked in a consistent order until commit.
+    const actor=(await tx.select({id:users.id,active:users.active,openId:users.openId,role:users.role,
+      operationalRole:users.operationalRole,teamId:users.teamId})
+      .from(users).where(eq(users.id,input.actorUserId)).limit(1).for("update"))[0];
     await assertOperationalSessionAtWriteBoundary({
       identity: input.session,
       actorUserId: input.actorUserId,
-      lockUser: async () => (await tx.select({ id: users.id, active: users.active })
-        .from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update"))[0],
+      lockUser: async () => actor,
       lockSession: async () => (await tx.select({
         userId: localAuthSessions.userId,
         expiresAt: localAuthSessions.expiresAt,
@@ -412,9 +415,17 @@ export async function updateIncident(input: {
         .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
         .limit(1).for("update"))[0],
     });
+    const liveActor=assertIncidentWriteActor(actor,input.expectedActor);
+    const scope=await lockMutationPermission(tx,liveActor,"occurrences.edit",input);
     const before = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update"))[0];
     if (!before) throw new Error("Ocorrência não encontrada.");
     await assertIncidentWriteTenant(tx, input.incidentId, input.expectedTenantId);
+    // The edit policy depends on the current status/creator as well as the
+    // role. Check it after locking the current incident, not the HTTP hint.
+    if(scope)assertCanEditIncident(liveActor,before);
+    const team=scope&&before.assignedTeamId!==null?
+      await assertIncidentWriteTeam(tx,before.assignedTeamId,input.expectedTenantId,false):undefined;
+    if(scope)await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     const priorityChangeReason = requirePriorityChangeJustification(before.priority, input.priority, input.priorityChangeReason);
     const patch: Partial<typeof incidents.$inferInsert> = { updatedAt: new Date() };
     if (input.category !== undefined) patch.category = input.category;
@@ -425,6 +436,7 @@ export async function updateIncident(input: {
     if (input.address !== undefined) patch.address = input.address;
     if (input.latitude !== undefined) patch.latitude = input.latitude.toFixed(7);
     if (input.longitude !== undefined) patch.longitude = input.longitude.toFixed(7);
+    if(scope)await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     await tx.update(incidents).set(patch).where(eq(incidents.id, input.incidentId));
     const after = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1))[0];
     if (!after) throw new Error("Falha ao atualizar ocorrência.");
