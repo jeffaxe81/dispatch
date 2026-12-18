@@ -10,7 +10,7 @@ import {createHash,createPublicKey,timingSafeEqual,verify} from "node:crypto";
 import type {NativeAccessRequest} from "./mobileAuthContract";
 
 export type MobileDeviceProof={publicKeySpki:string;signature:string};
-export type MobileProofOperation="pkce-exchange"|"session-rotate";
+export type MobileProofOperation="pkce-exchange"|"session-rotate"|"session-revoke";
 const FINGERPRINT=/^[A-Za-z0-9_-]{43}$/;
 function deny():never {throw new Error("Prova criptográfica de dispositivo inválida.");}
 function b64(value:string,max:number):Buffer {
@@ -39,7 +39,7 @@ export function mobileDeviceFingerprint(publicKeySpki:string):string {
 export function mobileDeviceProofMessage(operation:MobileProofOperation,credential:string,
   principal:Pick<NativeAccessRequest,"deviceId"|"userId"|"organizationId"|"teamId">,challenge:string):Buffer {
   const validId=(n:number)=>Number.isSafeInteger(n)&&n>0;
-  if((operation!=="pkce-exchange"&&operation!=="session-rotate")||
+  if((operation!=="pkce-exchange"&&operation!=="session-rotate"&&operation!=="session-revoke")||
      typeof credential!=="string"||credential.length!==43||!FINGERPRINT.test(credential)||
      typeof principal.deviceId!=="string"||principal.deviceId.length!==43||!FINGERPRINT.test(principal.deviceId)||
      !validId(principal.userId)||!validId(principal.organizationId)||!validId(principal.teamId)||
@@ -49,7 +49,7 @@ export function mobileDeviceProofMessage(operation:MobileProofOperation,credenti
     String(principal.teamId),challenge].join("\n"),"ascii");
 }
 export function assertMobileDeviceProof(operation:MobileProofOperation,credential:string,
-  principal:NativeAccessRequest,challenge:string,proof:MobileDeviceProof):void {
+  principal:Pick<NativeAccessRequest,"deviceId"|"userId"|"organizationId"|"teamId">,challenge:string,proof:MobileDeviceProof):void {
   try {
     if(!proof||!match(mobileDeviceFingerprint(proof.publicKeySpki),principal.deviceId))deny();
     const key=createPublicKey({key:b64(proof.publicKeySpki,160),type:"spki",format:"der"});

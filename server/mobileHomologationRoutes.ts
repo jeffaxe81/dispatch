@@ -1,6 +1,6 @@
 import express,{type Express,type Request,type Response} from "express";
 import {createHash,randomBytes} from "node:crypto";
-import {eq} from "drizzle-orm";
+import {and,eq,isNull,or} from "drizzle-orm";
 import {z} from "zod";
 import {users,teams} from "../drizzle/schema";
 import {getDb} from "./dbLegacy";
@@ -16,7 +16,7 @@ import {mobileAuthorizationCodes} from "./mobileAuthorizationCodeSchema";
 import {mobileSessions} from "./mobileSessionSchema";
 import {assertRegisteredMobileDevice} from "./mobileDeviceRegistry";
 import {revokeRegisteredMobileDeviceInTransaction} from "./mobileDeviceMySqlRegistry";
-import {mobileDeviceFingerprint,assertMobileChallengeProof,type MobileDeviceProof} from "./mobileDeviceProof";
+import {mobileDeviceFingerprint,assertMobileChallengeProof,assertMobileDeviceProof,type MobileDeviceProof} from "./mobileDeviceProof";
 import {issueMobileAuthorizationCode} from "./mobileAuthCodes";
 import {createMySqlMobileCodeStore} from "./mobileCodeMySqlStore";
 import {createMySqlMobileSessionStore} from "./mobileSessionMySqlStore";
@@ -236,6 +236,33 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
   route("/session/rotate",z.object({handle:token,proof}).strict(),false,async(_req,input)=>{
     const p=await nativePrincipal(input.handle,input.proof.publicKeySpki,"session");
     return rotateMobileSessionWithDeviceProof(sessions,input.handle,p,input.proof);
+  });
+  // Logout is a strictly destructive operation. It must remain possible
+  // after team/RBAC withdrawal and when a rotation ACK was lost. Authenticate
+  // the immutable stored scope and dedicated device signature, NOT a caller
+  // supplied principal. It never renews or authorizes an operational session.
+  route("/session/revoke",z.object({handle:token,proof}).strict(),false,async(_req,input)=>{
+    const db=await database(),sessionHash=hash(input.handle),
+      deviceId=mobileDeviceFingerprint(input.proof.publicKeySpki),deviceHash=hash(deviceId);
+    await db.transaction(async tx=>{
+      // Device -> session is the shared lock order with rotation and admin
+      // revocation. Retired handles identify only their original family.
+      const device=(await tx.select().from(mobileRegisteredDevices)
+        .where(eq(mobileRegisteredDevices.deviceHash,deviceHash)).limit(1).for("update"))[0];
+      const row=(await tx.select().from(mobileSessions)
+        .where(eq(mobileSessions.sessionHash,sessionHash)).limit(1).for("update"))[0];
+      if(!device||!row||row.deviceHash!==deviceHash||!same(device,row))deny();
+      assertMobileDeviceProof("session-revoke",input.handle,{...row,deviceId},"-",input.proof);
+      const now=Date.now();
+      if(!Number.isSafeInteger(now)||now<row.issuedAtMs)deny();
+      const family=row.familyHash??row.sessionHash;
+      await tx.update(mobileSessions).set({revokedAtMs:now}).where(and(
+        eq(mobileSessions.deviceHash,deviceHash),eq(mobileSessions.userId,row.userId),
+        eq(mobileSessions.organizationId,row.organizationId),eq(mobileSessions.teamId,row.teamId),
+        or(eq(mobileSessions.sessionHash,family),eq(mobileSessions.familyHash,family)),
+        isNull(mobileSessions.revokedAtMs)));
+    });
+    return {revoked:true,labOnly:true};
   });
   router.use((_req:Request,res:Response)=>{res.status(404).json({error:"Not found"});});
   app.use("/api/mobile-homologation",router);return true;

@@ -207,6 +207,40 @@ async function main(){
     const successorNonce=String(successorChallenge.body.nonce);
     const successorProof=makeProof(mobileChallengeProofMessage("session-probe",successor,principal,successorNonce));
     assert.equal((await post("/session/probe",{handle:successor,nonce:successorNonce,proof:successorProof})).status,200);
+    // A second independent family on the same device must remain usable
+    // after revoking the first, including when its retired handle is used.
+    const secondGrant=await post("/authorize",auth,agent);assert.equal(secondGrant.status,200);
+    const secondCode=String(secondGrant.body.code);
+    const secondIssue=await post("/exchange",{...exchange,code:secondCode,
+      proof:makeProof(mobileDeviceProofMessage("pkce-exchange",secondCode,principal,challenge))});
+    assert.equal(secondIssue.status,200);
+    const independent=String(secondIssue.body.handle);
+    const revokeWire=mobileDeviceProofMessage("session-revoke",handle,principal,"-");
+    const familyRevoke={handle,proof:makeProof(revokeWire)};
+    assert.equal((await post("/session/revoke",{handle,proof:rotateProof})).status,403);
+    assert.equal((await post("/session/revoke",{handle,proof:makeProof(revokeWire,other.privateKey)})).status,403);
+    assert.equal((await post("/session/revoke",{...familyRevoke,handle:independent})).status,403);
+    // A genuine rotation races a proof-bound logout using the retired handle.
+    // Either order is valid, but the family must have no active successor.
+    const [familyRotation,familyLogout]=await Promise.all([
+      post("/session/rotate",{handle:successor,proof:makeProof(mobileDeviceProofMessage("session-rotate",successor,principal,"-"))},undefined,s2),
+      post("/session/revoke",familyRevoke)]);
+    assert.equal(familyLogout.status,200);
+    assert([200,403].includes(familyRotation.status));
+    assert.equal((await post("/session/challenge",{handle:successor,publicKeySpki})).status,403);
+    if(familyRotation.status===200)
+      assert.equal((await post("/session/challenge",{handle:String(familyRotation.body.handle),publicKeySpki})).status,403);
+    // Destructive logout remains possible without current operational RBAC.
+    await db.update(teams).set({active:false}).where(eq(teams.id,teamId));
+    try{assert.equal((await post("/session/revoke",familyRevoke,undefined,s2)).status,200);}
+    finally{await db.update(teams).set({active:true}).where(eq(teams.id,teamId));}
+    const independentChallenge=await post("/session/challenge",{handle:independent,publicKeySpki});
+    assert.equal(independentChallenge.status,200);
+    const independentNonce=String(independentChallenge.body.nonce);
+    const independentProof={handle:independent,nonce:independentNonce,
+      proof:makeProof(mobileChallengeProofMessage("session-probe",independent,principal,independentNonce))};
+    assert.equal((await post("/session/probe",independentProof)).status,200);
+    console.log("PASS: device-proof family logout races rotation, rejects cross-operation/key/family proofs, and preserves independent sessions");
     await raceRevokedCookie("/enroll/revoke",{deviceId},adminId);
     const [notRevoked]=await db.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash));
     assert.equal(notRevoked.revokedAtMs,null);
@@ -225,11 +259,12 @@ async function main(){
     }finally{await db.update(users).set({active:true}).where(eq(users.id,adminId));}
     console.log("PASS: concurrent administrator logout and withdrawal cannot revoke another device");
     const [rotateAgain,revoked]=await Promise.all([
-      post("/session/rotate",{handle:successor,proof:makeProof(mobileDeviceProofMessage("session-rotate",successor,principal,"-"))},undefined,s2),
+      post("/session/rotate",{handle:independent,proof:makeProof(mobileDeviceProofMessage("session-rotate",independent,principal,"-"))},undefined,s2),
       post("/enroll/revoke",{deviceId},admin)
     ]);
     assert.equal(revoked.status,200);
     assert([200,403].includes(rotateAgain.status));
+    assert.equal((await post("/session/challenge",{handle:independent,publicKeySpki})).status,403);
     assert.equal((await post("/session/challenge",{handle:successor,publicKeySpki})).status,403);
     if(rotateAgain.status===200)
       assert.equal((await post("/session/challenge",{handle:String(rotateAgain.body.handle),publicKeySpki})).status,403);
@@ -455,6 +490,28 @@ async function main(){
     const audits=await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
       eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
     assert.equal(points.length,2);assert.equal(audits.length,2);
+    // A GPS request entering under an existing cookie must wait for the
+    // durable revocation to commit, even if its capture UUID is known.
+    const raceCookie=await createLocalSessionToken(userId,pw);
+    const raceIdentity=await verifyLocalSessionToken(raceCookie);assert(raceIdentity);
+    let queuedGps:Promise<string[]>|undefined;
+    await db.transaction(async tx=>{
+      await tx.update(localAuthSessions).set({revokedAt:new Date()})
+        .where(eq(localAuthSessions.sessionHash,hashLocalSessionId(raceIdentity.jti)));
+      let settled=false;
+      const raceInput={...liveGps,session:raceIdentity};
+      const verdict=(input:typeof raceInput)=>recordTeamLocation(input).then(()=>"accepted",
+        (error:unknown)=>(error as {code?:string}).code??"unknown");
+      queuedGps=Promise.all([verdict(raceInput),verdict({...raceInput,captureId:randomUUID()})])
+        .then(result=>{settled=true;return result;});
+      await new Promise(resolve=>setTimeout(resolve,150));
+      assert.equal(settled,false,"GPS contenders must wait for the durable session lock");
+    });
+    const revokedGps=await queuedGps;assert(revokedGps?.every(code=>code==="UNAUTHORIZED"||code==="FORBIDDEN"));
+    assert.equal((await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId))).length,2);
+    assert.equal((await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
+      eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")))).length,2);
+    console.log("PASS: in-flight known and fresh GPS writes deny after durable session revocation");
     const logout=await fetch(base(s)+"/lab/logout",{method:"POST",headers:{cookie:COOKIE_NAME+"="+agent,origin:base(s)}});
     assert.equal(logout.status,200);await logout.text();
     assert.equal(await gps({...capture,captureId:randomUUID()},s2),401);
