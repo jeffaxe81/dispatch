@@ -22,6 +22,13 @@ describe("capture identity contract",()=>{
     }
     expect(()=>gpsCapturePayloadHash({...point,latitude:90,longitude:-180})).not.toThrow();
   });
+  it("rejects out-of-range optional measurements at the fingerprint boundary",()=>{
+    for(const patch of [{accuracyMeters:-1},{accuracyMeters:10001},{speedMetersPerSecond:-1},
+      {speedMetersPerSecond:151},{headingDegrees:-1},{headingDegrees:361},{headingDegrees:Infinity}]){
+      expect(()=>gpsCapturePayloadHash({...point,...patch})).toThrow(/Captura GPS inválida/);
+    }
+    expect(()=>gpsCapturePayloadHash({...point,accuracyMeters:10000,speedMetersPerSecond:150,headingDegrees:360})).not.toThrow();
+  });
   it("acknowledges the exact original UUID while preserving legacy clients",()=>{
     const captureId="b52453cb-98ca-44ca-8e7e-a6de1aa7c041";
     expect(gpsCaptureAcknowledgement(captureId)).toEqual({success:true,captureId});
