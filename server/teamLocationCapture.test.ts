@@ -13,4 +13,13 @@ describe("capture identity contract",()=>{
     expect(gpsCapturePayloadHash({...point,latitude:point.latitude+0.000000001})).not.toBe(gpsCapturePayloadHash(point));
     expect(()=>gpsCapturePayloadHash({...point,latitude:NaN})).toThrow();
   });
+  it("rejects malformed required measurements before hashing",()=>{
+    for(const patch of [
+      {latitude:null}, {longitude:null}, {latitude:90.01}, {longitude:-180.01},
+      {capturedAt:new Date(-1)}, {capturedAt:new Date(NaN)}, {capturedAt:null},
+    ]){
+      expect(()=>gpsCapturePayloadHash({...point,...patch} as typeof point)).toThrow(/Captura GPS inválida/);
+    }
+    expect(()=>gpsCapturePayloadHash({...point,latitude:90,longitude:-180})).not.toThrow();
+  });
 });

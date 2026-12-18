@@ -11,6 +11,10 @@ type Capture={
  * Null optional fields are equivalent to omitted ones at the write boundary.
  */
 export function gpsCapturePayloadHash(fix:Capture):string {
+  if(!Number.isFinite(fix.latitude)||Math.abs(fix.latitude)>90||
+    !Number.isFinite(fix.longitude)||Math.abs(fix.longitude)>180||
+    !(fix.capturedAt instanceof Date)||!Number.isSafeInteger(fix.capturedAt.getTime())||
+    fix.capturedAt.getTime()<0)throw new Error("Captura GPS inválida.");
   const fields=[fix.latitude,fix.longitude,fix.accuracyMeters??null,
     fix.speedMetersPerSecond??null,fix.headingDegrees??null,fix.capturedAt.getTime()];
   if(fields.some(x=>x!==null&&!Number.isFinite(x)))throw new Error("Captura GPS inválida.");
