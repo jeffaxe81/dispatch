@@ -301,6 +301,26 @@ async function main(){
     const replay=await Promise.all([gps(capture,s),gps(capture,s2)]);
     assert.deepEqual(replay,[200,200]);
 
+    // A transferred team is still the same actor/team identity. A valid
+    // request to the new organization must not reinsert an old capture UUID.
+    // Establish a fresh authorized capture in the destination first, so a
+    // denial cannot accidentally pass merely because access was forbidden.
+    const transferredCapture={...capture,captureId:randomUUID(),capturedAt:new Date(),latitude:-27.7};
+    await db.update(teams).set({organizationId:otherOrganizationId}).where(eq(teams.id,teamId));
+    try{
+      assert.equal(await gps(transferredCapture,s,otherOrganizationId),200);
+      assert.equal(await gps(transferredCapture,s2,otherOrganizationId),200);
+      assert.equal(await gps(capture,s2,otherOrganizationId),409);
+      assert.equal(await gps(capture,s,organizationId),403);
+      const afterTransfer=await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId));
+      assert.equal(afterTransfer.length,2);
+      assert.equal(afterTransfer.find(row=>row.captureId===capture.captureId)?.captureScopeOrgId,organizationId);
+      assert.equal(afterTransfer.find(row=>row.captureId===transferredCapture.captureId)?.captureScopeOrgId,otherOrganizationId);
+    }finally{await db.update(teams).set({organizationId}).where(eq(teams.id,teamId));}
+    assert.equal(await gps(capture,s2),200);
+    assert.equal(await gps(transferredCapture,s2),409);
+    console.log("PASS: GPS UUID cannot cross a tenant transfer; fresh destination capture and original-scope retry remain valid");
+
     // Real managed unit-scoped RBAC, introduced without a session rotation
     // in this disposable fixture to reproduce a previously authorized write.
     const [unitA]=await db.insert(organizationalUnits).values({organizationId,type:"unidade",code:label+"A",name:label+"A"});
@@ -380,7 +400,7 @@ async function main(){
     console.log("PASS: locked organization withdrawal and inactive unit deny new and replayed operational mutations");
     // A unit-scoped current permission must still work over actual HTTP.
     assert.equal(await gps(capture,s2),200);
-    assert.equal((await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId))).length,1);
+    assert.equal((await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId))).length,2);
     const [unchanged]=await db.select().from(incidents).where(eq(incidents.id,incidentId));
     assert.equal(unchanged.status,"em_atendimento");assert.equal(unchanged.statusRevision,9);
     console.log("PASS: live dynamic unit scope, expiration, concurrent managed-role withdrawal and denied GPS replay");
@@ -415,7 +435,7 @@ async function main(){
     const points=await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId));
     const audits=await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
       eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
-    assert.equal(points.length,1);assert.equal(audits.length,1);
+    assert.equal(points.length,2);assert.equal(audits.length,2);
     const logout=await fetch(base(s)+"/lab/logout",{method:"POST",headers:{cookie:COOKIE_NAME+"="+agent,origin:base(s)}});
     assert.equal(logout.status,200);await logout.text();
     assert.equal(await gps({...capture,captureId:randomUUID()},s2),401);
@@ -424,7 +444,7 @@ async function main(){
     const pointsAfterLogout=await db.select().from(teamLocations).where(eq(teamLocations.teamId,teamId));
     const auditsAfterLogout=await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
       eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
-    assert.equal(pointsAfterLogout.length,1);assert.equal(auditsAfterLogout.length,1);
+    assert.equal(pointsAfterLogout.length,2);assert.equal(auditsAfterLogout.length,2);
     console.log("PASS: real HTTP tRPC GPS duplicate, conflict, tenant denial and durable logout with denied known-ID replays");
     assert.equal((await post("/session/challenge",{handle,publicKeySpki})).status,403);
     assert.equal((await post("/authorize",auth,agent)).status,403);

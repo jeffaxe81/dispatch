@@ -204,6 +204,13 @@
       "when": 1793991600000,
       "tag": "0028_mobile_homologation_enrollment_nonce",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "5",
+      "when": 1793995200000,
+      "tag": "0029_gps_capture_actor_lookup",
+      "breakpoints": true
     }
   ]
 }

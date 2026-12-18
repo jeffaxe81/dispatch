@@ -1034,7 +1034,7 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
       throw new TRPCError({code:"BAD_REQUEST",message:"Identificador da captura GPS inválido."});
     const captureId=input.captureId??null;
     const capturePayloadHash=captureId===null?null:gpsCapturePayloadHash(input);
-    // Historical scope prevents a replay across a later reassignment of the team.
+    // Retain the organization of the original capture, even after team reassignment.
     const captureScopeOrgId=team.organizationId??0;
     const fix={
       captureId,capturePayloadHash,captureScopeOrgId:captureId===null?null:captureScopeOrgId,
@@ -1048,12 +1048,17 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     // SQL comparisons also match absent optional measurements. Neither a
     // replay nor a late result may append duplicate history/audit.
     if(captureId!==null){
-      const [previous]=await tx.select({payloadHash:teamLocations.capturePayloadHash}).from(teamLocations)
-        .where(and(eq(teamLocations.teamId,fix.teamId),eq(teamLocations.userId,fix.userId),eq(teamLocations.captureId,captureId),eq(teamLocations.captureScopeOrgId,captureScopeOrgId))).limit(1).for("update");
-      if(previous){
+      // Look up the actor/team UUID independent of its historical tenant. A
+      // team transferred to a new organization must not turn an old UUID into
+      // a new write. The locked team serializes these checks across instances.
+      // Detect legacy duplicates too; never choose an arbitrary tenant row.
+      const previous=await tx.select({payloadHash:teamLocations.capturePayloadHash,scopeOrgId:teamLocations.captureScopeOrgId}).from(teamLocations)
+        .where(and(eq(teamLocations.teamId,fix.teamId),eq(teamLocations.userId,fix.userId),eq(teamLocations.captureId,captureId))).limit(2).for("update");
+      if(previous.length){
         await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
         assertRecentTeamLocation(input.capturedAt);
-        if(previous.payloadHash!==capturePayloadHash)throw new TRPCError({code:"CONFLICT",message:"Identificador GPS já utilizado para outra captura."});
+        if(previous.length!==1||previous[0].scopeOrgId!==captureScopeOrgId||previous[0].payloadHash!==capturePayloadHash)
+          throw new TRPCError({code:"CONFLICT",message:"Identificador GPS já utilizado para outra captura."});
         return;
       }
     } else {
