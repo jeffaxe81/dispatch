@@ -15,6 +15,11 @@ export function gpsCapturePayloadHash(fix:Capture):string {
     !Number.isFinite(fix.longitude)||Math.abs(fix.longitude)>180||
     !(fix.capturedAt instanceof Date)||!Number.isSafeInteger(fix.capturedAt.getTime())||
     fix.capturedAt.getTime()<0)throw new Error("Captura GPS inválida.");
+  // Enforce the same measurement bounds at the persistence fingerprint boundary.
+  const bounded=(value:number|undefined,max:number)=>value==null||
+    (Number.isFinite(value)&&value>=0&&value<=max);
+  if(!bounded(fix.accuracyMeters,10000)||!bounded(fix.speedMetersPerSecond,150)||
+    !bounded(fix.headingDegrees,360))throw new Error("Captura GPS inválida.");
   const fields=[fix.latitude,fix.longitude,fix.accuracyMeters??null,
     fix.speedMetersPerSecond??null,fix.headingDegrees??null,fix.capturedAt.getTime()];
   if(fields.some(x=>x!==null&&!Number.isFinite(x)))throw new Error("Captura GPS inválida.");
