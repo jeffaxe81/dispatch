@@ -393,8 +393,40 @@ async function main(): Promise<void> {
     assert.equal(Number(recoveryAudit[0]?.total),1);
     console.log("PASS: registry unavailable, writes rejected, recovery and explicit CAS transition exactly once.");
 
-    await revokeAllLocalAuthSessions(userId);
+    // Bulk logout and registration must serialize on the same user row.
+    // Simulate a second instance registering while holding the user lock.
+    lockConnection = await mysql.createConnection(url);
+    await lockConnection.beginTransaction();
+    await lockConnection.execute("SELECT id FROM users WHERE id=? FOR UPDATE", [userId]);
+    let bulkSettled=false;
+    const bulkOutcome=revokeAllLocalAuthSessions(userId).then(
+      ()=>{bulkSettled=true;return "revoked" as const;},
+      ()=>{bulkSettled=true;return "failed" as const;},
+    );
+    await new Promise(resolve=>setTimeout(resolve,150));
+    assert.equal(bulkSettled,false,"bulk revocation must wait for the registration user lock");
+    const pendingIdentity={userId,jti:randomUUID().replaceAll("-","")+randomUUID().replaceAll("-",""),
+      expiresAt:new Date(Math.floor((Date.now()+600_000)/1000)*1000)};
+    await lockConnection.execute(
+      "INSERT INTO local_auth_sessions (session_hash,user_id,expires_at) VALUES (?,?,?)",
+      [hashLocalSessionId(pendingIdentity.jti),userId,pendingIdentity.expiresAt],
+    );
+    await lockConnection.commit();
+    await lockConnection.end();
+    lockConnection=undefined;
+    assert.equal(await bulkOutcome,"revoked");
+    const [bulkRows]=await independent.execute<RowDataPacket[]>(
+      "SELECT revoked_at FROM local_auth_sessions WHERE session_hash=?",
+      [hashLocalSessionId(pendingIdentity.jti)],
+    );
+    assert.ok(bulkRows[0]?.revoked_at,"session committed before bulk revocation must be revoked");
+    assert.equal(await isLocalAuthSessionActive(pendingIdentity),false);
     assert.equal(await authenticateLocalRequest(newestReq), null);
+    assert.equal((await authenticateLocalRequest({
+      headers:{cookie:COOKIE_NAME+"="+unrelatedToken},
+    } as Request))?.id,unrelatedUserId,"another user's session must survive bulk logout");
+    await revokeAllLocalAuthSessions(userId); // Idempotent.
+    console.log("PASS: bulk logout serialized against registration and isolated unrelated account.");
     console.log("PASS: MySQL 8.4 sessions, dispatch transitions/assignment/acceptance, concurrent revocation, replay, RBAC changes, reset, fail-closed.");
   } finally {
     if(stoppedServiceId) {

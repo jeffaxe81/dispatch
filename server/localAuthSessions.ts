@@ -163,13 +163,22 @@ export async function revokeLocalAuthSession(identity: LocalSessionIdentity): Pr
 export async function revokeAllLocalAuthSessions(userId: number): Promise<void> {
   if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error("Usuário inválido.");
   const db = await requireSessionDb();
-  await db.update(localAuthSessions)
-    .set({ revokedAt: new Date() })
-    .where(and(
-      eq(localAuthSessions.userId, userId),
-      isNull(localAuthSessions.revokedAt),
-      gt(localAuthSessions.expiresAt, new Date()),
-    ));
+  // Use the same user-first lock as registration and the RBAC write
+  // boundary. An already-started registration must commit before this
+  // revocation runs; a subsequent login may issue a new session.
+  await db.transaction(async tx => {
+    const user = (await tx.select({ id: users.id }).from(users)
+      .where(eq(users.id, userId)).limit(1).for("update"))[0];
+    if (!user) return; // Idempotent for a deleted account.
+    const now = new Date();
+    await tx.update(localAuthSessions)
+      .set({ revokedAt: now })
+      .where(and(
+        eq(localAuthSessions.userId, userId),
+        isNull(localAuthSessions.revokedAt),
+        gt(localAuthSessions.expiresAt, now),
+      ));
+  });
 }
 
 /** Only expired records may be expunged, never active revocations. */

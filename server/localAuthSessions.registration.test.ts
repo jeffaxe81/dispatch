@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getDb } from "./db";
-import { registerLocalAuthSession } from "./localAuthSessions";
+import { registerLocalAuthSession, revokeAllLocalAuthSessions } from "./localAuthSessions";
 
 vi.mock("./db", () => ({ getDb: vi.fn() }));
 
@@ -112,5 +112,37 @@ describe("atomic local JWT session registration", () => {
     expect(getDb).not.toHaveBeenCalled();
     vi.mocked(getDb).mockResolvedValueOnce(null);
     await expect(registerLocalAuthSession(identity, "verified-hash")).rejects.toThrow(/indisponível/);
+  });
+});
+
+describe("bulk local session revocation uses the registration lock order",()=>{
+  afterEach(()=>{vi.mocked(getDb).mockReset();});
+  it("waits for the user lock before revoking sessions in the same transaction",async()=>{
+    const trace:string[]=[];
+    let release!:(value:{id:number}[])=>void;
+    const userLock=new Promise<{id:number}[]>(resolve=>{release=resolve;});
+    const tx={
+      select:()=>({from:()=>({where:()=>({limit:()=>({for:async(mode:string)=>{
+        trace.push("lock:"+mode);return userLock;
+      }})})})}),
+      update:()=>({set:()=>({where:async()=>{trace.push("revoke");}})}),
+    };
+    vi.mocked(getDb).mockResolvedValue({
+      transaction:async(work:(value:typeof tx)=>Promise<void>)=>{
+        trace.push("begin");await work(tx);trace.push("commit");
+      },
+    } as never);
+    const pending=revokeAllLocalAuthSessions(42);
+    await vi.waitFor(()=>expect(trace).toEqual(["begin","lock:update"]));
+    release([{id:42}]);
+    await pending;
+    expect(trace).toEqual(["begin","lock:update","revoke","commit"]);
+  });
+  it("does not update unrelated rows when the account has been deleted",async()=>{
+    const update=vi.fn();
+    const tx={select:()=>({from:()=>({where:()=>({limit:()=>({for:async()=>[]})})})}),update};
+    vi.mocked(getDb).mockResolvedValue({transaction:(work:(value:typeof tx)=>Promise<void>)=>work(tx)} as never);
+    await expect(revokeAllLocalAuthSessions(42)).resolves.toBeUndefined();
+    expect(update).not.toHaveBeenCalled();
   });
 });
