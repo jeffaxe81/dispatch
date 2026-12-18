@@ -10,7 +10,7 @@ import {requireSameOriginTrpcMutation} from "../../server/_core/trpcCsrf";
 import {COOKIE_NAME} from "../../shared/const";
 import {users,teams,organizations,teamLocations,auditLogs,incidents,incidentAssignments,incidentEvents,organizationalUnits,accessRoles,accessPermissions,rolePermissions,userRoleAssignments} from "../../drizzle/schema";
 import {incidentTenantScopes} from "../../drizzle/tenantScopeSchema";
-import {getDb,respondToAssignment,transitionIncident,recordTeamLocation,updateIncident} from "../../server/dbLegacy";
+import {getDb,respondToAssignment,transitionIncident,recordTeamLocation,updateIncident,createIncident,permanentlyDeleteIncident} from "../../server/dbLegacy";
 import {createLocalSessionToken,revokeLocalSessionFromRequest,verifyLocalSessionToken} from "../../server/localAuth";
 import {registerMobileHomologationRoutes} from "../../server/mobileHomologationRoutes";
 import {mobileHomologationEnabled} from "../../server/mobileHomologationGate";
@@ -67,7 +67,7 @@ async function main(){
   let fixtureIncidentId:number|undefined,fixtureAssignmentId:number|undefined,otherOrganizationId:number|undefined;
   let dynamicRoleId:number|undefined,dynamicAssignmentId:number|undefined,createdPermissionId:number|undefined;
   const fixtureUnitIds:number[]=[];
-  let editRoleId:number|undefined,editAssignmentId:number|undefined,createdEditPermissionId:number|undefined;
+  let editRoleId:number|undefined,editAssignmentId:number|undefined,createdEditPermissionId:number|undefined,createdCreatePermissionId:number|undefined;
   try{
     assert.equal((await post("/enroll/begin",{publicKeySpki})).status,403);
     assert.equal((await post("/enroll/begin",{publicKeySpki},agent,s,{"x-forwarded-for":"127.0.0.1"})).status,404);
@@ -635,6 +635,72 @@ async function main(){
     assert.equal((await db.select().from(incidentEvents).where(eq(incidentEvents.incidentId,incidentId))).length,editEventCount);
     assert.equal((await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,incidentId)))).length,editAuditCount);
     console.log("PASS: authorized real HTTP occurrence edit and eight queued metadata writes denied after committed permission withdrawal");
+    // Real HTTP load on both router instances: identical authenticated actor
+    // and explicit organization grant, mixed with a foreign tenant.
+    const [existingCreate]=await db.select().from(accessPermissions).where(eq(accessPermissions.code,"occurrences.create"));
+    let createPermissionId=existingCreate?.id;
+    if(!createPermissionId){
+      const [created]=await db.insert(accessPermissions).values({code:"occurrences.create",resource:"occurrences",action:"create"});
+      createPermissionId=createdCreatePermissionId=created.insertId;
+    }else assert(existingCreate.active);
+    await db.insert(rolePermissions).values({roleId:editRoleId,permissionId:createPermissionId});
+    const createBody={category:label+"load",priority:"media" as const,origin:"central" as const,
+      description:"Synthetic isolated load",address:"Synthetic address",latitude:-27,longitude:-48};
+    const incidentHttp=async(path:string,body:unknown,tenant:number,instance:Server)=>{
+      const reply=await fetch(base(instance)+"/api/trpc/incidents."+path,{method:"POST",headers:{
+        "content-type":"application/json",origin:base(instance),cookie:COOKIE_NAME+"="+admin,
+        "x-organization-id":String(tenant)},body:JSON.stringify(superjson.serialize(body))});
+      await reply.text();return reply.status;
+    };
+    const createStatuses=await Promise.all(Array.from({length:32},(_,i)=>
+      incidentHttp("create",createBody,i%2?organizationId:otherOrg.insertId,i%4<2?s:s2)));
+    assert.equal(createStatuses.filter(status=>status===200).length,16);
+    assert.equal(createStatuses.filter(status=>status===403).length,16);
+    const loaded=await db.select().from(incidents).where(eq(incidents.category,createBody.category));
+    assert.equal(loaded.length,16);
+    for(const row of loaded){
+      const [scope]=await db.select().from(incidentTenantScopes).where(eq(incidentTenantScopes.incidentId,row.id));
+      assert.equal(scope?.organizationId,organizationId);
+      assert.equal((await db.select().from(incidentEvents).where(eq(incidentEvents.incidentId,row.id))).length,1);
+      assert.equal((await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,row.id)))).length,1);
+    }
+    const createInput={...createBody,actorUserId:adminId,session:adminIdentity,organizationId,
+      expectedActor:editInput.expectedActor};
+    let deniedCreates:Promise<string[]>|undefined;
+    await db.transaction(async tx=>{
+      await tx.select({id:users.id}).from(users).where(eq(users.id,adminId)).limit(1).for("update");
+      await tx.delete(rolePermissions).where(and(eq(rolePermissions.roleId,editRoleId!),eq(rolePermissions.permissionId,createPermissionId!)));
+      let settled=false;
+      deniedCreates=Promise.all(Array.from({length:12},()=>createIncident(createInput)
+        .then(()=>"accepted",(error:unknown)=>(error as {code?:string}).code??"unknown")))
+        .then(result=>{settled=true;return result;});
+      await new Promise(resolve=>setTimeout(resolve,150));
+      assert.equal(settled,false,"Create contenders must wait for the committed grant");
+    });
+    assert.deepEqual(await deniedCreates,Array(12).fill("FORBIDDEN"));
+    assert.equal((await db.select().from(incidents).where(eq(incidents.category,createBody.category))).length,16);
+    const toDelete=loaded[0],deleteInput={incidentId:toDelete.id,actorUserId:adminId,session:adminIdentity,
+      expectedTenantId:organizationId,expectedActor:editInput.expectedActor,reason:"Synthetic load cleanup"};
+    let deniedDeletes:Promise<string[]>|undefined;
+    await db.transaction(async tx=>{
+      await tx.update(users).set({role:"user"}).where(eq(users.id,adminId));
+      let settled=false;
+      deniedDeletes=Promise.all(Array.from({length:8},()=>permanentlyDeleteIncident(deleteInput)
+        .then(()=>"accepted",(error:unknown)=>(error as {code?:string}).code??"unknown")))
+        .then(result=>{settled=true;return result;});
+      await new Promise(resolve=>setTimeout(resolve,150));
+      assert.equal(settled,false,"Delete contenders must wait for administrative withdrawal");
+    });
+    try{
+      assert.deepEqual(await deniedDeletes,Array(8).fill("FORBIDDEN"));
+      assert.equal((await db.select().from(incidents).where(eq(incidents.id,toDelete.id))).length,1);
+      assert.equal((await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,toDelete.id)))).length,1);
+    }finally{await db.update(users).set({role:"admin"}).where(eq(users.id,adminId));}
+    assert.equal(await incidentHttp("permanentlyDelete",{incidentId:toDelete.id,reason:deleteInput.reason},organizationId,s2),200);
+    assert.equal((await db.select().from(incidents).where(eq(incidents.id,toDelete.id))).length,0);
+    assert.equal((await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,toDelete.id)))).length,2);
+    await db.delete(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,toDelete.id)));
+    console.log("PASS: 32 mixed-tenant real HTTP creates on two instances, 12 denied queued creates and eight denied queued deletions; authorized delete audited");
     // Dedicated router: exact admission boundary without consuming the auth fixture budget.
     const saturationApp=express();
     assert(registerMobileHomologationRoutes(saturationApp));
@@ -675,8 +741,13 @@ async function main(){
     }
     await db.delete(teamLocations).where(eq(teamLocations.teamId,teamId));
     await db.delete(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,teamId),eq(auditLogs.action,"location_received")));
+    for(const row of await db.select().from(incidents).where(eq(incidents.category,label+"load"))){
+      await db.delete(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,row.id)));
+      await db.delete(incidents).where(eq(incidents.id,row.id));
+    }
     if(editAssignmentId!==undefined)await db.delete(userRoleAssignments).where(eq(userRoleAssignments.id,editAssignmentId));
     if(editRoleId!==undefined)await db.delete(accessRoles).where(eq(accessRoles.id,editRoleId));
+    if(createdCreatePermissionId!==undefined)await db.delete(accessPermissions).where(eq(accessPermissions.id,createdCreatePermissionId));
     if(createdEditPermissionId!==undefined)await db.delete(accessPermissions).where(eq(accessPermissions.id,createdEditPermissionId));
     if(dynamicAssignmentId!==undefined)await db.delete(userRoleAssignments).where(eq(userRoleAssignments.id,dynamicAssignmentId));
     if(dynamicRoleId!==undefined)await db.delete(accessRoles).where(eq(accessRoles.id,dynamicRoleId));

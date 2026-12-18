@@ -307,6 +307,7 @@ async function assertMutationTarget(tx:MutationTx,scope:LockedMutationPermission
 export async function createIncident(input: {
   actorUserId: number;
   session: LocalSessionIdentity;
+  expectedActor?: IncidentWriteActorSnapshot;
   organizationId?: number;
   category: string;
   priority: IncidentPriority;
@@ -322,11 +323,13 @@ export async function createIncident(input: {
   return db.transaction(async tx => {
     // Guard the actual write boundary, not just the earlier tRPC read.
     // User and session rows are locked in a consistent order until commit.
+    const actor=(await tx.select({id:users.id,active:users.active,openId:users.openId,role:users.role,
+      operationalRole:users.operationalRole,teamId:users.teamId})
+      .from(users).where(eq(users.id,input.actorUserId)).limit(1).for("update"))[0];
     await assertOperationalSessionAtWriteBoundary({
       identity: input.session,
       actorUserId: input.actorUserId,
-      lockUser: async () => (await tx.select({ id: users.id, active: users.active })
-        .from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update"))[0],
+      lockUser: async () => actor,
       lockSession: async () => (await tx.select({
         userId: localAuthSessions.userId,
         expiresAt: localAuthSessions.expiresAt,
@@ -335,6 +338,11 @@ export async function createIncident(input: {
         .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
         .limit(1).for("update"))[0],
     });
+    const liveActor=assertIncidentWriteActor(actor,input.expectedActor);
+    // Both HTTP routers supply the actor snapshot. Direct internal fixture
+    // creation remains supported; any provided organization must be live.
+    const scope=await lockMutationPermission(tx,liveActor,"occurrences.create",input);
+    await assertMutationTarget(tx,scope,undefined,input.organizationId,input.session);
     const [record] = await tx
       .insert(incidents)
       .values({
@@ -474,16 +482,18 @@ export function buildIncidentDeletionAuditSnapshot(input: { incident: typeof inc
   };
 }
 
-export async function permanentlyDeleteIncident(input: { incidentId: number; actorUserId: number; reason: string; session: LocalSessionIdentity; expectedTenantId?: number }) {
+export async function permanentlyDeleteIncident(input: { incidentId: number; actorUserId: number; reason: string; session: LocalSessionIdentity; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot }) {
   const db = await requireDb();
   return db.transaction(async tx => {
     // Guard the actual write boundary, not just the earlier tRPC read.
     // User and session rows are locked in a consistent order until commit.
+    const actor=(await tx.select({id:users.id,active:users.active,openId:users.openId,role:users.role,
+      operationalRole:users.operationalRole,teamId:users.teamId})
+      .from(users).where(eq(users.id,input.actorUserId)).limit(1).for("update"))[0];
     await assertOperationalSessionAtWriteBoundary({
       identity: input.session,
       actorUserId: input.actorUserId,
-      lockUser: async () => (await tx.select({ id: users.id, active: users.active })
-        .from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update"))[0],
+      lockUser: async () => actor,
       lockSession: async () => (await tx.select({
         userId: localAuthSessions.userId,
         expiresAt: localAuthSessions.expiresAt,
@@ -492,9 +502,13 @@ export async function permanentlyDeleteIncident(input: { incidentId: number; act
         .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
         .limit(1).for("update"))[0],
     });
+    const liveActor=assertIncidentWriteActor(actor,input.expectedActor);
+    const checkAdmin=input.expectedActor?
+      await (await import("./accessControl")).lockSuperAdministrator(tx,liveActor):undefined;
     const incident = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1).for("update"))[0];
     if (!incident) throw new Error("Ocorrência não encontrada.");
     await assertIncidentWriteTenant(tx, input.incidentId, input.expectedTenantId);
+    if(checkAdmin)await assertMutationTarget(tx,undefined,undefined,input.expectedTenantId,input.session);
     const [assignments, events] = await Promise.all([
       tx.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId, input.incidentId)),
       tx.select().from(incidentEvents).where(eq(incidentEvents.incidentId, input.incidentId)),
@@ -550,6 +564,12 @@ export async function permanentlyDeleteIncident(input: { incidentId: number; act
       beforeData: auditSnapshot,
       afterData: { deleted: true, deletedAt: new Date().toISOString(), deletionMode: "permanent" },
     });
+    // Expiry can pass while waiting for evidence/ledger locks. A failed
+    // final check rolls back the audit row and every cleanup mutation.
+    if(checkAdmin){
+      await assertMutationTarget(tx,undefined,undefined,input.expectedTenantId,input.session);
+      checkAdmin();
+    }
     await tx.delete(incidents).where(eq(incidents.id, incident.id));
     if (affectedTeamIds.length) {
       const teamsWithOtherActiveIncidents = await tx.select({ teamId: incidents.assignedTeamId }).from(incidents).where(and(inArray(incidents.assignedTeamId, affectedTeamIds), inArray(incidents.status, ["triagem", "aguardando_despacho", "despachada", "aceita", "em_atendimento", "pausada"])));
@@ -2484,29 +2504,51 @@ export async function createAccessRole(input: { code: string; name: string; desc
   });
 }
 
-export async function updateAccessRole(input: { roleId: number; name?: string; description?: string | null; defaultScope?: typeof accessRoles.$inferInsert.defaultScope; permissionIds?: number[]; active?: boolean; actorUserId: number }) {
+export async function updateAccessRole(input: { roleId: number; name?: string; description?: string | null; defaultScope?: typeof accessRoles.$inferInsert.defaultScope; permissionIds?: number[]; active?: boolean; actorUserId: number; session?: LocalSessionIdentity; expectedActor?: IncidentWriteActorSnapshot }) {
   const db = await requireDb();
   await db.transaction(async tx => {
-    const before = (await tx.select().from(accessRoles).where(eq(accessRoles.id, input.roleId)).limit(1))[0];
-    if (!before) throw new Error("Perfil não encontrado.");
-    if (!canUpdateRoleDefinition({ isSystem: before.isSystem, permissionIdsProvided: input.permissionIds !== undefined, defaultScopeProvided: input.defaultScope !== undefined, active: input.active })) throw new Error("Perfis padrão não permitem alteração de matriz ou ativação.");
-    if (input.permissionIds !== undefined || input.defaultScope !== undefined || input.active !== undefined) {
-      // Changing the shared definition can change effective permissions for
-      // every current assignee. Serialize with session issuance, then revoke
-      // the affected identities in the SAME transaction as the role update.
-      const assignmentRows = await tx.select({ userId: userRoleAssignments.userId })
-        .from(userRoleAssignments)
-        .where(and(eq(userRoleAssignments.roleId, input.roleId), eq(userRoleAssignments.active, true)));
-      const affectedUserIds = Array.from(new Set(assignmentRows.map(row => row.userId))).sort((a, b) => a - b);
-      // Bound IN clauses while locking user rows in a stable order.
-      for (let i = 0; i < affectedUserIds.length; i += 200) {
-        const userIds = affectedUserIds.slice(i, i + 200);
-        await tx.select({ id: users.id }).from(users)
-          .where(inArray(users.id, userIds)).orderBy(users.id).for("update");
-        await tx.update(localAuthSessions).set({ revokedAt: new Date() }).where(
-          and(inArray(localAuthSessions.userId, userIds), isNull(localAuthSessions.revokedAt)),
-        );
-      }
+    const changesAccess=input.permissionIds!==undefined||input.defaultScope!==undefined||input.active!==undefined;
+    // Discover candidate assignees, then lock users in deterministic order
+    // before the role row, consistent with session and assignment writers.
+    const hints=changesAccess?await tx.select({userId:userRoleAssignments.userId})
+      .from(userRoleAssignments).where(and(eq(userRoleAssignments.roleId,input.roleId),eq(userRoleAssignments.active,true))):[];
+    const lockedIds=[...new Set([...hints.map(r=>r.userId),...(input.session?[input.actorUserId]:[])])].sort((a,b)=>a-b);
+    for(let i=0;i<lockedIds.length;i+=200){
+      await tx.select({id:users.id}).from(users).where(inArray(users.id,lockedIds.slice(i,i+200))).orderBy(users.id).for("update");
+    }
+    const before=(await tx.select().from(accessRoles).where(eq(accessRoles.id,input.roleId)).limit(1).for("update"))[0];
+    if(!before)throw new Error("Perfil não encontrado.");
+    if(!canUpdateRoleDefinition({isSystem:before.isSystem,permissionIdsProvided:input.permissionIds!==undefined,defaultScopeProvided:input.defaultScope!==undefined,active:input.active}))throw new Error("Perfis padrão não permitem alteração de matriz ou ativação.");
+    let affectedUserIds:number[]=[];
+    if(changesAccess){
+      // The initial nonlocking snapshot may omit a just-added binding.
+      // Assignment/reactivation hold a shared role lock until commit.
+      // Never silently miss the new user's session revocation; reject and
+      // require retry if the lock set is incomplete.
+      const current=await tx.select({userId:userRoleAssignments.userId})
+        .from(userRoleAssignments).where(and(eq(userRoleAssignments.roleId,input.roleId),eq(userRoleAssignments.active,true))).for("share");
+      affectedUserIds=[...new Set(current.map(row=>row.userId))].sort((a,b)=>a-b);
+      if(affectedUserIds.some(id=>!lockedIds.includes(id)))
+        throw new TRPCError({code:"CONFLICT",message:"Vínculos do perfil alterados simultaneamente. Tente novamente."});
+    }
+    if(input.session){
+      const identity=input.session;
+      const actor=(await tx.select({id:users.id,active:users.active,openId:users.openId,role:users.role,
+        operationalRole:users.operationalRole,teamId:users.teamId}).from(users)
+        .where(eq(users.id,input.actorUserId)).limit(1).for("update"))[0];
+      await assertOperationalSessionAtWriteBoundary({identity,actorUserId:input.actorUserId,lockUser:async()=>actor,
+        lockSession:async()=>(await tx.select({userId:localAuthSessions.userId,expiresAt:localAuthSessions.expiresAt,revokedAt:localAuthSessions.revokedAt})
+          .from(localAuthSessions).where(eq(localAuthSessions.sessionHash,hashLocalSessionId(identity.jti))).limit(1).for("update"))[0]});
+      const liveActor=assertIncidentWriteActor(actor,input.expectedActor);
+      const {lockSuperAdministrator,getLockedMutationPermission}=await import("./accessControl");
+      const checkAdmin=await lockSuperAdministrator(tx,liveActor);
+      const scope=await getLockedMutationPermission(tx,liveActor,"roles.edit");
+      await assertMutationTarget(tx,scope,undefined,undefined,identity);
+      checkAdmin();
+    }
+    for(let i=0;i<affectedUserIds.length;i+=200){
+      await tx.update(localAuthSessions).set({revokedAt:new Date()}).where(
+        and(inArray(localAuthSessions.userId,affectedUserIds.slice(i,i+200)),isNull(localAuthSessions.revokedAt)));
     }
     const patch: Partial<typeof accessRoles.$inferInsert> = {};
     if (input.name !== undefined) patch.name = input.name;
@@ -2518,7 +2560,7 @@ export async function updateAccessRole(input: { roleId: number; name?: string; d
       await tx.delete(rolePermissions).where(eq(rolePermissions.roleId, input.roleId));
       if (input.permissionIds.length) await tx.insert(rolePermissions).values(input.permissionIds.map(permissionId => ({ roleId: input.roleId, permissionId })));
     }
-    const after = (await tx.select().from(accessRoles).where(eq(accessRoles.id, input.roleId)).limit(1))[0];
+    const after = (await tx.select().from(accessRoles).where(eq(accessRoles.id, input.roleId)).limit(1).for("share"))[0];
     await tx.insert(auditLogs).values({ resourceType: "access_role", resourceId: input.roleId, action: "update", actorUserId: input.actorUserId, beforeData: { name: before.name, description: before.description, defaultScope: before.defaultScope, active: before.active }, afterData: { name: after?.name, description: after?.description, defaultScope: after?.defaultScope, active: after?.active, permissionIds: input.permissionIds } });
   });
 }
@@ -2568,7 +2610,7 @@ async function assignUserRoleInternal(input: AssignUserRoleInput, session?: Loca
     const lockedUser = (await tx.select({ id: users.id, role: users.role, openId: users.openId, operationalRole: users.operationalRole }).from(users)
       .where(eq(users.id, input.userId)).limit(1).for("update"))[0];
     if (!lockedUser) throw new Error("Usuário não encontrado.");
-    const role = (await tx.select().from(accessRoles).where(eq(accessRoles.id, input.roleId)).limit(1))[0];
+    const role = (await tx.select().from(accessRoles).where(eq(accessRoles.id, input.roleId)).limit(1).for("share"))[0];
     if (!role || !role.active) throw new Error("Perfil não encontrado ou inativo.");
     if (isReservedHomologationCode(role.code)) {
       if (lockedUser.operationalRole === "administrador" ||
@@ -2591,7 +2633,7 @@ async function assignUserRoleInternal(input: AssignUserRoleInput, session?: Loca
     }
     if (!isRoleScopeAssignmentValid({ defaultScope: role.defaultScope, organizationId: input.organizationId, organizationalUnitId: input.organizationalUnitId, teamId: input.teamId })) throw new Error("O escopo informado não atende ao nível exigido pelo perfil.");
     await assertAssignmentRelationships(tx, { ...input, defaultScope: role.defaultScope });
-    const previous = await tx.select({ id: userRoleAssignments.id, roleId: userRoleAssignments.roleId }).from(userRoleAssignments).where(and(eq(userRoleAssignments.userId, input.userId), eq(userRoleAssignments.active, true)));
+    const previous = await tx.select({ id: userRoleAssignments.id, roleId: userRoleAssignments.roleId }).from(userRoleAssignments).where(and(eq(userRoleAssignments.userId, input.userId), eq(userRoleAssignments.active, true))).for("update");
     if (previous.length) await tx.update(userRoleAssignments).set({ active: false, activeUserId: null }).where(and(eq(userRoleAssignments.userId, input.userId), eq(userRoleAssignments.active, true)));
     const [created] = await tx.insert(userRoleAssignments).values({ userId: input.userId, roleId: input.roleId, organizationId: input.organizationId ?? null, organizationalUnitId: input.organizationalUnitId ?? null, teamId: input.teamId ?? null, activeUserId: input.userId, expiresAt: input.expiresAt ?? null, assignedByUserId: input.actorUserId }).$returningId();
     // The replacement and session revocation are one atomic transaction:
@@ -2650,19 +2692,21 @@ async function setUserRoleAssignmentActiveInternal(
       if (decision !== "allow_global_review" && decision !== "allow_organization_review")
         throw new AdministrativeDelegationDenied();
     }
-    const before = (await tx.select().from(userRoleAssignments).where(eq(userRoleAssignments.id, input.assignmentId)).limit(1))[0];
-    if (delegation && before?.userId !== delegation.targetUserId)
+    const hint = (await tx.select().from(userRoleAssignments).where(eq(userRoleAssignments.id, input.assignmentId)).limit(1))[0];
+    if (delegation && hint?.userId !== delegation.targetUserId)
       throw new AdministrativeDelegationDenied();
-    if (!before) throw new Error("Vínculo de perfil não encontrado.");
+    if (!hint) throw new Error("Vínculo de perfil não encontrado.");
     // Prevent issuance from crossing a role reassignment without observing
     // its revocation; use the same users-row lock as JWT registration.
     const lockedUser = (await tx.select({ id: users.id, role: users.role, openId: users.openId }).from(users)
-      .where(eq(users.id, before.userId)).limit(1).for("update"))[0];
+      .where(eq(users.id, hint.userId)).limit(1).for("update"))[0];
     if (!lockedUser) throw new Error("Usuário do vínculo não encontrado.");
+    const before=(await tx.select().from(userRoleAssignments).where(eq(userRoleAssignments.id,input.assignmentId)).limit(1).for("update"))[0];
+    if(!before||before.userId!==hint.userId)throw new TRPCError({code:"CONFLICT",message:"Vínculo de perfil alterado."});
     if (input.active) {
       const role = (await tx.select({
         code: accessRoles.code, active: accessRoles.active, defaultScope: accessRoles.defaultScope,
-      }).from(accessRoles).where(eq(accessRoles.id, before.roleId)).limit(1))[0];
+      }).from(accessRoles).where(eq(accessRoles.id, before.roleId)).limit(1).for("share"))[0];
       if (!role) throw new Error("Perfil do vínculo não encontrado.");
       const team = before.teamId && isReservedHomologationCode(role.code)
         ? (await tx.select({organizationId:teams.organizationId}).from(teams)
@@ -2679,7 +2723,7 @@ async function setUserRoleAssignmentActiveInternal(
       });
       await assertAssignmentRelationships(tx, { ...before, defaultScope: role.defaultScope });
     }
-    const replaced = input.active ? await tx.select({ id: userRoleAssignments.id }).from(userRoleAssignments).where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId))) : [];
+    const replaced = input.active ? await tx.select({ id: userRoleAssignments.id }).from(userRoleAssignments).where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId))).for("update") : [];
     if (replaced.length) await tx.update(userRoleAssignments).set({ active: false, activeUserId: null }).where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId)));
     await tx.update(userRoleAssignments).set({ active: input.active, activeUserId: input.active ? before.userId : null }).where(eq(userRoleAssignments.id, input.assignmentId));
     // Role assignments are an authorization boundary: revoke old sessions.

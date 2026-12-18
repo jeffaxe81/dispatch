@@ -149,6 +149,25 @@ function isCurrentGrant(row:{expiresAt:Date|null},now:number):boolean {
     (row.expiresAt instanceof Date&&Number.isFinite(row.expiresAt.getTime())&&row.expiresAt.getTime()>now));
 }
 
+/** Current super-admin status, independent of a stale router snapshot.
+ * Keep role/assignment locks until commit and recheck expiry after waiting.
+ * Mirrors assertSuperAdministrator; no fallback for expired dynamic roles. */
+export async function lockSuperAdministrator(tx:PermissionTransaction,user:CurrentUser){
+  const grants=await tx.select({roleCode:accessRoles.code,defaultScope:accessRoles.defaultScope,
+    organizationId:userRoleAssignments.organizationId,organizationalUnitId:userRoleAssignments.organizationalUnitId,
+    teamId:userRoleAssignments.teamId,active:userRoleAssignments.active,roleActive:accessRoles.active,
+    expiresAt:userRoleAssignments.expiresAt}).from(userRoleAssignments)
+    .innerJoin(accessRoles,eq(userRoleAssignments.roleId,accessRoles.id))
+    .where(eq(userRoleAssignments.userId,user.id)).for("share");
+  const check=(now=Date.now())=>{
+    if(!user.active||(!hasBaseSuperAdministratorAccess(user,ENV.ownerOpenId)&&
+      !hasSuperAdministratorAssignment(grants.filter(g=>g.active&&g.roleActive&&isCurrentGrant(g,now)))))
+      throw new TRPCError({code:"FORBIDDEN",message:"Autorização Super Administrador revogada ou expirada."});
+  };
+  check();
+  return check;
+}
+
 /** Call only after locking the authenticated user and session in this same
  * transaction. Locking reads see current rows (not a stale repeatable-read
  * snapshot). Shared locks prevent role/grant changes during the mutation

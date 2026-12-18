@@ -1978,6 +1978,45 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     expect(await isLocalAuthSessionActive(f.oldSession)).toBe(false);
   }, 15_000);
 
+  it("rejects a role-definition write whose locked assignee set grew, then revokes both users on retry", async () => {
+    const f=await fixture();
+    const clients:Connection[]=[];
+    let gate:ReturnType<typeof pauseAtUserLock>|undefined;
+    let pending:Promise<PromiseSettledResult<unknown>[]>|undefined;
+    try{
+      for(let i=0;i<2;i++){
+        const client=await createConnection(settings());clients.push(client);
+        await client.query("SET SESSION time_zone = '+00:00'");
+        await client.query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+        await client.query("SET SESSION innodb_lock_wait_timeout = 12");
+      }
+      gate=pauseAtUserLock(clients[0]);
+      setDbForTesting(gate.database);
+      pending=Promise.allSettled([updateAccessRole({roleId:f.oldRole.id,active:false,actorUserId:f.other.id})]);
+      await deadline(gate.locked.promise,"role definition holds discovered users");
+      setDbForTesting(drizzle({client:clients[1]}));
+      await assignUserRole({userId:f.other.id,roleId:f.oldRole.id,actorUserId:f.other.id});
+      const fresh=identity(f.other.id);
+      await registerLocalAuthSession(fresh,syntheticHash);
+      gate.release.resolve();
+      const [result]=await pending;
+      expect(result.status).toBe("rejected");
+      if(result.status==="rejected")expect(result.reason).toMatchObject({code:"CONFLICT"});
+      setDbForTesting(db);
+      expect((await db.select().from(accessRoles).where(eq(accessRoles.id,f.oldRole.id)))[0].active).toBe(true);
+      expect(await isLocalAuthSessionActive(f.oldSession)).toBe(true);
+      expect(await isLocalAuthSessionActive(fresh)).toBe(true);
+      await updateAccessRole({roleId:f.oldRole.id,active:false,actorUserId:f.other.id});
+      expect((await db.select().from(accessRoles).where(eq(accessRoles.id,f.oldRole.id)))[0].active).toBe(false);
+      expect(await isLocalAuthSessionActive(f.oldSession)).toBe(false);
+      expect(await isLocalAuthSessionActive(f.secondSession)).toBe(false);
+      expect(await isLocalAuthSessionActive(fresh)).toBe(false);
+    }finally{
+      gate?.release.resolve();await pending;setDbForTesting(db);
+      for(const client of clients)await client.end();
+    }
+  },35_000);
+
   it("rolls back profile AND session revocation when the final audit insert fails", async () => {
     const f = await fixture();
     const beforeAudit = await auditCount(f.other.id);

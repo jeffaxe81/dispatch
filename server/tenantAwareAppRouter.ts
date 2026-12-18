@@ -157,7 +157,7 @@ const tenantOverrides = router({
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "occurrences.create");
         const tenantId = await tenantFor(ctx);
-        return createIncidentForTenant(tenantId, { ...input, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return createIncidentForTenant(tenantId, { ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     update: operationalProcedure
       .input(z.object({
@@ -184,7 +184,7 @@ const tenantOverrides = router({
         await assertSuperAdministrator(ctx.user);
         const tenantId = await tenantFor(ctx);
         requireIncident(await getIncidentForTenant(tenantId, input.incidentId));
-        return permanentlyDeleteIncident({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return permanentlyDeleteIncident({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     transition: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), nextStatus: statusEnum, expectedStatus: statusEnum.optional(), expectedStatusRevision: z.number().int().positive().optional(), note: z.string().trim().min(3).max(1000) }))
