@@ -208,9 +208,17 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
     const hashes=deviceIds.map(hash).sort();
     await db.transaction(async tx=>{
       const assertAdmin=await lockNativeAdministrativeAuthorization(tx,user.id,organizationId,identity);
+      // Reserve and validate the entire enrollment set before touching any
+      // session rows. A foreign/missing member must not create write
+      // amplification or transient revocations while the batch rolls back.
+      const lockedEnrollments:{deviceHash:string;row:typeof mobileDeviceEnrollments.$inferSelect}[]=[];
       for(const deviceHash of hashes){
         const row=(await tx.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash)).limit(1).for("update"))[0];
         if(!row||row.organizationId!==organizationId||row.approvedAtMs===null||row.approvedByUserId===null)deny();
+        lockedEnrollments.push({deviceHash,row});
+      }
+      assertAdmin(Date.now());
+      for(const {deviceHash,row} of lockedEnrollments){
         await revokeRegisteredMobileDeviceInTransaction(tx,deviceHash,device=>{
           if(!same(device,row))deny();
           const now=Date.now();assertAdmin(now);return now;

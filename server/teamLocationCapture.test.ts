@@ -1,5 +1,5 @@
 import {describe,expect,it} from "vitest";
-import {GPS_CAPTURE_ID_RE,gpsCapturePayloadHash} from "./teamLocationCapture";
+import {GPS_CAPTURE_ID_RE,gpsCapturePayloadHash,gpsCaptureAcknowledgement} from "./teamLocationCapture";
 describe("capture identity contract",()=>{
   const point={latitude:-27.3,longitude:-48.6,accuracyMeters:10,capturedAt:new Date(1800000000321)};
   it("accepts canonical v4 ID only",()=>{
@@ -21,5 +21,11 @@ describe("capture identity contract",()=>{
       expect(()=>gpsCapturePayloadHash({...point,...patch} as typeof point)).toThrow(/Captura GPS inválida/);
     }
     expect(()=>gpsCapturePayloadHash({...point,latitude:90,longitude:-180})).not.toThrow();
+  });
+  it("acknowledges the exact original UUID while preserving legacy clients",()=>{
+    const captureId="b52453cb-98ca-44ca-8e7e-a6de1aa7c041";
+    expect(gpsCaptureAcknowledgement(captureId)).toEqual({success:true,captureId});
+    expect(gpsCaptureAcknowledgement()).toEqual({success:true});
+    expect(()=>gpsCaptureAcknowledgement(captureId+"\n")).toThrow();
   });
 });

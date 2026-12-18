@@ -92,11 +92,11 @@ async function main(){
         accuracyMeters:10,capturedAt:new Date(capturedAt),captureId});
       const result=await send("/api/trpc/teams.recordLocation",payload,agent,foreignTenant?organizationId+1000000:organizationId);
       if(result.status!==200){res.status(result.status).json({accepted:false});return;}
-      assert.deepEqual(superjson.deserialize(result.body.result.data),{success:true});
+      assert.deepEqual(superjson.deserialize(result.body.result.data),{success:true,captureId});
       // Deliberately lose a committed ACK so the emulator must resend the
       // identical UUID and timestamp. No database or request details logged.
       if(dropAck){res.destroy();return;}
-      res.json({accepted:true});
+      res.json({accepted:true,captureId});
     }catch{res.status(500).json({error:"Fixture failed"});}
   });
   app.post("/fixture/logout",async(_req,res)=>{

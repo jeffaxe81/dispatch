@@ -64,6 +64,7 @@ async function main(){
   const makeProof=(wire:Buffer,key=pair.privateKey)=>({publicKeySpki,signature:sign("sha256",wire,key).toString("base64url")});
   const codeVerifier="A".repeat(43),challenge=pkceS256Challenge(codeVerifier),state="L".repeat(43);
   const auth={deviceId,codeChallenge:challenge,state};
+  let secondAdminId:number|undefined;
   let fixtureIncidentId:number|undefined,fixtureAssignmentId:number|undefined,otherOrganizationId:number|undefined;
   let dynamicRoleId:number|undefined,dynamicAssignmentId:number|undefined,createdPermissionId:number|undefined;
   const fixtureUnitIds:number[]=[];
@@ -290,8 +291,8 @@ async function main(){
     const deviceB=await enrollAdditional(),deviceC=await enrollAdditional();
     const loadDevices=[{id:deviceId,deviceHash,scope:principal,spki:publicKeySpki,proofFor:makeProof,handle:independent},deviceB,deviceC];
     let missing:string;
-    // Ensure the actual existing device sorts first: a denial after its
-    // attempted revocation must roll back the entire batch.
+    // Ensure the actual existing device sorts first: validation of the
+    // later missing enrollment must deny the entire batch before mutations.
     do{missing=randomBytes(32).toString("base64url");}
     while(hashMobileDeviceIdentifier(missing)<=deviceHash);
     assert.equal((await post("/enroll/revoke-batch",{deviceIds:[deviceId,missing]},admin)).status,403);
@@ -311,9 +312,14 @@ async function main(){
     const winnersByDevice=loadDevices.map(item=>pressured.filter(x=>x.item.id===item.id&&x.response.status===200));
     assert(winnersByDevice.every(group=>group.length===1));
     assert.equal(pressured.filter(x=>x.response.status===403).length,21);
+    // Distinct administrators remove the artificial common actor lock, so
+    // the overlapping batches really contend on the ordered device rows.
+    const [secondAdmin]=await db.insert(users).values({openId:label+"admin2",role:"admin",operationalRole:"administrador",passwordHash:pw});
+    secondAdminId=secondAdmin.insertId;
+    const admin2=await createLocalSessionToken(secondAdminId,pw);
     const revocationRace=await Promise.all([
       post("/enroll/revoke-batch",{deviceIds:[deviceId,deviceB.id]},admin,s),
-      post("/enroll/revoke-batch",{deviceIds:[deviceC.id,deviceB.id]},admin,s2),
+      post("/enroll/revoke-batch",{deviceIds:[deviceC.id,deviceB.id]},admin2,s2),
       ...loadDevices.map((item,i)=>post("/session/rotate",{handle:item.handle,
         proof:item.proofFor(mobileDeviceProofMessage("session-rotate",item.handle,item.scope,"-"))},undefined,i%2?s:s2)),
       ...winnersByDevice.map(([winner],i)=>{
@@ -337,7 +343,7 @@ async function main(){
       assert.equal((await post("/exchange",{...exchange,code:item.pendingCode,
         proof:item.proofFor(mobileDeviceProofMessage("pkce-exchange",item.pendingCode,item.scope,challenge))})).status,403);
     }
-    console.log("PASS: 24 DB-backed requests across two replicas, 3 devices, 3 winners, 21 denials; overlapping atomic batch revocation and no surviving session/code");
+    console.log("PASS: 24 DB-backed requests across two replicas, 3 devices, 3 winners, 21 denials; overlapping atomic two-administrator batch revocation and no surviving session/code");
     
     // Reproduce a previously authorized command delayed until after its
     // actor/team/incident scope changed, on the actual MySQL write boundary.
@@ -414,7 +420,7 @@ async function main(){
       const raw=await res.text();
       if(res.status===200){
         const envelope=JSON.parse(raw);
-        assert.deepEqual(superjson.deserialize(envelope.result.data),{success:true},
+        assert.deepEqual(superjson.deserialize(envelope.result.data),{success:true,captureId:input.captureId},
           "GPS HTTP 200 must explicitly acknowledge a committed or idempotent capture");
       }
       return res.status;
@@ -752,6 +758,7 @@ async function main(){
     if(dynamicAssignmentId!==undefined)await db.delete(userRoleAssignments).where(eq(userRoleAssignments.id,dynamicAssignmentId));
     if(dynamicRoleId!==undefined)await db.delete(accessRoles).where(eq(accessRoles.id,dynamicRoleId));
     if(createdPermissionId!==undefined)await db.delete(accessPermissions).where(eq(accessPermissions.id,createdPermissionId));
+    if(secondAdminId!==undefined)await db.delete(users).where(eq(users.id,secondAdminId));
     await db.delete(users).where(eq(users.id,userId));await db.delete(users).where(eq(users.id,adminId));
     await db.delete(teams).where(eq(teams.id,teamId));
     for(const unitId of fixtureUnitIds)await db.delete(organizationalUnits).where(eq(organizationalUnits.id,unitId));

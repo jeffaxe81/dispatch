@@ -1,5 +1,6 @@
 import { incidentListInputSchema } from "./incidentListValidation";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
+import { gpsCaptureAcknowledgement, GPS_CAPTURE_ID_RE } from "./teamLocationCapture";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import type { User } from "../drizzle/schema";
@@ -677,7 +678,7 @@ export const appRouter = router({
         accuracyMeters: z.number().min(0).max(10000).optional(),
         speedMetersPerSecond: z.number().min(0).max(150).optional(),
         headingDegrees: z.number().min(0).max(360).optional(),
-        captureId: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\s\S])/).optional(), capturedAt: z.date(),
+        captureId: z.string().regex(GPS_CAPTURE_ID_RE).optional(), capturedAt: z.date(),
       }))
       .mutation(async ({ ctx, input }) => {
         await assertTeamScope(ctx.user, input.teamId, "occurrences.transition");
@@ -685,7 +686,7 @@ export const appRouter = router({
         assertRecentTeamLocation(input.capturedAt);
         assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
         await recordTeamLocation({ ...input, userId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
-        return { success: true };
+        return gpsCaptureAcknowledgement(input.captureId);
       }),
   }),
   vehicles: router({

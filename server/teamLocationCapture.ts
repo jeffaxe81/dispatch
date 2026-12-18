@@ -20,3 +20,12 @@ export function gpsCapturePayloadHash(fix:Capture):string {
   if(fields.some(x=>x!==null&&!Number.isFinite(x)))throw new Error("Captura GPS inválida.");
   return createHash("sha256").update(JSON.stringify(fields),"utf8").digest("hex");
 }
+
+/** Only call after the transactional location write or exact idempotent replay.
+ * Legacy callers without a capture ID retain the original acknowledgement. */
+export function gpsCaptureAcknowledgement(captureId?:string){
+  if(captureId===undefined)return {success:true as const};
+  if(typeof captureId!=="string"||captureId.length!==36||!GPS_CAPTURE_ID_RE.test(captureId))
+    throw new Error("Identificador de captura GPS inválido.");
+  return {success:true as const,captureId};
+}
