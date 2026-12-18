@@ -28,8 +28,9 @@ export async function executeNativeLabIncidentCommand(handle:string,principal:Na
   if(!raw||typeof raw!=="object"||Array.isArray(raw)||
     Object.keys(raw).sort().join(",")!=="action,incidentId,note,revision")deny();
   const {action,incidentId,note,revision}=raw as Record<string,unknown>;
-  if(typeof incidentId!=="number"||!Number.isSafeInteger(incidentId)||incidentId<=0||
-    typeof revision!=="number"||!Number.isSafeInteger(revision)||revision<=0||
+  if(typeof incidentId!=="number"||!Number.isSafeInteger(incidentId)||incidentId<=0||incidentId>2147483647||
+    // Native Java uses signed 32-bit identifiers; reserve one revision for the ACK.
+    typeof revision!=="number"||!Number.isSafeInteger(revision)||revision<=0||revision>=2147483647||
     typeof note!=="string"||note.length>1000||note!==note.trim()||
     typeof action!=="string"||!["accept","decline","start","pause","resume","close"].includes(action))deny();
   if(action!=="accept"&&action!=="decline"&&note.length<3)deny();
