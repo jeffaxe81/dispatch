@@ -1898,7 +1898,19 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     const created = await createIncidentForTenant(orgA.id, base);
     expect(await db.select().from(incidentTenantScopes).where(eq(incidentTenantScopes.incidentId, created.id)))
       .toEqual([expect.objectContaining({ organizationId: orgA.id })]);
+    // The write boundary now checks the same explicit edit permission as
+    // the HTTP router. Establish the fixture's intended authorized baseline
+    // rather than allowing a managed profile without any edit grant.
+    const [existingEditPermission] = await db.select({ id: accessPermissions.id, active: accessPermissions.active })
+      .from(accessPermissions).where(eq(accessPermissions.code, "occurrences.edit")).limit(1);
+    const editPermission = existingEditPermission ?? (await db.insert(accessPermissions).values({
+      code: "occurrences.edit", resource: "occurrences", action: "edit",
+    }).$returningId())[0];
+    if (existingEditPermission) expect(existingEditPermission.active).toBe(true);
+    // Explicitly prove the formerly implicit permission is denied.
     const edit = { incidentId: created.id, actorUserId: f.target.id, session: f.oldSession, description: "Edited synthetic incident" };
+    await expect(updateIncident({ ...edit, expectedTenantId: orgA.id })).rejects.toThrow("Permissão operacional");
+    await db.insert(rolePermissions).values({ roleId: f.oldRole.id, permissionId: editPermission.id });
     const remove = { incidentId: created.id, actorUserId: f.target.id, session: f.oldSession, reason: "Synthetic test only" };
     const afterCreate = await snapshot();
     await expect(updateIncident({ ...edit, expectedTenantId: orgB.id })).rejects.toThrow("fora da empresa");
