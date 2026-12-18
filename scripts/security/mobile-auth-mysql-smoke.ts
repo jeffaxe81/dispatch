@@ -124,6 +124,56 @@ function runMobileJava(dir:string,port:number,certPath:string,input:unknown):Pro
   });
 }
 
+/** Interactive synthetic authorization: Java generates PKCE; only challenge/state cross stdout.
+ * The fixture signs with an enrolled test key, never receiving the verifier. */
+type JavaLabSession={handle:string;expiresAtMs:number};
+type NativeAuthPrepare=(challenge:string,state:string)=>Promise<string[]>;
+function runNativeAuthFlowJava(dir:string,port:number,certPath:string,now:number,prepare:NativeAuthPrepare):Promise<JavaLabSession>{
+  return new Promise((resolve,reject)=>{
+    const child=spawn("java",["-cp",dir,"com.axesistemas.axedespacho.AxeNativeAuthFlowLabClient",
+      "https://127.0.0.1:"+port+NATIVE_EXCHANGE_PATH,certPath,config.clientId,config.redirectUri,config.issuer,String(now)],
+      {stdio:["pipe","pipe","ignore"]});
+    let output="",size=0,prepared=false;
+    let failed=false;
+    const fail=()=>{if(failed)return;failed=true;clearTimeout(timer);child.kill("SIGKILL");reject(Error("Native PKCE flow lab denied"));};
+    const timer=setTimeout(fail,30_000);
+    child.stdout.on("data",(chunk:Buffer)=>{
+      size+=chunk.length;if(size>4096){fail();return;}
+      output+=chunk.toString("ascii");
+      if(!prepared&&output.includes("\n")){
+        const index=output.indexOf("\n");
+        let challenge:string,state:string;
+        try{
+          const initial=JSON.parse(output.slice(0,index));
+          challenge=initial.codeChallenge;state=initial.state;
+          assert.match(challenge,/^[A-Za-z0-9_-]{43}$/);
+          assert.match(state,/^[A-Za-z0-9_-]{43}$/);
+        }catch{fail();return;}
+        output=output.slice(index+1);prepared=true;
+        void prepare(challenge,state).then(fields=>{
+          if(failed)return;
+          assert.equal(fields.length,10);
+          assert.ok(fields.every(field=>typeof field==="string"&&!/[\r\n]/.test(field)));
+          child.stdin.end(fields.join("\n"));
+        }).catch(fail);
+      }
+    });
+    child.stdin.on("error",fail);
+    child.on("error",fail);
+    child.on("close",code=>{
+      clearTimeout(timer);
+      if(failed)return;
+      if(code!==0||!prepared){fail();return;}
+      try{
+        const session=JSON.parse(output) as JavaLabSession;
+        assert.match(session.handle,/^[A-Za-z0-9_-]{43}$/);
+        assert.equal(session.expiresAtMs,now+900_000);
+        resolve(session);
+      }catch{fail();}finally{output="";}
+    });
+  });
+}
+
 /** F181: exercise the actual pinned Java GPS client over TLS against
  * the native session's MySQL transaction. Synthetic identity only. */
 async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof actor>,
@@ -275,7 +325,7 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
 
 /** Loopback-only CI HTTPS server, ephemeral key, trusted synthetic principal
  * and actual MySQL atomic exchange. Never imported by the application. */
-async function exchangeOverIsolatedHttps(input:unknown,principal:ReturnType<typeof actor>,now:number){
+async function exchangeOverIsolatedHttps(input:unknown,principal:ReturnType<typeof actor>,now:number,prepare?:NativeAuthPrepare){
   isolatedUrl();
   const dir=mkdtempSync(join(tmpdir(),"axe-mobile-tls-"));
   try{
@@ -338,7 +388,9 @@ async function exchangeOverIsolatedHttps(input:unknown,principal:ReturnType<type
       console.log("PASS: pinned Mobile Java transport over real TLS to Central MySQL",MOBILE_JAVA_SOURCE_COMMIT);
       assert.equal(session.expiresAtMs,now+900_000);
       assert.match(session.handle,/^[A-Za-z0-9_-]{43}$/);
-      return session;
+      const generated=prepare?await runNativeAuthFlowJava(dir,addr.port,certPath,now,prepare):null;
+      if(generated)console.log("PASS: native-generated PKCE and one-shot callback/proof over Central TLS/MySQL",MOBILE_JAVA_SOURCE_COMMIT);
+      return {session,generated};
     }finally{
       await new Promise<void>(resolve=>server.close(()=>resolve()));
     }
@@ -679,8 +731,29 @@ async function main():Promise<void> {
     const exchangeProof=await issueDeviceProofChallenge(proofs,exchangeScope,now+384);
     const exchangeInput={...credentials(exchangeGrant.code),nonce:exchangeProof.nonce,
       signature:sign("sha256",deviceProofMessage(exchangeProof),key.privateKey).toString("base64url")};
-    const result=await exchangeOverIsolatedHttps(exchangeInput,first,now+385);
+    let nativeCodeHash="";
+    const exchange=await exchangeOverIsolatedHttps(exchangeInput,first,now+385,async(codeChallenge,state)=>{
+      const generatedGrant=await issueMobileAuthorizationCode(codeStore,{...request,codeChallenge,state},config,first,now+383);
+      nativeCodeHash=deviceProofCodeHash(generatedGrant.code);
+      const generatedProof=await issueDeviceProofChallenge(proofs,{...scope,codeHash:nativeCodeHash},now+384);
+      const callback=config.redirectUri+"?code="+encodeURIComponent(generatedGrant.code)+"&state="+encodeURIComponent(state)+"&iss="+encodeURIComponent(config.issuer);
+      return [callback,generatedProof.nonce,generatedProof.deviceHash,String(generatedProof.userId),
+        String(generatedProof.organizationId),String(generatedProof.teamId),generatedProof.codeHash,
+        String(generatedProof.issuedAtMs),String(generatedProof.expiresAtMs),
+        sign("sha256",deviceProofMessage(generatedProof),key.privateKey).toString("base64url")];
+    });
+    const result=exchange.session;
     await verifyMobileSession(sessionStore,result.handle,first,now+386);
+    assert.ok(exchange.generated);
+    const generatedSession=exchange.generated;
+    await verifyMobileSession(sessionStore,generatedSession.handle,first,now+386);
+    assert.notEqual(generatedSession.handle,result.handle);
+    const [nativeConsumed]=await observer.execute<RowDataPacket[]>(
+      "SELECT consumed_at_ms FROM mobile_authorization_codes WHERE code_hash=?",[nativeCodeHash]);
+    assert.equal(Number(nativeConsumed[0]?.consumed_at_ms),now+385);
+    const [nativeProofConsumed]=await observer.execute<RowDataPacket[]>(
+      "SELECT consumed_at_ms FROM mobile_device_proof_challenges WHERE code_hash=?",[nativeCodeHash]);
+    assert.equal(Number(nativeProofConsumed[0]?.consumed_at_ms),now+385);
     const failedGrant=await issueMobileAuthorizationCode(codeStore,request,config,first,now+387);
     const failedScope={...scope,codeHash:deviceProofCodeHash(failedGrant.code)};
     const failedProof=await issueDeviceProofChallenge(proofs,failedScope,now+388);
@@ -697,7 +770,7 @@ async function main():Promise<void> {
     await assert.rejects(issueAtomicProofBoundLabSession({...failedInput,signature:correctSignature},first,now+390));
     const [afterAtomic]=await observer.execute<RowDataPacket[]>(
       "SELECT COUNT(*) AS count FROM mobile_sessions WHERE device_hash=?", [firstHash]);
-    assert.equal(Number(afterAtomic[0]?.count),2);
+    assert.equal(Number(afterAtomic[0]?.count),3);
     // Preserve the original concurrent redemption test on a separate grant.
     const raceGrant=await issueMobileAuthorizationCode(codeStore,request,config,first,now+391);
     const raceProof=await issueDeviceProofChallenge(proofs,{...scope,codeHash:deviceProofCodeHash(raceGrant.code)},now+392);
@@ -776,6 +849,7 @@ async function main():Promise<void> {
     await revokeRegisteredMobileDeviceHash(firstHash,now+802);
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,first,now+803));
     await assert.rejects(verifyMobileSession(sessionStore,result.handle,first,now+803));
+    await assert.rejects(verifyMobileSession(sessionStore,generatedSession.handle,first,now+803));
     const [firstSessions]=await observer.execute<RowDataPacket[]>(
       "SELECT revoked_at_ms FROM mobile_sessions WHERE device_hash=?",[firstHash]
     );
