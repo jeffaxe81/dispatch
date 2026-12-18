@@ -181,7 +181,8 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
   expectedSnapshot:Awaited<ReturnType<typeof readCandidateFieldSnapshot>>,sessionExpiry:number,
   runCommands:(send:(incidentId:number,action:string,revision:number,credential?:string)=>Promise<string>,
     readSnapshot:(credential:string)=>Promise<string>,readIdentity:(credential:string,expected?:string,expiry?:number)=>Promise<string>,
-    loseCommandAck:(incidentId:number,action:string,revision:number)=>Promise<void>)=>Promise<void>){
+    loseCommandAck:(incidentId:number,action:string,revision:number)=>Promise<void>,
+    cancelCommandResponse:(incidentId:number,action:string,revision:number)=>Promise<void>)=>Promise<void>){
 
   isolatedUrl();
   const dir=mkdtempSync(join(tmpdir(),"axe-gps-tls-"));
@@ -310,9 +311,9 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
       assert.equal(attempts.filter(x=>x.status==="rejected").length,1);
       await assert.rejects(call(handle));
       console.log("PASS: pinned Mobile Java GPS over TLS to Central MySQL, replay denied",MOBILE_JAVA_SOURCE_COMMIT);
-      const send=(incidentId:number,action:string,revision:number,credential=handle)=>new Promise<string>((resolve,reject)=>{
+      const send=(incidentId:number,action:string,revision:number,credential=handle,cancelAfterResponse=false)=>new Promise<string>((resolve,reject)=>{
         const child=spawn("java",["-cp",dir,"com.axesistemas.axedespacho.AxeNativeIncidentLabClient",
-          "https://127.0.0.1:"+addr.port+commandPath,certPath],{stdio:["pipe","pipe","ignore"]});
+          "https://127.0.0.1:"+addr.port+commandPath,certPath,...(cancelAfterResponse?["cancel-after-response"]:[])],{stdio:["pipe","pipe","ignore"]});
         const timer=setTimeout(()=>{child.kill("SIGKILL");reject(Error("Incident command Java timeout"));},30_000);
         const chunks:Buffer[]=[];let size=0;
         child.stdout.on("data",(chunk:Buffer)=>{size+=chunk.length;if(size>64){child.kill("SIGKILL");reject(Error("Command response too large"));}else chunks.push(chunk);});
@@ -331,7 +332,12 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
           assert.equal(commandRequests,before+1,"native transport must not retry POST after connection loss");
         }finally{dropCommandAck=false;}
       };
-      await runCommands(send,readSnapshot,readIdentity,loseCommandAck);
+      const cancelCommandResponse=async(incidentId:number,action:string,revision:number)=>{
+        const before=commandRequests;
+        await assert.rejects(send(incidentId,action,revision,handle,true));
+        assert.equal(commandRequests,before+1,"cancelled native command must not replay its POST");
+      };
+      await runCommands(send,readSnapshot,readIdentity,loseCommandAck,cancelCommandResponse);
       console.log("PASS: six pinned Mobile Java commands over TLS; revision and synchronized snapshot verified",MOBILE_JAVA_SOURCE_COMMIT);
     }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
   }finally{rmSync(dir,{recursive:true,force:true});}
@@ -529,7 +535,7 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       assert.deepEqual(authenticated,snapshot);
       phase="native-gps-write";
       const fix={latitude:-27.6,longitude:-48.6,accuracyMeters:12,capturedAtMs:now+2};
-      await gpsOverIsolatedHttps(session.handle,fixturePrincipal,fix,now+2,authenticated,session.expiresAtMs,async(send,readSnapshot,readIdentity,loseCommandAck)=>{
+      await gpsOverIsolatedHttps(session.handle,fixturePrincipal,fix,now+2,authenticated,session.expiresAtMs,async(send,readSnapshot,readIdentity,loseCommandAck,cancelCommandResponse)=>{
         phase="native-incident-commands";
         // Create two pending assignments without disturbing the snapshot fixtures
         // already verified above. All writes remain in the disposable database.
@@ -578,8 +584,12 @@ async function checkFieldSnapshot(conn:Connection,now:number){
         await assert.rejects(cmd(incidentIds[2],"start",2));
         await verifyActiveSnapshot("em_atendimento",3);
         console.log("PASS: committed command with lost TLS ACK; no implicit POST replay, authenticated read-only reconciliation and stale revision denied.");
-        assert.equal(await cmd(incidentIds[2],"pause",3),"PASS");
+        // Android lifecycle expires after the server returns the HTTP status.
+        // No stale ACK escapes the Java transport; reconnect via read-only scope.
+        await cancelCommandResponse(incidentIds[2],"pause",3);
+        assert.equal(await readIdentity(session.handle),"PASS");
         await verifyActiveSnapshot("pausada",4);
+        console.log("PASS: lifecycle cancellation after committed HTTPS command; authenticated fresh snapshot, no POST replay.");
         assert.equal(await cmd(incidentIds[2],"resume",4),"PASS");
         await verifyActiveSnapshot("em_atendimento",5);
         await assert.rejects(cmd(incidentIds[2],"pause",3));
