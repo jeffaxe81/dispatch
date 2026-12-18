@@ -539,6 +539,23 @@ async function checkFieldSnapshot(conn:Connection,now:number){
             [id,binding.teamId,binding.userId]);
         }
         const cmd=send;
+        // Bypass the Java encoder to exercise the server wire boundary directly.
+        // A terminal signed-int revision must be denied before SQL increments it.
+        await conn.execute("UPDATE incidents SET status_revision=2147483647 WHERE id=?",[incidentIds[2]]);
+        try{
+          await assert.rejects(executeNativeLabIncidentCommand(session.handle,fixturePrincipal,
+            {incidentId:incidentIds[2],action:"accept",revision:2147483647,note:"Synthetic lab command"},now+1),
+            /Comando móvel não autorizado/);
+          const [unchanged]=await conn.execute<RowDataPacket[]>(
+            "SELECT incident_status,status_revision FROM incidents WHERE id=?",[incidentIds[2]]);
+          assert.equal(unchanged[0]?.incident_status,"despachada");
+          assert.equal(Number(unchanged[0]?.status_revision),2147483647);
+        }finally{
+          await conn.execute("UPDATE incidents SET status_revision=1 WHERE id=?",[incidentIds[2]]);
+        }
+        await assert.rejects(executeNativeLabIncidentCommand(session.handle,fixturePrincipal,
+          {incidentId:2147483648,action:"accept",revision:1,note:"Synthetic lab command"},now+1),
+          /Comando móvel não autorizado/);
         await assert.rejects(cmd(incidentIds[2],"accept",1,"A".repeat(43)));
         await assert.rejects(cmd(incidentIds[52],"start",1));
         await assert.rejects(cmd(incidentIds[2],"accept",2));
