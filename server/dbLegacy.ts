@@ -2040,7 +2040,7 @@ export async function updateOperationalUser(input: { userId: number; operational
       );
     }
     if (input.operationalRole === "agente") {
-      const agentRole = (await tx.select().from(accessRoles).where(and(eq(accessRoles.code, "agente_campo"), eq(accessRoles.active, true))).limit(1))[0];
+      const agentRole = (await tx.select().from(accessRoles).where(and(eq(accessRoles.code, "agente_campo"), eq(accessRoles.active, true))).limit(1).for("share"))[0];
       if (!agentRole) throw new Error("O perfil dinâmico Agente de Campo não está disponível ou está inativo.");
       const activeAssignments = await tx.select({ assignment: userRoleAssignments, roleCode: accessRoles.code }).from(userRoleAssignments).innerJoin(accessRoles, eq(accessRoles.id, userRoleAssignments.roleId)).where(and(eq(userRoleAssignments.userId, input.userId), eq(userRoleAssignments.active, true)));
       const agentAssignment = activeAssignments.find(entry => entry.roleCode === "agente_campo");
@@ -2392,7 +2392,7 @@ export async function createManualUser(input: { displayName: string; email: stri
       const duplicateEmployee = (await tx.select({ id: userProfiles.id }).from(userProfiles).where(eq(userProfiles.employeeId, input.employeeId)).limit(1))[0];
       if (duplicateEmployee) throw new Error("A matrícula informada já está vinculada a outro usuário.");
     }
-    const role = (await tx.select().from(accessRoles).where(eq(accessRoles.id, input.roleId)).limit(1))[0];
+    const role = (await tx.select().from(accessRoles).where(eq(accessRoles.id, input.roleId)).limit(1).for("share"))[0];
     if (!role || !role.active) throw new Error("Perfil não encontrado ou inativo.");
     // The pre-registration form cannot set an expiry; use a separate
     // audited assignment to prevent indefinite QA access.

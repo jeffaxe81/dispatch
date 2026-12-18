@@ -1608,12 +1608,13 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
       .where(eq(users.id, f.other.id));
     const [scopedUser] = await db.select().from(users).where(eq(users.id, f.target.id));
     const [globalUser] = await db.select().from(users).where(eq(users.id, f.other.id));
-    const context = (user: typeof scopedUser) => ({
-      user, req: { headers: {} } as import("./_core/context").TrpcContext["req"],
+    const context = (user: typeof scopedUser, token?: string) => ({
+      user, req: { headers: token?{cookie:COOKIE_NAME+"="+token}:{} } as import("./_core/context").TrpcContext["req"],
       res: {} as import("./_core/context").TrpcContext["res"],
     });
     const scoped = rootRouter.createCaller(context(scopedUser));
-    const global = rootRouter.createCaller(context(globalUser));
+    const globalToken=await createLocalSessionToken(f.other.id,syntheticHash);
+    const global = rootRouter.createCaller(context(globalUser,globalToken));
     const roleInput = { code: "catalog_" + suffix, name: "Synthetic custom profile",
       defaultScope: "organizacao" as const, permissionIds: [] };
     const permissionInput = { code: "catalog_" + suffix + ".view",
@@ -1629,6 +1630,8 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     expect(await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, f.target.id))).toEqual(auditBefore);
     const permission = await global.access.createPermission(permissionInput);
     const role = await global.access.createRole({ ...roleInput, permissionIds: [permission.id] });
+    await expect(rootRouter.createCaller(context(globalUser)).access.updateRole({roleId:role.id,name:"No cookie"}))
+      .rejects.toThrow("Sessão de operação inválida");
     expect(await global.access.updateRole({ roleId: role.id, name: "Updated synthetic profile" }))
       .toEqual({ success: true });
     const [saved] = await db.select().from(accessRoles).where(eq(accessRoles.id, role.id));
