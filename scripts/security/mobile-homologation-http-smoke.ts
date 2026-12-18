@@ -69,16 +69,50 @@ async function main(){
   try{
     assert.equal((await post("/enroll/begin",{publicKeySpki})).status,403);
     assert.equal((await post("/enroll/begin",{publicKeySpki},agent,s,{"x-forwarded-for":"127.0.0.1"})).status,404);
+    // Hold a physical row while another HTTP instance starts the write.
+    // The unlocked preliminary checks may still see the old committed actor.
+    const raceRevokedCookie=async(path:string,body:unknown,actorId:number)=>{
+      const cookie=await createLocalSessionToken(actorId,pw),identity=await verifyLocalSessionToken(cookie);assert(identity);
+      let delayed:Promise<{status:number;body:Record<string,unknown>}>|undefined;
+      await db.transaction(async tx=>{
+        await tx.update(localAuthSessions).set({revokedAt:new Date()})
+          .where(eq(localAuthSessions.sessionHash,hashLocalSessionId(identity.jti)));
+        let settled=false;
+        delayed=post(path,body,cookie,s2).then(result=>{settled=true;return result;});
+        await new Promise(resolve=>setTimeout(resolve,150));
+        assert.equal(settled,false,"Enrollment administrative write must wait for the durable browser session");
+      });
+      assert.equal((await delayed)?.status,403);
+    };
+    await raceRevokedCookie("/enroll/begin",{publicKeySpki},userId);
+    assert.equal((await db.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash))).length,0);
     const begin=await post("/enroll/begin",{publicKeySpki},agent);assert.equal(begin.status,200);
     const nonce=String(begin.body.nonce),wire=mobileChallengeProofMessage("enrollment-confirm",nonce,principal,nonce);
     assert.equal((await post("/authorize",auth,agent)).status,403);
     assert.equal((await post("/enroll/approve",{deviceId},admin)).status,403);
     assert.equal((await post("/enroll/confirm",{nonce,proof:makeProof(wire,other.privateKey)},agent)).status,403);
+    await raceRevokedCookie("/enroll/confirm",{nonce,proof:makeProof(wire)},userId);
+    const [pending]=await db.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash));
+    assert.equal(pending.provedAtMs,null);
     assert.equal((await post("/enroll/confirm",{nonce,proof:makeProof(wire)},agent)).status,200);
     assert.equal((await post("/enroll/confirm",{nonce,proof:makeProof(wire)},agent)).status,403);
     assert.equal((await post("/enroll/approve",{deviceId},agent)).status,403);
+    await raceRevokedCookie("/enroll/approve",{deviceId},adminId);
+    assert.equal((await db.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash))).length,0);
+    let delayedApproval:Promise<{status:number;body:Record<string,unknown>}>|undefined;
+    await db.transaction(async tx=>{
+      await tx.update(users).set({active:false}).where(eq(users.id,userId));
+      let settled=false;
+      delayedApproval=post("/enroll/approve",{deviceId},admin,s2).then(result=>{settled=true;return result;});
+      await new Promise(resolve=>setTimeout(resolve,150));
+      assert.equal(settled,false,"Approval must wait behind target actor withdrawal");
+    });
+    try{assert.equal((await delayedApproval)?.status,403);
+      assert.equal((await db.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash))).length,0);
+    }finally{await db.update(users).set({active:true}).where(eq(users.id,userId));}
     const approvals=await Promise.all([post("/enroll/approve",{deviceId},admin),post("/enroll/approve",{deviceId},admin,s2)]);
     assert.deepEqual(approvals.map(r=>r.status).sort(),[200,403]);
+    console.log("PASS: transactional device enrollment, confirmation, administrator logout and target withdrawal");
     // Browser code issuance must also contend with the originating signed
     // cookie's durable registry row. A pre-authorized request cannot insert a
     // grant after a concurrent logout commits.
@@ -154,6 +188,23 @@ async function main(){
     const successorNonce=String(successorChallenge.body.nonce);
     const successorProof=makeProof(mobileChallengeProofMessage("session-probe",successor,principal,successorNonce));
     assert.equal((await post("/session/probe",{handle:successor,nonce:successorNonce,proof:successorProof})).status,200);
+    await raceRevokedCookie("/enroll/revoke",{deviceId},adminId);
+    const [notRevoked]=await db.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash));
+    assert.equal(notRevoked.revokedAtMs,null);
+    // The administrator's active role must be locked before revocation too.
+    let delayedRevocation:Promise<{status:number;body:Record<string,unknown>}>|undefined;
+    await db.transaction(async tx=>{
+      await tx.update(users).set({active:false}).where(eq(users.id,adminId));
+      let settled=false;
+      delayedRevocation=post("/enroll/revoke",{deviceId},admin,s2).then(result=>{settled=true;return result;});
+      await new Promise(resolve=>setTimeout(resolve,150));
+      assert.equal(settled,false,"Revocation must wait for current administrator");
+    });
+    try{assert.equal((await delayedRevocation)?.status,403);
+      const [stillActive]=await db.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash));
+      assert.equal(stillActive.revokedAtMs,null);
+    }finally{await db.update(users).set({active:true}).where(eq(users.id,adminId));}
+    console.log("PASS: concurrent administrator logout and withdrawal cannot revoke another device");
     const [rotateAgain,revoked]=await Promise.all([
       post("/session/rotate",{handle:successor,proof:makeProof(mobileDeviceProofMessage("session-rotate",successor,principal,"-"))},undefined,s2),
       post("/enroll/revoke",{deviceId},admin)

@@ -15,14 +15,14 @@ import {mobileRegisteredDevices} from "./mobileDeviceRegistrySchema";
 import {mobileAuthorizationCodes} from "./mobileAuthorizationCodeSchema";
 import {mobileSessions} from "./mobileSessionSchema";
 import {assertRegisteredMobileDevice} from "./mobileDeviceRegistry";
-import {revokeRegisteredMobileDeviceHash} from "./mobileDeviceMySqlRegistry";
+import {revokeRegisteredMobileDeviceInTransaction} from "./mobileDeviceMySqlRegistry";
 import {mobileDeviceFingerprint,assertMobileChallengeProof,type MobileDeviceProof} from "./mobileDeviceProof";
 import {issueMobileAuthorizationCode} from "./mobileAuthCodes";
 import {createMySqlMobileCodeStore} from "./mobileCodeMySqlStore";
 import {createMySqlMobileSessionStore} from "./mobileSessionMySqlStore";
 import {exchangeMobileCodeWithDeviceProof,rotateMobileSessionWithDeviceProof} from "./mobileBoundSessionService";
 import {validateNativeSessionScope,type NativeAccessRequest} from "./mobileAuthContract";
-import {lockNativeSessionAuthorization} from "./mobileNativeAuthorizationBoundary";
+import {lockNativeSessionAuthorization,lockNativeActorRows,lockNativeAdministrativeAuthorization} from "./mobileNativeAuthorizationBoundary";
 const hash=(s:string)=>createHash("sha256").update(s,"ascii").digest("hex");
 const opaque=()=>randomBytes(32).toString("base64url");
 const token=z.string().regex(/^[A-Za-z0-9_-]{43}$/);
@@ -135,19 +135,33 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
   };
   route("/enroll/begin",z.object({publicKeySpki}).strict(),true,async(req,input)=>{
     const deviceId=mobileDeviceFingerprint(input.publicKeySpki),p=await agent(req,deviceId);
-    const nonce=opaque(),now=Date.now(),expiresAtMs=now+10*60_000,db=await database();
-    await db.insert(mobileDeviceEnrollments).values({deviceHash:hash(deviceId),nonceHash:hash(nonce),
-      userId:p.userId,organizationId:p.organizationId,teamId:p.teamId,issuedAtMs:now,expiresAtMs});
-    return {deviceId,nonce,expiresAtMs,userId:p.userId,organizationId:p.organizationId,teamId:p.teamId};
+    const identity=await requireOperationalSessionIdentity(req,p.userId),db=await database();
+    return db.transaction(async tx=>{
+      const assertCurrent=await lockNativeSessionAuthorization(tx,p,identity);
+      // Lock the identity before taking the enrollment row; never upsert a
+      // device that already participated in enrollment or revocation.
+      const existing=(await tx.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,hash(deviceId))).limit(1).for("update"))[0];
+      if(existing)deny();
+      const registered=(await tx.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,hash(deviceId))).limit(1).for("update"))[0];
+      if(registered)deny();
+      const nonce=opaque(),now=Date.now(),expiresAtMs=now+10*60_000;
+      assertCurrent(now);
+      await tx.insert(mobileDeviceEnrollments).values({deviceHash:hash(deviceId),nonceHash:hash(nonce),
+        userId:p.userId,organizationId:p.organizationId,teamId:p.teamId,issuedAtMs:now,expiresAtMs});
+      return {deviceId,nonce,expiresAtMs,userId:p.userId,organizationId:p.organizationId,teamId:p.teamId};
+    });
   });
   route("/enroll/confirm",z.object({nonce:token,proof}).strict(),true,async(req,input)=>{
     const p=await agent(req,mobileDeviceFingerprint(input.proof.publicKeySpki)),db=await database();
+    const identity=await requireOperationalSessionIdentity(req,p.userId);
     await db.transaction(async tx=>{
+      const assertCurrent=await lockNativeSessionAuthorization(tx,p,identity);
       const row=(await tx.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,hash(p.deviceId))).limit(1).for("update"))[0];
       const now=Date.now();
       if(!row||!same(row,p)||row.nonceHash!==hash(input.nonce)||row.provedAtMs!==null||
          row.approvedAtMs!==null||row.issuedAtMs>now||row.expiresAtMs<=now)deny();
       assertMobileChallengeProof("enrollment-confirm",input.nonce,p,input.nonce,input.proof);
+      assertCurrent(Date.now());
       await tx.update(mobileDeviceEnrollments).set({provedAtMs:now}).where(eq(mobileDeviceEnrollments.deviceHash,row.deviceHash));
     });return {pendingApproval:true};
   });
@@ -157,10 +171,16 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
     const hint=(await db.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash)).limit(1))[0];
     if(!hint||hint.organizationId!==organizationId||hint.userId===user.id)deny();
     const p=await livePrincipal(hint,input.deviceId);
+    const identity=await requireOperationalSessionIdentity(req,user.id);
     await db.transaction(async tx=>{
+      await lockNativeActorRows(tx,[user.id,p.userId]);
+      const assertAdmin=await lockNativeAdministrativeAuthorization(tx,user.id,organizationId,identity);
+      const assertAgent=await lockNativeSessionAuthorization(tx,p);
       const row=(await tx.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash)).limit(1).for("update"))[0];
+      const registered=(await tx.select().from(mobileRegisteredDevices).where(eq(mobileRegisteredDevices.deviceHash,deviceHash)).limit(1).for("update"))[0];
       const now=Date.now();
-      if(!row||!same(row,p)||row.provedAtMs===null||row.provedAtMs>now||row.approvedAtMs!==null||row.expiresAtMs<=now)deny();
+      if(registered||!row||!same(row,p)||row.provedAtMs===null||row.provedAtMs>now||row.approvedAtMs!==null||row.expiresAtMs<=now)deny();
+      assertAdmin(now);assertAgent(now);
       await tx.insert(mobileRegisteredDevices).values({deviceHash,userId:p.userId,organizationId:p.organizationId,
         teamId:p.teamId,registeredAtMs:now,revokedAtMs:null});
       await tx.update(mobileDeviceEnrollments).set({approvedAtMs:now,approvedByUserId:user.id}).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash));
@@ -169,9 +189,16 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
   route("/enroll/revoke",z.object({deviceId:token}).strict(),true,async(req,input)=>{
     const {user,organizationId}=await browser(req);await assertSuperAdministrator(user);
     const db=await database(),deviceHash=hash(input.deviceId);
-    const row=(await db.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash)).limit(1))[0];
-    if(!row||row.organizationId!==organizationId||row.approvedAtMs===null)deny();
-    await revokeRegisteredMobileDeviceHash(deviceHash);return {revoked:true};
+    const identity=await requireOperationalSessionIdentity(req,user.id);
+    await db.transaction(async tx=>{
+      const assertAdmin=await lockNativeAdministrativeAuthorization(tx,user.id,organizationId,identity);
+      const row=(await tx.select().from(mobileDeviceEnrollments).where(eq(mobileDeviceEnrollments.deviceHash,deviceHash)).limit(1).for("update"))[0];
+      if(!row||row.organizationId!==organizationId||row.approvedAtMs===null||row.approvedByUserId===null)deny();
+      await revokeRegisteredMobileDeviceInTransaction(tx,deviceHash,device=>{
+        if(!same(device,row))deny();
+        const now=Date.now();assertAdmin(now);return now;
+      });
+    });return {revoked:true};
   });
   route("/authorize",z.object({deviceId:token,codeChallenge:token,state:z.string().regex(/^[A-Za-z0-9_-]{32,128}$/)}).strict(),true,async(req,input)=>{
     const p=await agent(req,input.deviceId);await approved(p);
