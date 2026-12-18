@@ -138,15 +138,34 @@ async function main(){
     const issued=await post("/exchange",exchange);assert.equal(issued.status,200);
     assert.equal((await post("/exchange",exchange)).status,403);
     const handle=String(issued.body.handle);
-    const c=await post("/session/challenge",{handle,publicKeySpki});assert.equal(c.status,200);
+    // Two independent HTTP instances compete for the same session. Exactly
+    // one challenge may be issued and the winner must remain usable.
+    const challenges=await Promise.all(Array.from({length:8},(_,i)=>
+      post("/session/challenge",{handle,publicKeySpki},undefined,i%2?s:s2)));
+    const issuedChallenges=challenges.filter(r=>r.status===200);
+    assert.equal(issuedChallenges.length,1);
+    assert.equal(challenges.filter(r=>r.status===403).length,7);
+    const c=issuedChallenges[0];
     const n=String(c.body.nonce),probeWire=mobileChallengeProofMessage("session-probe",handle,principal,n);
+    assert.equal((await post("/session/challenge",{handle,publicKeySpki},undefined,s2)).status,403);
     const probe={handle,nonce:n,proof:makeProof(probeWire)};
     assert.equal((await post("/session/probe",{...probe,proof:makeProof(probeWire,other.privateKey)})).status,403);
     const race=await Promise.all(Array.from({length:8},(_,i)=>post("/session/probe",probe,undefined,i%2?s:s2)));
     assert.equal(race.filter(r=>r.status===200).length,1);
     assert.equal(race.filter(r=>r.status===403).length,7);
     assert.equal((await post("/session/probe",probe)).status,403);
+    // A lost response cannot be replaced while its nonce is outstanding.
+    // Expiry permits recovery, but the expired proof must remain unusable.
+    const lost=await post("/session/challenge",{handle,publicKeySpki});assert.equal(lost.status,200);
+    const lostNonce=String(lost.body.nonce),lostProof={handle,nonce:lostNonce,
+      proof:makeProof(mobileChallengeProofMessage("session-probe",handle,principal,lostNonce))};
+    const nonceClock=Date.now();
+    await db.update(mobileRequestNonces).set({issuedAtMs:nonceClock-65_000,expiresAtMs:nonceClock-5_000})
+      .where(eq(mobileRequestNonces.sessionHash,hashMobileDeviceIdentifier(handle)));
+    assert.equal((await post("/session/probe",lostProof,undefined,s2)).status,403);
     const fresh=await post("/session/challenge",{handle,publicKeySpki});assert.equal(fresh.status,200);
+    assert.equal((await post("/session/probe",lostProof,undefined,s2)).status,403);
+    console.log("PASS: 8-way nonce issuance, preserved winner proof, expired challenge recovery and replay denial");
     const freshNonce=String(fresh.body.nonce);
     assert.equal((await post("/session/probe",probe)).status,403);
     const freshProof={handle,nonce:freshNonce,proof:makeProof(mobileChallengeProofMessage("session-probe",handle,principal,freshNonce))};

@@ -85,6 +85,11 @@ async function sessionChallenge(p:NativeAccessRequest,handle:string,operation:
     assertCurrent(now);
     validateNativeSessionScope({...row,deviceId:p.deviceId},p,now);
     if(operation.kind==="issue"){
+      // A concurrent request must not invalidate an outstanding challenge
+      // after its legitimate device received it. The session and nonce locks
+      // serialize issuance across replicas. Lost responses may request a new
+      // challenge only after this one expires; do not persist plaintext nonces.
+      if(current&&current.consumedAtMs===null&&current.expiresAtMs>now)deny();
       const nonce=opaque(),expiresAtMs=Math.min(now+60_000,row.expiresAtMs);
       const values={nonceHash:hash(nonce),issuedAtMs:now,expiresAtMs,consumedAtMs:null};
       if(current)await tx.update(mobileRequestNonces).set(values).where(eq(mobileRequestNonces.sessionHash,sessionHash));
@@ -94,7 +99,13 @@ async function sessionChallenge(p:NativeAccessRequest,handle:string,operation:
     if(!current||current.nonceHash!==hash(operation.nonce)||current.consumedAtMs!==null||
       current.issuedAtMs>now||current.expiresAtMs<=now)deny();
     assertMobileChallengeProof("session-probe",handle,p,operation.nonce,operation.proof);
-    await tx.update(mobileRequestNonces).set({consumedAtMs:now}).where(eq(mobileRequestNonces.sessionHash,sessionHash));
+    // Recheck both credential and proof challenge after crypto verification,
+    // immediately before consumption while authorization rows remain locked.
+    const verifiedAt=Date.now();
+    if(verifiedAt<now||current.expiresAtMs<=verifiedAt)deny();
+    assertCurrent(verifiedAt);
+    validateNativeSessionScope({...row,deviceId:p.deviceId},p,verifiedAt);
+    await tx.update(mobileRequestNonces).set({consumedAtMs:verifiedAt}).where(eq(mobileRequestNonces.sessionHash,sessionHash));
     return {authorized:true,labOnly:true};
   });
 }
@@ -161,8 +172,10 @@ export function registerMobileHomologationRoutes(app:Express):boolean{
       if(!row||!same(row,p)||row.nonceHash!==hash(input.nonce)||row.provedAtMs!==null||
          row.approvedAtMs!==null||row.issuedAtMs>now||row.expiresAtMs<=now)deny();
       assertMobileChallengeProof("enrollment-confirm",input.nonce,p,input.nonce,input.proof);
-      assertCurrent(Date.now());
-      await tx.update(mobileDeviceEnrollments).set({provedAtMs:now}).where(eq(mobileDeviceEnrollments.deviceHash,row.deviceHash));
+      const verifiedAt=Date.now();
+      if(verifiedAt<now||row.expiresAtMs<=verifiedAt)deny();
+      assertCurrent(verifiedAt);
+      await tx.update(mobileDeviceEnrollments).set({provedAtMs:verifiedAt}).where(eq(mobileDeviceEnrollments.deviceHash,row.deviceHash));
     });return {pendingApproval:true};
   });
   route("/enroll/approve",z.object({deviceId:token}).strict(),true,async(req,input)=>{
