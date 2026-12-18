@@ -17,6 +17,7 @@ import {MOBILE_JAVA_SOURCES,MOBILE_JAVA_SOURCE_COMMIT} from "./mobile-native-jav
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
 import {executeNativeLabIncidentCommand} from "../../server/mobileNativeIncidentLab";
 import {recordNativeLabPosition} from "../../server/mobileNativeGpsLab";
+import {readAuthenticatedLabFieldIdentity} from "../../server/mobileFieldIdentity";
 import { readCandidateFieldSnapshot,readAuthenticatedLabFieldSnapshot } from "../../server/mobileFieldSnapshot";
 import { issueAtomicProofBoundLabSession } from "../../server/mobileAtomicProofExchange";
 import { createMySqlDeviceProofStore } from "../../server/mobileDeviceProofMySqlStore";
@@ -127,14 +128,17 @@ function runMobileJava(dir:string,port:number,certPath:string,input:unknown):Pro
  * the native session's MySQL transaction. Synthetic identity only. */
 async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof actor>,
   fix:{latitude:number;longitude:number;accuracyMeters:number;capturedAtMs:number},now:number,
-  expectedSnapshot:Awaited<ReturnType<typeof readCandidateFieldSnapshot>>,
+  expectedSnapshot:Awaited<ReturnType<typeof readCandidateFieldSnapshot>>,sessionExpiry:number,
   runCommands:(send:(incidentId:number,action:string,revision:number,credential?:string)=>Promise<string>,
-    readSnapshot:(credential:string)=>Promise<string>)=>Promise<void>){
+    readSnapshot:(credential:string)=>Promise<string>,readIdentity:(credential:string,expected?:string,expiry?:number)=>Promise<string>)=>Promise<void>){
 
   isolatedUrl();
   const dir=mkdtempSync(join(tmpdir(),"axe-gps-tls-"));
   const path="/api/mobile/v1/gps";
   const snapshotPath="/api/mobile/v1/field-snapshot";
+  const identityPath="/api/mobile/v1/field-identity";
+  let canClose=false;
+  const scope=()=>[principal.userId,principal.organizationId,principal.teamId,sessionExpiry,canClose].join(":");
   const commandPath="/api/mobile/v1/incident-command";
   try{
     const keyPath=join(dir,"key.pem"),certPath=join(dir,"cert.pem");
@@ -146,19 +150,22 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
     const server=createServer({key:readFileSync(keyPath),cert,minVersion:"TLSv1.2"},async(req,res)=>{
       let body:Uint8Array|undefined;
       try{
-        if(req.url===snapshotPath){
+        if(req.url===snapshotPath||req.url===identityPath){
           if(req.method!=="GET"||req.headers["transfer-encoding"]!==undefined||
             (req.headers["content-length"]!==undefined&&req.headers["content-length"]!=="0")||
             req.headers["content-encoding"]!==undefined||req.headersDistinct.authorization?.length!==1)
             throw Error("Snapshot request denied");
           const auth=req.headers.authorization;
           if(typeof auth!=="string"||auth.length!==50||!auth.startsWith("Bearer "))throw Error("Snapshot request denied");
-          const snapshot=await readAuthenticatedLabFieldSnapshot(auth.slice(7),principal.userId,
-            principal.organizationId,principal.deviceId,{store:createMySqlMobileSessionStore(),
-              resolve:async()=>principal,read:readCandidateFieldSnapshot,now:()=>now});
-          const response=JSON.stringify(snapshot);
+          const value=req.url===identityPath
+            ?await readAuthenticatedLabFieldIdentity(auth.slice(7),principal.userId,principal.organizationId,
+              principal.deviceId,{store:createMySqlMobileSessionStore(),resolve:async()=>({principal,canClose}),now:()=>now})
+            :await readAuthenticatedLabFieldSnapshot(auth.slice(7),principal.userId,
+              principal.organizationId,principal.deviceId,{store:createMySqlMobileSessionStore(),
+                resolve:async()=>principal,read:readCandidateFieldSnapshot,now:()=>now});
+          const response=JSON.stringify(value);
           const size=Buffer.byteLength(response);
-          if(size<=0||size>262144)throw Error("Snapshot too large");
+          if(size<=0||size>(req.url===identityPath?256:262144))throw Error("Field response too large");
           res.writeHead(200,{"content-type":NATIVE_EXCHANGE_CONTENT_TYPE,"cache-control":"no-store",
             "content-length":size,"connection":"close"});
           res.end(response);return;
@@ -215,12 +222,37 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
           resolve(Buffer.concat(chunks).toString("ascii"));});
         child.stdin.end(credential);
       });
+      const readIdentity=(credential:string,expected=scope(),expiry=sessionExpiry)=>new Promise<string>((resolve,reject)=>{
+        const child=spawn("java",["-cp",dir,"com.axesistemas.axedespacho.AxeNativeIdentityLabClient",
+          "https://127.0.0.1:"+addr.port+identityPath,certPath],{stdio:["pipe","pipe","ignore"]});
+        const timer=setTimeout(()=>{child.kill("SIGKILL");reject(Error("Identity Java lab timeout"));},30_000);
+        const chunks:Buffer[]=[];let size=0;
+        child.stdout.on("data",(chunk:Buffer)=>{size+=chunk.length;if(size>64){child.kill("SIGKILL");reject(Error("Identity response too large"));}else chunks.push(chunk);});
+        child.stdin.on("error",()=>{child.kill("SIGKILL");reject(Error("Identity input failed"));});
+        child.on("error",()=>{clearTimeout(timer);reject(Error("Identity Java process failed"));});
+        child.on("close",code=>{clearTimeout(timer);if(code!==0){reject(Error("Identity Java request denied"));return;}
+          resolve(Buffer.concat(chunks).toString("ascii"));});
+        child.stdin.end([credential,expected,expiry,now].join("\n"));
+      });
+      await assert.rejects(readIdentity("A".repeat(43)));
+      assert.equal(await readIdentity(handle),"PASS");
+      await assert.rejects(readIdentity(handle,[principal.userId,principal.organizationId+1,
+        principal.teamId,sessionExpiry,canClose].join(":")));
+      await assert.rejects(readIdentity(handle,scope(),sessionExpiry+1));
+      const previousScope=scope();
+      canClose=true;
+      await assert.rejects(readIdentity(handle,previousScope));
+      assert.equal(await readIdentity(handle),"PASS");
+      canClose=false;
+      console.log("PASS: pinned Mobile Java authenticated field identity over TLS; exact session and permission scope",MOBILE_JAVA_SOURCE_COMMIT);
       await assert.rejects(readSnapshot("A".repeat(43)));
       const expectedDigest=createHash("sha256").update(JSON.stringify(expectedSnapshot),"utf8").digest("hex");
       assert.equal(await readSnapshot(handle),expectedDigest);
       console.log("PASS: pinned Mobile Java authenticated snapshot over TLS, exact MySQL response",MOBILE_JAVA_SOURCE_COMMIT);
       await assert.rejects(call("A".repeat(43)));
-      assert.equal(await call(handle),"PASS");
+      const attempts=await Promise.allSettled([call(handle),call(handle)]);
+      assert.equal(attempts.filter(x=>x.status==="fulfilled"&&x.value==="PASS").length,1);
+      assert.equal(attempts.filter(x=>x.status==="rejected").length,1);
       await assert.rejects(call(handle));
       console.log("PASS: pinned Mobile Java GPS over TLS to Central MySQL, replay denied",MOBILE_JAVA_SOURCE_COMMIT);
       const send=(incidentId:number,action:string,revision:number,credential=handle)=>new Promise<string>((resolve,reject)=>{
@@ -235,7 +267,7 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
           resolve(Buffer.concat(chunks).toString("ascii"));});
         child.stdin.end([credential,incidentId,action,revision].join("\n"));
       });
-      await runCommands(send,readSnapshot);
+      await runCommands(send,readSnapshot,readIdentity);
       console.log("PASS: six pinned Mobile Java commands over TLS; revision and synchronized snapshot verified",MOBILE_JAVA_SOURCE_COMMIT);
     }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
   }finally{rmSync(dir,{recursive:true,force:true});}
@@ -401,7 +433,7 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       assert.deepEqual(authenticated,snapshot);
       phase="native-gps-write";
       const fix={latitude:-27.6,longitude:-48.6,accuracyMeters:12,capturedAtMs:now+2};
-      await gpsOverIsolatedHttps(session.handle,fixturePrincipal,fix,now+2,authenticated,async(send,readSnapshot)=>{
+      await gpsOverIsolatedHttps(session.handle,fixturePrincipal,fix,now+2,authenticated,session.expiresAtMs,async(send,readSnapshot,readIdentity)=>{
         phase="native-incident-commands";
         // Create two pending assignments without disturbing the snapshot fixtures
         // already verified above. All writes remain in the disposable database.
@@ -451,10 +483,15 @@ async function checkFieldSnapshot(conn:Connection,now:number){
         const revoked=await issueSessionAfterCodeRedemption(fixtureCodes,fixtureSessions,credentials(otherGrant.code),fixturePrincipal,now+1);
         await revokeMobileSession(fixtureSessions,revoked.handle,now+2);
         await assert.rejects(readSnapshot(revoked.handle));
+        await assert.rejects(readIdentity(revoked.handle));
         await assert.rejects(cmd(incidentIds[0],"start",1,revoked.handle));
         console.log("PASS: revoked native session denied on both HTTPS field endpoints.");
       });
       await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,fix,now+3));
+      // A fresh fix alone does not bypass the durable team cadence.
+      await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,{...fix,capturedAtMs:now+1_002},now+1_002));
+      const [locationCount]=await conn.execute<RowDataPacket[]>("SELECT COUNT(*) AS total FROM team_locations WHERE team_id=?",[binding.teamId]);
+      assert.equal(Number(locationCount[0]?.total),1);
       await assert.rejects(recordNativeLabPosition(session.handle,{...fixturePrincipal,organizationId:orgs[1]},
         {...fix,capturedAtMs:now+3},now+3));
       await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,
@@ -462,21 +499,28 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       const [gps]=await conn.execute<RowDataPacket[]>("SELECT last_latitude,last_longitude FROM teams WHERE id=?",[binding.teamId]);
       assert.equal(Number(gps[0]?.last_latitude),fix.latitude);
       assert.equal(Number(gps[0]?.last_longitude),fix.longitude);
+      const nextAt=fix.capturedAtMs+20_000;
+      await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,{...fix,capturedAtMs:nextAt-1_000},nextAt-1_000));
+      assert.deepEqual(await recordNativeLabPosition(session.handle,fixturePrincipal,{...fix,capturedAtMs:nextAt},nextAt),{success:true});
+      const [nextCount]=await conn.execute<RowDataPacket[]>("SELECT COUNT(*) AS total FROM team_locations WHERE team_id=?",[binding.teamId]);
+      assert.equal(Number(nextCount[0]?.total),2);
+      console.log("PASS: native GPS durable team cadence; concurrent write and 20-second boundary verified.");
+      const afterGps={...deps,now:()=>nextAt+1};
 
-      await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,orgs[1],binding.deviceId,deps));
+      await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,orgs[1],binding.deviceId,afterGps));
       // Revoke between query and return: the snapshot must never escape.
       await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,{
-        ...deps,read:async(scope)=>{
+        ...afterGps,read:async(scope)=>{
           const rows=await readCandidateFieldSnapshot(scope);
-          await revokeMobileSession(fixtureSessions,session.handle,now+2);
+          await revokeMobileSession(fixtureSessions,session.handle,nextAt+1);
           return rows;
         },
       }));
-      await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,deps));
+      await assert.rejects(readAuthenticatedLabFieldSnapshot(session.handle,binding.userId,binding.organizationId,binding.deviceId,afterGps));
       await assert.rejects(recordNativeLabPosition(session.handle,fixturePrincipal,
-        {...fix,capturedAtMs:now+4},now+4));
+        {...fix,capturedAtMs:nextAt+2},nextAt+2));
       await assert.rejects(executeNativeLabIncidentCommand(session.handle,fixturePrincipal,
-        {incidentId:incidentIds[0],action:"start",revision:1,note:"Synthetic lab command"},now+4));
+        {incidentId:incidentIds[0],action:"start",revision:1,note:"Synthetic lab command"},nextAt+2));
     }finally{
       await conn.execute("DELETE FROM team_locations WHERE team_id=?",[binding.teamId]);
       await conn.execute("DELETE FROM audit_logs WHERE resource_type='team' AND resource_id=? AND action='location_received'",[binding.teamId]);

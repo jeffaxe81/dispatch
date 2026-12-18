@@ -1,7 +1,7 @@
 /** CI-only native GPS write candidate. Never mount as a production route.
  * Synthetic principals are provided by the isolated harness. Device/session
  * revocation and current user/team/organization state are locked with the write.
- * Live RBAC, consent, device attestation and rate limits remain release gates.
+ * Live RBAC, consent, device attestation and production rate limits remain release gates.
  */
 import {createHash} from "node:crypto";
 import {and,eq} from "drizzle-orm";
@@ -58,7 +58,10 @@ export async function recordNativeLabPosition(handle:string,principal:NativeAcce
     // MySQL TIMESTAMP columns have second precision. Compare and persist at
     // that precision to prevent duplicate writes within a truncated second.
     const capturedAt=new Date(Math.floor(capturedAtMs/1000)*1000);
-    if(team.lastLocationAt&&team.lastLocationAt.getTime()>=capturedAt.getTime())deny();
+    // Match the native volatile 20-second attempt cadence, but enforce it
+    // durably against accepted locations under the team lock, including
+    // concurrent devices and process restarts. No public route is enabled.
+    if(team.lastLocationAt&&capturedAt.getTime()-team.lastLocationAt.getTime()<20_000)deny();
     await tx.insert(teamLocations).values({teamId:session.teamId,userId:session.userId,
       latitude:latitude.toFixed(7),longitude:longitude.toFixed(7),accuracyMeters:accuracyMeters.toFixed(2),capturedAt});
     await tx.update(teams).set({lastLatitude:latitude.toFixed(7),lastLongitude:longitude.toFixed(7),
