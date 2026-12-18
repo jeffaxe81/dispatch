@@ -180,7 +180,8 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
   fix:{latitude:number;longitude:number;accuracyMeters:number;capturedAtMs:number},now:number,
   expectedSnapshot:Awaited<ReturnType<typeof readCandidateFieldSnapshot>>,sessionExpiry:number,
   runCommands:(send:(incidentId:number,action:string,revision:number,credential?:string)=>Promise<string>,
-    readSnapshot:(credential:string)=>Promise<string>,readIdentity:(credential:string,expected?:string,expiry?:number)=>Promise<string>)=>Promise<void>){
+    readSnapshot:(credential:string)=>Promise<string>,readIdentity:(credential:string,expected?:string,expiry?:number)=>Promise<string>,
+    loseCommandAck:(incidentId:number,action:string,revision:number)=>Promise<void>)=>Promise<void>){
 
   isolatedUrl();
   const dir=mkdtempSync(join(tmpdir(),"axe-gps-tls-"));
@@ -190,6 +191,7 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
   let canClose=false;
   const scope=()=>[principal.userId,principal.organizationId,principal.teamId,sessionExpiry,canClose].join(":");
   const commandPath="/api/mobile/v1/incident-command";
+  let dropCommandAck=false,commandRequests=0;
   try{
     const keyPath=join(dir,"key.pem"),certPath=join(dir,"cert.pem");
     execFileSync("openssl",["req","-x509","-newkey","rsa:2048","-nodes","-days","1",
@@ -228,9 +230,12 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
         if(typeof auth!=="string"||auth.length!==50||!auth.startsWith("Bearer "))throw Error("GPS request denied");
         body=await readNativeExchangeBody(req,req.headers["content-length"]);
         const raw=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(body);
+        if(req.url===commandPath)commandRequests++;
         const result=req.url===commandPath
           ?await executeNativeLabIncidentCommand(auth.slice(7),principal,JSON.parse(raw),now+1)
           :await recordNativeLabPosition(auth.slice(7),principal,JSON.parse(raw),now);
+        // Inject loss after the database transaction committed, before any ACK.
+        if(req.url===commandPath&&dropCommandAck){dropCommandAck=false;res.destroy();return;}
         const response=JSON.stringify(result);
         res.writeHead(200,{"content-type":NATIVE_EXCHANGE_CONTENT_TYPE,"cache-control":"no-store",
           "content-length":Buffer.byteLength(response),"connection":"close"});
@@ -317,7 +322,16 @@ async function gpsOverIsolatedHttps(handle:string,principal:ReturnType<typeof ac
           resolve(Buffer.concat(chunks).toString("ascii"));});
         child.stdin.end([credential,incidentId,action,revision].join("\n"));
       });
-      await runCommands(send,readSnapshot,readIdentity);
+      const loseCommandAck=async(incidentId:number,action:string,revision:number)=>{
+        const before=commandRequests;
+        dropCommandAck=true;
+        try{
+          await assert.rejects(send(incidentId,action,revision));
+          assert.equal(dropCommandAck,false,"fault must occur after a successful commit");
+          assert.equal(commandRequests,before+1,"native transport must not retry POST after connection loss");
+        }finally{dropCommandAck=false;}
+      };
+      await runCommands(send,readSnapshot,readIdentity,loseCommandAck);
       console.log("PASS: six pinned Mobile Java commands over TLS; revision and synchronized snapshot verified",MOBILE_JAVA_SOURCE_COMMIT);
     }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
   }finally{rmSync(dir,{recursive:true,force:true});}
@@ -515,7 +529,7 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       assert.deepEqual(authenticated,snapshot);
       phase="native-gps-write";
       const fix={latitude:-27.6,longitude:-48.6,accuracyMeters:12,capturedAtMs:now+2};
-      await gpsOverIsolatedHttps(session.handle,fixturePrincipal,fix,now+2,authenticated,session.expiresAtMs,async(send,readSnapshot,readIdentity)=>{
+      await gpsOverIsolatedHttps(session.handle,fixturePrincipal,fix,now+2,authenticated,session.expiresAtMs,async(send,readSnapshot,readIdentity,loseCommandAck)=>{
         phase="native-incident-commands";
         // Create two pending assignments without disturbing the snapshot fixtures
         // already verified above. All writes remain in the disposable database.
@@ -539,8 +553,14 @@ async function checkFieldSnapshot(conn:Connection,now:number){
           assert.equal(await readSnapshot(session.handle),createHash("sha256").update(JSON.stringify(view),"utf8").digest("hex"));
         };
         await verifyActiveSnapshot("aceita",2);
-        assert.equal(await cmd(incidentIds[2],"start",2),"PASS");
+        await loseCommandAck(incidentIds[2],"start",2);
+        // Reconnect with the SAME PKCE session: verify scope and recover by GET.
+        assert.equal(await readIdentity(session.handle),"PASS");
         await verifyActiveSnapshot("em_atendimento",3);
+        // Explicit adversarial stale request is rejected; it is not an app retry.
+        await assert.rejects(cmd(incidentIds[2],"start",2));
+        await verifyActiveSnapshot("em_atendimento",3);
+        console.log("PASS: committed command with lost TLS ACK; no implicit POST replay, authenticated read-only reconciliation and stale revision denied.");
         assert.equal(await cmd(incidentIds[2],"pause",3),"PASS");
         await verifyActiveSnapshot("pausada",4);
         assert.equal(await cmd(incidentIds[2],"resume",4),"PASS");

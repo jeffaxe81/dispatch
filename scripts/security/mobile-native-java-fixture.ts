@@ -1,7 +1,7 @@
-/** CI-only exact source snapshot from axe-despacho-mobile commit d2671426c93efd4d7371bbbcad56367d66863d95.
+/** CI-only exact source snapshot from axe-despacho-mobile commit 7e048f4cf4870eb2d109c73796c598de7f02a31c.
  * No production import. Refresh from the upstream PR when the Java contract changes.
  */
-export const MOBILE_JAVA_SOURCE_COMMIT="d2671426c93efd4d7371bbbcad56367d66863d95";
+export const MOBILE_JAVA_SOURCE_COMMIT="7e048f4cf4870eb2d109c73796c598de7f02a31c";
 export const MOBILE_JAVA_SOURCES=[
   {
     "name": "AxeNativeHttpsExchange.java",
