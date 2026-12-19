@@ -9,3 +9,11 @@
 | AXD-REQ-000005 | Sem evidência consolidada atual | Não reavaliada | PENDING |
 | AXD-REQ-000006 | Gate final | Não reavaliada | PENDING |
 Não confundir inspeção estática com execução. Reconciliar IDs e evidências com registros existentes. Nenhum teste novo executado neste lote.
+
+## 2026-12-19 · atendimento em campo
+[F05/F09 · ciclo de ocorrências](runs/2026-12-19_183722_UTC_F05_OCORRENCIAS.md). PASS no escopo testado: Mobile 086a2c69a7e0 (3739 testes), Central 54f22c67b340 + f2d27ff13fb7 (4840 testes e 21 no MySQL 8.4.13). Android 50524645069 PASS (APIs 34/35/36) com a Central anterior. PENDING: fluxo integrado na interface real com a nova Central e liberação institucional. Produção NO-GO.
+
+| ID | Requisito | Falha e correção | Evidência | Estado |
+|---|---|---|---|---|
+| AXD-TEST-000003 | AXD-REQ-000003 | AXD-BUG-000003 / AXD-FIX-000003 por repositório | 50524645143, 50524893994 | PASS unitário |
+| AXD-TEST-000004 | AXD-REQ-000004 | Concorrência de conclusão e preservação do início | 50524893986 | PASS HTTP/MySQL |
