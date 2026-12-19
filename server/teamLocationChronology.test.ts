@@ -5,7 +5,7 @@ import { teamLocationAdvancePredicate } from "./dbLegacy";
 
 describe("R055: monotonic GPS latest-position snapshot", () => {
   it("compiles an atomic tenant-team update guard for a newer timestamp", () => {
-    const capturedAt = new Date("2026-11-07T12:34:56.000Z");
+    const capturedAt = new Date("2026-11-07T12:34:56.321Z");
     const condition = teamLocationAdvancePredicate(42, capturedAt);
     expect(condition).toBeDefined();
     const query = new MySqlDialect().sqlToQuery(condition!);
@@ -18,6 +18,8 @@ describe("R055: monotonic GPS latest-position snapshot", () => {
     expect(query.sql).toMatch(/\bor\b/i);
     expect(query.params).toHaveLength(2);
     expect(query.params[0]).toBe(42);
+    const next = teamLocationAdvancePredicate(42, new Date(capturedAt.getTime() + 1));
+    expect(new MySqlDialect().sqlToQuery(next!).params[1]).not.toEqual(query.params[1]);
   });
 
   it("uses the timestamp condition in the real team snapshot update", () => {
@@ -29,7 +31,7 @@ describe("R055: monotonic GPS latest-position snapshot", () => {
       ".where(teamLocationAdvancePredicate(input.teamId,capturedAt))"
     );
     expect(implementation).toContain("await tx.insert(teamLocations)");
-    expect(implementation).toContain("Math.floor(input.capturedAt.getTime()/1000)*1000");
+    expect(implementation).not.toContain("Math.floor(input.capturedAt.getTime()/1000)*1000");
     // The idempotent return must not bypass a live authorization or freshness
     // check after the duplicate lookup has waited for a database lock.
     const duplicate = implementation.match(/if\s*\(duplicate\)\s*\{([^}]+)\}/);
