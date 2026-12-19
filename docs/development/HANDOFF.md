@@ -15,3 +15,6 @@ AXD-TEST-000007 · Mobile 6c3906a8b7735363ee5b1057cf05413a03ca9c81 · [GPS Andro
 
 ## 2026-12-19 · AXD-20261219-2203-P10
 [Relatório de execução](runs/2026-12-19_2203_UTC_PARALLEL10.md). Correção e 10 regressões GPS locais publicadas. Não repetir ensaio Android anterior sem mudança relevante. Próximo: executar o novo R004 de perda de ACK em Chrome/MySQL 8.4 isolado e verificar `AXD_LOST_ACK_NO_REPLAY_PASS`; confirmar pin Mobile no workflow antes do ensaio. Executar Vitest/build no SHA novo, aparelho físico e regressão concorrente restante. Login institucional continua restrito ao laboratório. Preservar main/produção.
+
+## 2026-12-19 · AXD-20261219-2214-P10
+[Relatório P10](runs/2026-12-19_2214_UTC_PARALLEL10_SECURITY.md): não repetir perda de ACK antiga nem a concorrência já homologada em R004 50546857369. Consultar execução do pin Mobile de segurança `f69858cbebee94578be93263a54dbbbd92095dc1` (R004 50547041304) e Android após correção de socket adbd `4bc827337d94812bbcba6e1002b84b3df0e2e264`/`56f1f57a42a3a46b26c73fa0bbb9f6c675fc06fa` (workflow 50546996189; verificar também HEAD documental mais recente se execução cancelada por push). Confirmar UID 2000 antes de instrumentação e logs APIs 34/35/36; sem liberar TTL nem privilégios. Verificar qualidade do novo SHA, hardware físico, login institucional e demais concorrências. Produção NO-GO.
