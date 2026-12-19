@@ -335,7 +335,7 @@ const tenantOverrides = router({
       await assertPermission(ctx.user, "vehicles.manage");
       const tenantId = await tenantFor(ctx);
       await assertVehicleTenant(tenantId, input.vehicleId);
-      await updateVehicleStatus({ ...input, actorUserId: ctx.user.id });
+      await updateVehicleStatus({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       return { success: true };
     }),
   }),
