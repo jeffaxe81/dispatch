@@ -30,3 +30,9 @@ Não confundir inspeção estática com execução. Reconciliar IDs e evidência
 AXD-REQ-000003 · Central 86fa3694e3105139ebc699f1bcb52e0479d0a1d2 · Mobile a8870b77a8fbe94ea79a89fa26682e9b84ead0ef
 
 AXD-TEST-000007 · Mobile 6c3906a8b7735363ee5b1057cf05413a03ca9c81 · [GPS Android 34/35/36](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50529760293) PASS em emuladores com Central f47c3a9780d1. Produção NO-GO.
+
+## 2026-12-19 · AXD-20261219-2203-P10
+| Requisito | Intervenção | Commit | Evidência / resultado |
+|---|---|---|---|
+| AXD-REQ-000003 | Histórico GPS: expiração e limite também na rejeição | Mobile `65c33393cab56d12db325b62d479f001b3163820` / `c92e486b351c03c7a134796ea264004355194e03` | [Relatório de execução](runs/2026-12-19_2203_UTC_PARALLEL10.md); 10 PASS Node local |
+| AXD-REQ-000003 / 000004 | Perda do ACK de pausa após gravação, sem reenvio | Central `1d0eb45c7961d34fcb2e589bdef892aecd48b34b` | Sintaxe PASS; R004 real PENDING |
