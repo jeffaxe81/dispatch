@@ -1431,7 +1431,8 @@ export async function listTeams(teamId?: number) {
 export async function updateTeamStatus(input: { teamId: number; status: typeof teams.$inferInsert.status; actorUserId: number }) {
   const db = await requireDb();
   await db.transaction(async tx => {
-    const before = (await tx.select().from(teams).where(eq(teams.id, input.teamId)).limit(1))[0];
+    // Serialize the predecessor and its audit with other writers.
+    const before = (await tx.select().from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update"))[0];
     if (!before) throw new Error("Equipe não encontrada.");
     await tx.update(teams).set({ status: input.status }).where(eq(teams.id, input.teamId));
     await tx.insert(auditLogs).values({ resourceType: "team", resourceId: input.teamId, action: "status_updated", actorUserId: input.actorUserId, beforeData: { status: before.status }, afterData: { status: input.status } });
@@ -1671,7 +1672,8 @@ export function resolveTeamShiftAction(input: { startedAt: Date | null; pausedAt
 export async function updateTeamShift(input: { teamId: number; action: TeamShiftAction; actorUserId: number }) {
   const db = await requireDb();
   await db.transaction(async tx => {
-    const before = (await tx.select().from(teams).where(eq(teams.id, input.teamId)).limit(1))[0];
+    // Serialize the predecessor and its audit with other writers.
+    const before = (await tx.select().from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update"))[0];
     if (!before) throw new Error("Equipe não encontrada.");
     const now = new Date();
     const patch = resolveTeamShiftAction({ startedAt: before.shiftStartedAt, pausedAt: before.shiftPausedAt, endedAt: before.shiftEndsAt, pausedTotalSeconds: before.shiftPausedTotalSeconds }, input.action, now);
