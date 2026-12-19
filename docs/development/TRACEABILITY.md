@@ -36,3 +36,12 @@ AXD-TEST-000007 · Mobile 6c3906a8b7735363ee5b1057cf05413a03ca9c81 · [GPS Andro
 |---|---|---|---|
 | AXD-REQ-000003 | Histórico GPS: expiração e limite também na rejeição | Mobile `65c33393cab56d12db325b62d479f001b3163820` / `c92e486b351c03c7a134796ea264004355194e03` | [Relatório de execução](runs/2026-12-19_2203_UTC_PARALLEL10.md); 10 PASS Node local |
 | AXD-REQ-000003 / 000004 | Perda do ACK de pausa após gravação, sem reenvio | Central `1d0eb45c7961d34fcb2e589bdef892aecd48b34b` | Sintaxe PASS; R004 real PENDING |
+
+## 2026-12-19 · AXD-20261219-2214-P10
+| Requisito | Intervenção | Commit / evidência | Estado |
+|---|---|---|---|
+| AXD-REQ-000003 | Perda de ACK sem replay | [50545452898](https://github.com/jeffaxe81/dispatch/actions/runs/50545452898) e [50546857369](https://github.com/jeffaxe81/dispatch/actions/runs/50546857369) | PASS Chrome/MySQL 8.4.13 |
+| AXD-REQ-000004 | Negativa de sessão durante cancelamento | `f69858cbebee94578be93263a54dbbbd92095dc1`, [50546778583](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50546778583) | PASS 10/10 local + 3760/3760 Vitest |
+| AXD-REQ-000004 | Status/jornada concorrente | `b966fb723c960045da321f416edfe28ed9e5027b`, `3c7ceb7f77a4e20ebd351d26b91a09ef883f6a23` · [50546857369](https://github.com/jeffaxe81/dispatch/actions/runs/50546857369) | PASS 22/22 MySQL real |
+| AXD-REQ-000002 | Reinício adbd, UID real exigido | `4bc827337d94812bbcba6e1002b84b3df0e2e264`, `56f1f57a42a3a46b26c73fa0bbb9f6c675fc06fa` | PASS 8/8 simulados; emulador PENDING |
+| AXD-REQ-000005 | Gate exige marcadores de evidência | [Relatório P10](runs/2026-12-19_2214_UTC_PARALLEL10_SECURITY.md), `ef91d85e43b3c0a91437c99a55bd555564bd93a6` | PASS 10/10 local e [50546732663](https://github.com/jeffaxe81/dispatch/actions/runs/50546732663) |
