@@ -110,6 +110,7 @@ describe("isolated MySQL authentication gates on the integration branch", () => 
     expect(config.on.push.branches).toContain("integration/master-30-frentes");
     expect(config.on.push.paths).toContain(smoke);
     expect(config.permissions).toEqual({ contents: "read" });
+    if (file === "mobile-auth-mysql.yml") expect(config.concurrency["cancel-in-progress"]).toBe(false);
     const job = Object.values(config.jobs)[0] as {
       env: Record<string, string>;
       services: { mysql: { image: string } };
