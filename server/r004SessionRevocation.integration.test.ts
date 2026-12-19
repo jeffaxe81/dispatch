@@ -21,7 +21,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant } from "./tenantOperational";
-import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, setDbForTesting } from "./dbLegacy";
+import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -1585,6 +1585,77 @@ async function delegatedHttpCase() {
 }
 
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("serializes concurrent team status and shift changes, auditing the committed predecessor only", async () => {
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
+    const [actor] = await db.insert(users).values({ openId: "r004-team-shift-" + suffix }).$returningId();
+    const [team] = await db.insert(teams).values({
+      code: "shift-" + suffix, name: "Synthetic concurrent team", agency: "CI", status: "disponivel",
+    }).$returningId();
+    const clients: Connection[] = [];
+    const isTeamRead = (query: string) => query.toLowerCase().includes("from `teams`");
+    const isTeamLock = (query: string) => isTeamRead(query) && query.toLowerCase().includes("for update");
+    const mutation = { teamId: team.id, actorUserId: actor.id };
+    let gate: ReturnType<typeof pauseAtUserLock> | undefined;
+    let first: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    let second: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      for (let i = 0; i < 2; i++) {
+        const client = await createConnection(settings());
+        clients.push(client);
+        await client.query("SET SESSION time_zone = '+00:00'");
+        await client.query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+        await client.query("SET SESSION innodb_lock_wait_timeout = 12");
+      }
+      const [rows] = await clients[1].query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      const contenderId = Number(rows[0].id);
+      for (const kind of ["status", "shift"] as const) {
+        // Pause after the first real team SELECT, irrespective of whether it
+        // acquired the required lock. Before the fix, the contender can
+        // complete on the same stale snapshot instead of waiting.
+        gate = pauseAtUserLock(clients[0], isTeamRead);
+        setDbForTesting(gate.database);
+        first = Promise.allSettled([kind === "status"
+          ? updateTeamStatus({ ...mutation, status: "pausada" })
+          : updateTeamShift({ ...mutation, action: "start" })]);
+        await deadline(gate.locked.promise, "team predecessor read");
+        setDbForTesting(drizzle({ client: clients[1] }));
+        second = Promise.allSettled([kind === "status"
+          ? updateTeamStatus({ ...mutation, status: "indisponivel" })
+          : updateTeamShift({ ...mutation, action: "start" })]);
+        await observeWaitingUserLock(contenderId, isTeamLock);
+        gate.release.resolve();
+        const [firstResult] = await first;
+        const [secondResult] = await second;
+        expect(firstResult.status).toBe("fulfilled");
+        if (kind === "status") {
+          expect(secondResult.status).toBe("fulfilled");
+          expect((await db.select().from(teams).where(eq(teams.id, team.id)))[0].status).toBe("indisponivel");
+          const audits = await db.select().from(auditLogs).where(and(
+            eq(auditLogs.resourceType, "team"), eq(auditLogs.resourceId, team.id), eq(auditLogs.action, "status_updated"),
+          ));
+          expect(audits).toHaveLength(2);
+          expect(audits.find(row => (row.afterData as {status?: string})?.status === "indisponivel")?.beforeData).toEqual({ status: "pausada" });
+        } else {
+          expect(secondResult.status).toBe("rejected");
+          if (secondResult.status === "rejected") expect(String(secondResult.reason)).toContain("já está em andamento");
+          const audits = await db.select().from(auditLogs).where(and(
+            eq(auditLogs.resourceType, "team"), eq(auditLogs.resourceId, team.id), eq(auditLogs.action, "shift_started"),
+          ));
+          expect(audits).toHaveLength(1);
+        }
+      }
+    } finally {
+      gate?.release.resolve();
+      await first;
+      await second;
+      setDbForTesting(db);
+      for (const client of clients) await client.end();
+      await db.delete(auditLogs).where(and(eq(auditLogs.resourceType, "team"), eq(auditLogs.resourceId, team.id)));
+      await db.delete(teams).where(eq(teams.id, team.id));
+      await db.delete(users).where(eq(users.id, actor.id));
+    }
+  }, 35000);
+
   it("S03c.2b.2b.3c: enforces opt-in delegation on real HTTP mutations across processes", async () => {
     await delegatedHttpCase();
   }, 90000);
