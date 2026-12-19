@@ -704,7 +704,7 @@ export const appRouter = router({
       .input(z.object({ vehicleId: z.number().int().positive(), status: z.enum(["operacional", "manutencao", "indisponivel"]) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "vehicles.manage");
-        await updateVehicleStatus({ ...input, actorUserId: ctx.user.id });
+        await updateVehicleStatus({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
   }),
