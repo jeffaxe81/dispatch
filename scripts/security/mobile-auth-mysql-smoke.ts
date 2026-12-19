@@ -275,6 +275,17 @@ async function main():Promise<void> {
     await assert.rejects(verifyMobileSession(sessionStore,rollbackSession.handle,first,now+385));
     await verifyMobileSession(sessionStore,native.handle,first,now+385);
     console.log("PASS: waiting logout survives physical device-lock rollback without revoking independent session.");
+    // Invalid direct revocations must finish even while the device is locked.
+    await locker.beginTransaction();transactionOpen=true;
+    await locker.execute("SELECT device_hash FROM mobile_registered_devices WHERE device_hash=? FOR UPDATE",[firstHash]);
+    try {
+      await assert.rejects(sessionStore.revokeSession(handleHash(native.handle),-1),/recusada/);
+      await assert.rejects(sessionStore.revokeSession("invalid",now+386),/recusada/);
+    } finally {
+      await locker.rollback();transactionOpen=false;
+    }
+    await verifyMobileSession(sessionStore,native.handle,first,now+387);
+
 
     // Revocation invalidates both already issued grants and future issuance.
     const pendingSecond=await issueMobileAuthorizationCode(codeStore,request,config,second,now+400);
