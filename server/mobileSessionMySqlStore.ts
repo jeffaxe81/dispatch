@@ -113,6 +113,9 @@ export function createMySqlMobileSessionStore():MobileSessionRotationStore {
       });
     },
     async revokeSession(sessionHash:string,now:number):Promise<void> {
+      if(typeof sessionHash!=="string"||!/^[0-9a-f]{64}$/.test(sessionHash)||
+         !Number.isSafeInteger(now)||now<=0)
+        throw new Error("Revogação móvel recusada.");
       const db=await requiredDatabase();
       await db.transaction(async tx=>{
         const hint=(await tx.select().from(mobileSessions)
