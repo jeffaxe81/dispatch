@@ -45,3 +45,9 @@ AXD-TEST-000007 · Mobile 6c3906a8b7735363ee5b1057cf05413a03ca9c81 · [GPS Andro
 | AXD-REQ-000004 | Status/jornada concorrente | `b966fb723c960045da321f416edfe28ed9e5027b`, `3c7ceb7f77a4e20ebd351d26b91a09ef883f6a23` · [50546857369](https://github.com/jeffaxe81/dispatch/actions/runs/50546857369) | PASS 22/22 MySQL real |
 | AXD-REQ-000002 | Reinício adbd, UID real exigido | `4bc827337d94812bbcba6e1002b84b3df0e2e264`, `56f1f57a42a3a46b26c73fa0bbb9f6c675fc06fa` | PASS 8/8 simulados; emulador PENDING |
 | AXD-REQ-000005 | Gate exige marcadores de evidência | [Relatório P10](runs/2026-12-19_2214_UTC_PARALLEL10_SECURITY.md), `ef91d85e43b3c0a91437c99a55bd555564bd93a6` | PASS 10/10 local e [50546732663](https://github.com/jeffaxe81/dispatch/actions/runs/50546732663) |
+
+## 2026-12-19 · AXD-20261219-2227-ADB36 — homologação concluída
+| Requisito | Correção verificada | Evidência | Estado |
+|---|---|---|---|
+| AXD-REQ-000002/000003 | UID ADB exato/estável; recuperação socket closed | [Evidência final ADB API36](runs/2026-12-19_2227_UTC_ANDROID_ADBD_API36.md), [50547843476](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50547843476), [API36 job](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50547843476/job/155970744601); Mobile `a8fa8066da42034704128e39e1a83af3175bbe17` / Central `f47c3a9780d1858d9b712bd9e6d769548e494233` | PASS APK e emuladores 34/35/36, MySQL 8.4.13, GPS e gate |
+
