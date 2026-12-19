@@ -1,0 +1,2 @@
+# Requisitos iniciais V1.0
+Referenciar IDs do BACKLOG.md. AXD-REQ-000001: persistência GPS com milissegundos e MySQL real; 000002: Android 34/35/36 funcional; 000003: integração e recuperação autorizada; 000004: sessões, RBAC, isolamento, concorrência e idempotência; 000005: interface, segurança, builds e documentação; 000006: gate final com evidências. Reconciliar com requisitos existentes antes de ampliar. Autenticação nativa restrita ao laboratório até configuração oficial.
