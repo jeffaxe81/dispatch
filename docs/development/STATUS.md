@@ -11,3 +11,6 @@ GPS Central: schema TIMESTAMP(3), migration 0030 e proteção de ordenação/ide
 [AXD-TEST-000006](runs/2026-12-19_1919_UTC_F06_FORM.md) · PASS [PWA e MySQL 8.4.13](https://github.com/jeffaxe81/dispatch/actions/runs/50528961641/job/155910890621), 21/21. HTTP 412 sem mudança de estado, revisão, evento ou auditoria de transição. Após regularização sintética e atualização, uma conclusão e uma nova auditoria.
 
 AXD-TEST-000007 · Mobile 6c3906a8b7735363ee5b1057cf05413a03ca9c81 · [GPS Android 34/35/36](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50529760293) PASS em emuladores com Central f47c3a9780d1. Produção NO-GO.
+
+## 2026-12-19 · AXD-20261219-2203-P10
+[Relatório de execução](runs/2026-12-19_2203_UTC_PARALLEL10.md): GPS Mobile corrigido (9 FAIL/1 PASS antes, 10 PASS/0 FAIL depois, 10 processos Node concorrentes); código `65c33393cab56d12db325b62d479f001b3163820`, regressões `c92e486b351c03c7a134796ea264004355194e03`. Central `1d0eb45c7961d34fcb2e589bdef892aecd48b34b` acrescenta teste de perda de ACK após commit; sintaxe PASS, R004 MySQL/Chrome PENDING. Android anterior 50529760293 e R004 anterior 50528961641 com jobs success; não homologam estes novos SHAs. Build/Vitest integral PENDING; produção NO-GO.
