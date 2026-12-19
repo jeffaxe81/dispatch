@@ -1,0 +1,2 @@
+# Estado histórico — 2026-12-19
+GPS Central: schema TIMESTAMP(3), migration 0030 e proteção de ordenação/idempotência observados por inspeção estática; homologação MySQL real PENDING. Mobile: commit 214ea312fa0130f6fd8ccdd7db6a41c9689288e0 corrige limpeza de watcher; workflow 50501197212 PASS na última consulta; Android 50501197238 PENDING na última consulta. Reconsultar estado remoto. Integração, regressão, builds e gate V1.0 PENDING até evidência. Nenhuma homologação nova neste lote documental.
