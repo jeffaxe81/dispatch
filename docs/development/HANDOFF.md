@@ -3,3 +3,6 @@ Central: jeffaxe81/dispatch. Mobile: jeffaxe81/axe-despacho-mobile. Branch exclu
 
 ## 2026-12-19 · atendimento em campo
 [F05/F09 · ciclo de ocorrências](runs/2026-12-19_183722_UTC_F05_OCORRENCIAS.md). PASS no escopo testado: Mobile 086a2c69a7e0 (3739 testes), Central 54f22c67b340 + f2d27ff13fb7 (4840 testes e 21 no MySQL 8.4.13). Android 50524645069 PASS (APIs 34/35/36) com a Central anterior. PENDING: fluxo integrado na interface real com a nova Central e liberação institucional. Produção NO-GO. Validar o descarte do rascunho por alteração remota de revisão e o encerramento com formulário obrigatório antes do piloto.
+
+## 2026-12-19 · PWA integrada
+[AXD-TEST-000005](runs/2026-12-19_190716_UTC_F05_PWA.md) PASS em Chrome com Mobile a8afc339c3c7, Central f4cafc2e4838 e MySQL 8.4.13. Verificado o ciclo desde o aceite até a conclusão, inclusive descarte de rascunho após alteração externa. Despacho preparado pelo backend. Android nativo permanece em laboratório. Produção NO-GO. A próxima pendência é validar a conclusão com formulário obrigatório ausente e posterior regularização. O teste R004 fixa o SHA Mobile; revisar antes de avançar o pin.

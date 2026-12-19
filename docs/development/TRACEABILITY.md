@@ -17,3 +17,10 @@ Não confundir inspeção estática com execução. Reconciliar IDs e evidência
 |---|---|---|---|---|
 | AXD-TEST-000003 | AXD-REQ-000003 | AXD-BUG-000003 / AXD-FIX-000003 por repositório | 50524645143, 50524893994 | PASS unitário |
 | AXD-TEST-000004 | AXD-REQ-000004 | Concorrência de conclusão e preservação do início | 50524893986 | PASS HTTP/MySQL |
+
+## 2026-12-19 · PWA integrada
+[AXD-TEST-000005](runs/2026-12-19_190716_UTC_F05_PWA.md) PASS em Chrome com Mobile a8afc339c3c7, Central f4cafc2e4838 e MySQL 8.4.13. Verificado o ciclo desde o aceite até a conclusão, inclusive descarte de rascunho após alteração externa. Despacho preparado pelo backend. Android nativo permanece em laboratório. Produção NO-GO.
+
+| ID | Requisito | Evidência | Resultado |
+|---|---|---|---|
+| AXD-TEST-000005 | AXD-REQ-000003 | [R004](https://github.com/jeffaxe81/dispatch/actions/runs/50527711249/job/155906984284) | PASS PWA/HTTP/MySQL |
