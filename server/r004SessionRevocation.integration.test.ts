@@ -713,6 +713,51 @@ async function pwaCase() {
     // The synthetic fixture prepares dispatches only in the dedicated schema.
     const dispatchSession=identity(agent.id);
     await registerLocalAuthSession(dispatchSession,passwordHash);
+    // AXD-TEST-000004: isolated completion fixture. Do not grant closure to
+    // the normal dispatch scenario, which must remain active for replay tests.
+    const closing=await createIncidentForTenant(orgA.id,{
+      actorUserId:agent.id,session:dispatchSession,category:"Synthetic field closure",
+      priority:"media",origin:"central",description:"Synthetic closure fixture",
+      address:"Synthetic address",latitude:-27,longitude:-48,
+    });
+    const sent=await assignTeamToIncident({incidentId:closing.id,teamId:team.id,
+      actorUserId:agent.id,session:dispatchSession});
+    expect((await centralRequest(a,"incidents.respondToAssignment",{...authorized,mutation:true,
+      input:{incidentId:closing.id,accepted:true,expectedStatusRevision:sent.statusRevision}})).status).toBe(200);
+    const change=(node:Probe,expectedStatus:string,nextStatus:string,revision:number)=>
+      centralRequest(node,"incidents.transition",{...authorized,mutation:true,input:{
+        incidentId:closing.id,expectedStatus,nextStatus,expectedStatusRevision:revision,note:"Synthetic field action",
+      }});
+    expect((await change(b,"aceita","em_atendimento",sent.statusRevision+1)).status).toBe(200);
+    const [started]=await db.select().from(incidents).where(eq(incidents.id,closing.id));
+    expect(started.startedAt).toBeInstanceOf(Date);
+    // Ensure second-resolution timestamps cannot mask a rewritten start.
+    const firstStart=new Date("2026-01-01T12:00:00Z");
+    await db.update(incidents).set({startedAt:firstStart}).where(eq(incidents.id,closing.id));
+    expect((await change(a,"em_atendimento","pausada",sent.statusRevision+2)).status).toBe(200);
+    expect((await change(b,"pausada","em_atendimento",sent.statusRevision+3)).status).toBe(200);
+    const finish=(node:Probe)=>change(node,"em_atendimento","concluida",sent.statusRevision+4);
+    expect((await finish(a)).status).toBe(403);
+    const [existingClose]=await db.select({id:accessPermissions.id}).from(accessPermissions)
+      .where(eq(accessPermissions.code,"occurrences.close")).limit(1);
+    const closeRule=existingClose??(await db.insert(accessPermissions).values({
+      code:"occurrences.close",resource:"occurrences",action:"close",
+    }).$returningId())[0];
+    await db.insert(rolePermissions).values({roleId:role.id,permissionId:closeRule.id});
+    try{
+      const results=await Promise.all([finish(a),finish(b)]);
+      expect(results.map(x=>x.status).sort((x,y)=>x-y)).toEqual([200,409]);
+      const [done]=await db.select().from(incidents).where(eq(incidents.id,closing.id));
+      expect(done).toMatchObject({status:"concluida",statusRevision:sent.statusRevision+5,
+        startedAt:firstStart,closedByUserId:agent.id,closeSummary:"Synthetic field action"});
+      expect(done.completedAt).toBeInstanceOf(Date);
+      expect(await db.select().from(incidentEvents).where(and(
+        eq(incidentEvents.incidentId,closing.id),eq(incidentEvents.nextStatus,"concluida"),
+      ))).toHaveLength(1);
+    }finally{
+      await db.delete(rolePermissions).where(and(eq(rolePermissions.roleId,role.id),
+        eq(rolePermissions.permissionId,closeRule.id)));
+    }
     const occurrence=await createIncidentForTenant(orgA.id,{
       actorUserId:agent.id,session:dispatchSession,
       category:"Synthetic redispatch CAS",priority:"media",origin:"central",
