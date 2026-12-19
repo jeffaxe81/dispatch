@@ -211,6 +211,13 @@
       "when": 1793995200000,
       "tag": "0029_gps_capture_actor_lookup",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "5",
+      "when": 1793998800000,
+      "tag": "0030_gps_millisecond_precision",
+      "breakpoints": true
     }
   ]
 }

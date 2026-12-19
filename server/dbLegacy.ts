@@ -1058,10 +1058,8 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     // A capture can become stale while waiting for a database lock.
     assertRecentTeamLocation(input.capturedAt);
     assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
-    // The existing MySQL TIMESTAMP has second precision. Canonicalize
-    // before comparing/persisting so retries from another node match the
-    // stored representation. Keep distinct points, even in the same second.
-    const capturedAt=new Date(Math.floor(input.capturedAt.getTime()/1000)*1000);
+    // Match the UUID payload and TIMESTAMP(3) for both history and the map.
+    const capturedAt=new Date(input.capturedAt.getTime());
     if(input.captureId!==undefined && (typeof input.captureId!=="string" || !GPS_CAPTURE_ID_RE.test(input.captureId)))
       throw new TRPCError({code:"BAD_REQUEST",message:"Identificador da captura GPS inválido."});
     const captureId=input.captureId??null;

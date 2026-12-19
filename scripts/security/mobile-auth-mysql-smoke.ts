@@ -5,6 +5,9 @@
  * actual Drizzle/MySQL adapters and a separate MySQL physical connection.
  * It refuses all non-local, non-isolated, non-test databases.
  */
+import { drizzle } from "drizzle-orm/mysql2";
+import { teams, teamLocations } from "../../drizzle/schema";
+import { teamLocationAdvancePredicate } from "../../server/dbLegacy";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { gpsCapturePayloadHash } from "../../server/teamLocationCapture";
@@ -109,7 +112,7 @@ async function assertGpsCaptureUniqueness(observer:Connection,other:Connection):
       "INSERT INTO users(openId,teamId) VALUES (?,?)",["gps_"+fixture,teamId]);
     userId=user.insertId;
     const captureId=randomUUID();
-    const capturedAt=new Date();
+    const capturedAt=new Date("2026-01-10T12:00:00.321Z");
     const payloadHash=gpsCapturePayloadHash({latitude:-27.6,longitude:-48.6,capturedAt});
     const sql="INSERT INTO team_locations(team_id,user_id,latitude,longitude,captured_at,capture_id,capture_scope_org_id,capture_payload_hash) VALUES (?,?,?,?,?,?,?,?)";
     const values=(scope:number)=>[team.insertId,user.insertId,-27.6,-48.6,capturedAt,captureId,scope,payloadHash];
@@ -120,10 +123,27 @@ async function assertGpsCaptureUniqueness(observer:Connection,other:Connection):
     // Same ID in another historical organization scope must not collide.
     await observer.execute(sql,values(45));
     const [rows]=await observer.execute<RowDataPacket[]>(
-      "SELECT capture_scope_org_id,capture_payload_hash FROM team_locations WHERE team_id=? AND user_id=? AND capture_id=? ORDER BY capture_scope_org_id",
+      "SELECT capture_scope_org_id,capture_payload_hash,MICROSECOND(captured_at) AS micros FROM team_locations WHERE team_id=? AND user_id=? AND capture_id=? ORDER BY capture_scope_org_id",
       [team.insertId,user.insertId,captureId]);
     assert.deepEqual(rows.map(row=>Number(row.capture_scope_org_id)),[44,45]);
     assert.ok(rows.every(row=>row.capture_payload_hash===payloadHash));
+    assert.ok(rows.every(row=>Number(row.micros)===321000));
+    const db=drizzle(observer);
+    // Two fixes 1 ms apart, then an older fix arriving late.
+    for(const ms of [321,322,320]){
+      const time=new Date(capturedAt.getTime()+ms-321);
+      await db.insert(teamLocations).values({
+        teamId:team.insertId,userId:user.insertId,latitude:"-27.6000000",longitude:"-48.6000000",capturedAt:time,
+      });
+      await db.update(teams).set({lastLocationAt:time})
+        .where(teamLocationAdvancePredicate(team.insertId,time));
+    }
+    const [points]=await observer.execute<RowDataPacket[]>(
+      "SELECT MICROSECOND(captured_at) AS micros FROM team_locations WHERE team_id=? AND capture_id IS NULL ORDER BY captured_at",[teamId]);
+    assert.deepEqual(points.map(row=>Number(row.micros)),[320000,321000,322000]);
+    const [latest]=await observer.execute<RowDataPacket[]>(
+      "SELECT MICROSECOND(last_location_at) AS micros FROM teams WHERE id=?",[teamId]);
+    assert.equal(Number(latest[0].micros),322000);
     console.log("PASS: physical MySQL GPS unique capture index, concurrent duplicate rejection, historical organization scope.");
   } finally {
     if(teamId!==undefined)await observer.execute("DELETE FROM team_locations WHERE team_id=?",[teamId]);
