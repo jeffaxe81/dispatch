@@ -1,0 +1,2 @@
+# Arquitetura Central
+Manifesto 2.19.0-rc.1: Node >=24, pnpm 10.4.1, React 19, Vite 7, Express 4, tRPC 11, Drizzle ORM 0.45, mysql2, Leaflet, Vitest 2. Build Vite + esbuild. Scripts confirmados: check, test:unit, test:integration, test:sla-mysql, test:recovery, db:migrate, security:check, readiness:dispatch. Migration 0030 altera captured_at, received_at e last_location_at para TIMESTAMP(3). Versão MySQL 8.4 é alvo de homologação, não confirmada em execução.
