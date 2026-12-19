@@ -28,7 +28,8 @@ permissions:
 
 concurrency:
   group: native-mobile-auth-mysql-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Preserve running integration evidence when a newer commit arrives.
+  cancel-in-progress: false
 
 jobs:
   native-mobile-auth-mysql:
