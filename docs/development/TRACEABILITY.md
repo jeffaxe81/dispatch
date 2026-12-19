@@ -51,3 +51,10 @@ AXD-TEST-000007 · Mobile 6c3906a8b7735363ee5b1057cf05413a03ca9c81 · [GPS Andro
 |---|---|---|---|
 | AXD-REQ-000002/000003 | UID ADB exato/estável; recuperação socket closed | [Evidência final ADB API36](runs/2026-12-19_2227_UTC_ANDROID_ADBD_API36.md), [50547843476](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50547843476), [API36 job](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50547843476/job/155970744601); Mobile `a8fa8066da42034704128e39e1a83af3175bbe17` / Central `f47c3a9780d1858d9b712bd9e6d769548e494233` | PASS APK e emuladores 34/35/36, MySQL 8.4.13, GPS e gate |
 
+## 2026-12-19 · AXD-20261219-2250-P10 — pendências V1.0
+| Requisito | Falha/correção | Commit e evidência | Estado |
+|---|---|---|---|
+| AXD-REQ-000005 | Manifesto inválido com apresentação indevida e owner placeholder | Mobile `0796cf666a2768e07278f8f170679496c20df503`, `1369dabc4e9132016fda3a5dc2a98acb5450d630`; [50549786772](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50549786772); [Relatório P10](runs/2026-12-19_2250_UTC_P10_REMAINING_V1.md) | PASS 10/10 paralelos e CI 15/15; gate externo 0/4 |
+| AXD-REQ-000004 | Viatura órfã/auditoria indevida após falha de vínculo; concorrência tenant/equipe | Central `8467bfcec5f4e0f39cb6edbf544691e7b2892d48`, `898c515ac07bb00966f1859f1ed482c55b919c9f`, `4f81613570e88d708c26f40426f7e1bb5dbb7040` | PASS 10/10 locais; MySQL real [50549997354](https://github.com/jeffaxe81/dispatch/actions/runs/50549997354) PENDING |
+| AXD-REQ-000004 | Ação/retenção de resumo com snapshot expirado, epoch antigo, rede/visibilidade | Mobile `ec390c3ebc5c9428f0070604c5100300f0c87e2f`, `6dd183905c88df73b8d34e1ab201a013ee2fadb1`, `116c6d69fbb34f11be44777c773a64eb07ccb64c`; [50549999791](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50549999791) | PASS 12/12, 6/6 local, 3772 Vitest CI |
+| AXD-REQ-000003/000004 | Integração do candidato funcional recém-publicado | Central pin `664cd79307ef67d1a335d20e6038ed65f0c94d57`; [50550078033](https://github.com/jeffaxe81/dispatch/actions/runs/50550078033) | MySQL/Chrome PENDING |
