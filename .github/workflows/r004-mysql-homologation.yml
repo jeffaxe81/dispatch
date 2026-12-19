@@ -104,7 +104,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: jeffaxe81/axe-despacho-mobile
-          ref: a8afc339c3c77b3aec41a75302d952efee71c05b
+          ref: a8870b77a8fbe94ea79a89fa26682e9b84ead0ef
           path: .r004-mobile
           persist-credentials: false
       - name: Build pinned Mobile and prepare Chrome driver
@@ -113,7 +113,7 @@ jobs:
           NODE_ENV: development
         run: |
           set -euo pipefail
-          test "$(git -C .r004-mobile rev-parse HEAD)" = "a8afc339c3c77b3aec41a75302d952efee71c05b"
+          test "$(git -C .r004-mobile rev-parse HEAD)" = "a8870b77a8fbe94ea79a89fa26682e9b84ead0ef"
           cd .r004-mobile
           npm ci --ignore-scripts --no-audit --no-fund
           npm run build
@@ -131,5 +131,6 @@ jobs:
           set -euo pipefail
           corepack pnpm exec vitest run --config vitest.integration.config.ts server/r004SessionRevocation.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/r004-vitest.log"
           if [ "$GITHUB_REF" = refs/heads/integration/master-30-frentes ]; then
+            grep -q 'AXD_CLOSURE_FORM_PASS' "$RUNNER_TEMP/r004-vitest.log"
             grep -q 'AXD_FIELD_UI_CYCLE_PASS' "$RUNNER_TEMP/r004-vitest.log"
           fi

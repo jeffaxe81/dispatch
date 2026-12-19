@@ -1,3 +1,4 @@
+import {TRPCError} from "@trpc/server";
 import {and, desc, eq, inArray, or} from "drizzle-orm";
 import {formSchemaDefinitionSchema, validateFormAnswers, type FormSchemaDefinition} from "../../shared/forms";
 import {formBindings, formSubmissionReviews, formSubmissionRevisions, formSubmissions, formTemplates, formVersions} from "../../drizzle/formsSchema";
@@ -18,11 +19,11 @@ export function requiresClosureForm(definition:unknown): boolean {
 export function assertClosureFormReadiness(definition:FormSchemaDefinition,submission:Submitted|null,reviewDecision?:string|null) {
   if(!requiresClosureForm(definition))return;
   if(!submission || (submission.status!=="submitted" && submission.status!=="corrected")) {
-    throw new Error("Encerramento bloqueado: formulário obrigatório não enviado ou ainda em preenchimento.");
+    throw new TRPCError({code:"PRECONDITION_FAILED",message:"Encerramento bloqueado: formulário obrigatório não enviado ou ainda em preenchimento."});
   }
-  if(reviewDecision==="returned")throw new Error("Encerramento bloqueado: formulário devolvido pelo supervisor exige correção.");
+  if(reviewDecision==="returned")throw new TRPCError({code:"PRECONDITION_FAILED",message:"Encerramento bloqueado: formulário devolvido pelo supervisor exige correção."});
   const check=validateFormAnswers(definition,submission.answers,{incidentStatus:"concluida"});
-  if(!check.success)throw new Error("Encerramento bloqueado: respostas obrigatórias para a fase concluída estão incompletas ou inválidas.");
+  if(!check.success)throw new TRPCError({code:"PRECONDITION_FAILED",message:"Encerramento bloqueado: respostas obrigatórias para a fase concluída estão incompletas ou inválidas."});
 }
 
 /**

@@ -1,5 +1,6 @@
+import {formTemplates, formVersions, formBindings, formSubmissions} from "../drizzle/formsSchema";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { COOKIE_NAME } from "../shared/const";
@@ -782,12 +783,12 @@ async function pwaCase() {
           stage="assignment";
           await page.locator("button.incident-card").filter({hasText:field.code}).click();
           const note=page.locator("textarea.note-input, .note-label textarea");
-          const act=async(label:string,procedure:string,revision:number)=>{
+          const act=async(label:string,procedure:string,revision:number,expectedHttp=200)=>{
             const [response]=await Promise.all([
               page.waitForResponse((r:any)=>r.url().split("?")[0]===origin+"/api/trpc/incidents."+procedure && r.request().method()==="POST"),
               button(label).click(),
             ]);
-            expect(response.status()).toBe(200);
+            expect(response.status()).toBe(expectedHttp);
             const input=superjson.deserialize<{incidentId:number;expectedStatusRevision:number}>(response.request().postDataJSON());
             expect(input.incidentId).toBe(field.id);
             expect(input.expectedStatusRevision).toBe(revision);
@@ -820,6 +821,42 @@ async function pwaCase() {
           await button("Atualizar").click();
           await page.waitForFunction(()=>document.querySelector<HTMLTextAreaElement>(".note-label textarea")?.value==="");
           expect(await button("Concluir").isDisabled()).toBe(true);
+          // AXD-TEST-000006: the denied write must leave no transition or audit trail of success.
+          stage="bind required form";
+          const owner={tenantId:orgA.id,createdByUserId:agent.id};
+          const [template]=await db.insert(formTemplates).values({
+            ...owner,code:"closure-"+randomUUID(),name:"Synthetic closure",status:"active",
+          }).$returningId();
+          const definition={schemaVersion:1 as const,title:"Fechamento",fields:[{
+            id:"x",key:"x",label:"Relatório",type:"short_text" as const,required:false,
+            requiredOnStatuses:["concluida" as const],
+          }]};
+          const [version]=await db.insert(formVersions).values({
+            ...owner,formId:template.id,version:1,status:"published",definition,
+            definitionHash:createHash("sha256").update(JSON.stringify(definition)).digest("hex"),
+          }).$returningId();
+          const binding={...owner,formId:template.id,formVersionId:version.id,
+            contextType:"incident" as const,contextId:String(field.id)};
+          await db.insert(formBindings).values(binding);
+          const audits=()=>db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),
+            eq(auditLogs.resourceId,field.id),eq(auditLogs.action,"status_transition")));
+          const beforeCount=(await audits()).length;
+          stage="deny missing form";
+          await note.fill("Synthetic rejected closure");
+          page.once("dialog",(dialog:any)=>dialog.accept());
+          await act("Concluir","transition",dispatched.statusRevision+6,412);
+          await page.getByText("Conclusão bloqueada. Regularize o formulário obrigatório na central e atualize os dados.",{exact:true}).waitFor();
+          const [unchanged]=await db.select().from(incidents).where(eq(incidents.id,field.id));
+          expect(unchanged).toMatchObject({status:"em_atendimento",statusRevision:dispatched.statusRevision+6,
+            completedAt:null,closedByUserId:null,closeSummary:null});
+          expect(await audits()).toHaveLength(beforeCount);
+          expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,field.id),
+            eq(incidentEvents.nextStatus,"concluida")))).toHaveLength(0);
+          stage="regularize synthetic form";
+          await db.insert(formSubmissions).values({...binding,status:"submitted",answers:{x:"Relatório completo"},
+            submittedByUserId:agent.id,submittedAt:new Date()});
+          await button("Atualizar").click();
+          await page.locator("textarea:enabled").first().waitFor();
           stage="finish";
           await note.fill("Synthetic browser completion");
           page.once("dialog",(dialog:any)=>dialog.accept());
@@ -830,6 +867,8 @@ async function pwaCase() {
             closedByUserId:agent.id,closeSummary:"Synthetic browser completion"});
           expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,field.id),
             eq(incidentEvents.nextStatus,"concluida")))).toHaveLength(1);
+          expect(await audits()).toHaveLength(beforeCount+1);
+          console.log("AXD_CLOSURE_FORM_PASS");
           console.log("AXD_FIELD_UI_CYCLE_PASS");
         }catch{
           throw new Error("AXD_FIELD_UI_FAILED stage="+stage+" HTTP="+statuses.slice(-12).join(","));
