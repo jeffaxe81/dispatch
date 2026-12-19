@@ -24,3 +24,6 @@ Pendente verificar perda de resposta após a gravação, sem reenvio automático
 
 ## 2026-12-19 · AXD-20261219-2227-ADB36 — homologação concluída
 [Evidência final ADB API36](runs/2026-12-19_2227_UTC_ANDROID_ADBD_API36.md): recuperação de ADB/API36 e matriz de emulador 34/35/36 pós-correção encerradas (PASS), no par Mobile a8fa8066/Central f47c3a9. Manter abertas somente as demais lacunas de integração do candidato, aparelho físico, autenticação institucional, concorrência/segurança residual e gate V1.0. Produção NO-GO.
+
+## 2026-12-19 · AXD-20261219-2250-P10 — pendências V1.0
+[Relatório P10](runs/2026-12-19_2250_UTC_P10_REMAINING_V1.md): correções de manifesto inválido, viatura/tenant/audit atômicos e epoch Mobile publicadas. Remover das pendências de implementação; ainda falta resultado real do R004 no par novo, qualidade Central, teste operacional físico e autenticação institucional, iOS conforme escopo da release, segurança/regressões comprovadas restantes. Não reabrir Android API 34/35/36 nem perda ACK já aprovada por padrão. Gate externo 0/4; produção NO-GO.
