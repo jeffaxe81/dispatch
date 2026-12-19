@@ -104,7 +104,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: jeffaxe81/axe-despacho-mobile
-          ref: c92e486b351c03c7a134796ea264004355194e03
+          ref: f69858cbebee94578be93263a54dbbbd92095dc1
           path: .r004-mobile
           persist-credentials: false
       - name: Build pinned Mobile and prepare Chrome driver
@@ -113,7 +113,7 @@ jobs:
           NODE_ENV: development
         run: |
           set -euo pipefail
-          test "$(git -C .r004-mobile rev-parse HEAD)" = "c92e486b351c03c7a134796ea264004355194e03"
+          test "$(git -C .r004-mobile rev-parse HEAD)" = "f69858cbebee94578be93263a54dbbbd92095dc1"
           cd .r004-mobile
           npm ci --ignore-scripts --no-audit --no-fund
           npm run build
