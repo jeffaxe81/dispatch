@@ -18,3 +18,6 @@ Pendente verificar perda de resposta após a gravação, sem reenvio automático
 
 ## 2026-12-19 · AXD-20261219-2203-P10
 [Relatório de execução](runs/2026-12-19_2203_UTC_PARALLEL10.md): concluída correção GPS de retenção com dez regressões Node locais (escopo AXD-REQ-000003). Teste de perda de resposta implementado no R004; execução integrada MySQL/Chrome e Vitest/build integral PENDING. Manter abertas homologação pós-commit, dispositivo físico, autenticação institucional e regressão concorrente; produção NO-GO.
+
+## 2026-12-19 · AXD-20261219-2214-P10
+[Relatório P10](runs/2026-12-19_2214_UTC_PARALLEL10_SECURITY.md): perda de ACK e concorrência status/jornada homologadas em MySQL 8.4.13; sessão concorrente corrigida e 3760 testes Mobile PASS. Correção preventiva de ADB em API 36 implementada, 8 testes sintéticos PASS, falta confirmar execução real após patch. R004 com pin Mobile novo, builds finais, aparelho físico, login institucional e restante de regressão/segurança PENDING; gate V1.0 NO-GO.
