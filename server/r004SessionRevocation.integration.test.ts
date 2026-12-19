@@ -751,6 +751,91 @@ async function pwaCase() {
       expect(done).toMatchObject({status:"concluida",statusRevision:sent.statusRevision+5,
         startedAt:firstStart,closedByUserId:agent.id,closeSummary:"Synthetic field action"});
       expect(done.completedAt).toBeInstanceOf(Date);
+      // AXD-TEST-000005: compiled field PWA, real HTTP and disposable MySQL.
+      if(process.env.AXE_FIELD_BROWSER){
+        const field=await createIncidentForTenant(orgA.id,{
+          actorUserId:agent.id,session:dispatchSession,category:"Synthetic browser field cycle",
+          priority:"media",origin:"central",description:"Synthetic field cycle",
+          address:"Synthetic address",latitude:-27,longitude:-48,
+        });
+        const dispatched=await assignTeamToIncident({incidentId:field.id,teamId:team.id,
+          actorUserId:agent.id,session:dispatchSession});
+        const {chromium}=await import(process.env.AXE_FIELD_BROWSER);
+        const browser=await chromium.launch({headless:true,executablePath:process.env.AXE_FIELD_CHROME});
+        let stage="login";
+        const statuses:number[]=[];
+        try{
+          const origin="http://127.0.0.1:"+a.port;
+          const context=await browser.newContext({serviceWorkers:"block",viewport:{width:412,height:915}});
+          await context.route("**/*",(route:any)=>route.request().url().startsWith(origin+"/")?route.continue():route.abort());
+          const page=await context.newPage();
+          page.setDefaultTimeout(10000);
+          page.on("response",(res:any)=>{if(res.url().startsWith(origin+"/api/trpc/"))statuses.push(res.status());});
+          const button=(name:string)=>page.getByRole("button",{name,exact:true});
+          await page.goto(origin+"/");
+          await page.locator('input[autocomplete="username"]').fill(username);
+          await page.locator('input[autocomplete="current-password"]').fill(password);
+          await button("Entrar").click();
+          const org=page.locator("#organization");
+          await org.waitFor();
+          if(await org.inputValue()!==String(orgA.id))await org.selectOption(String(orgA.id));
+          stage="assignment";
+          await page.locator("button.incident-card").filter({hasText:field.code}).click();
+          const note=page.locator("textarea.note-input, .note-label textarea");
+          const act=async(label:string,procedure:string,revision:number)=>{
+            const [response]=await Promise.all([
+              page.waitForResponse((r:any)=>r.url().split("?")[0]===origin+"/api/trpc/incidents."+procedure && r.request().method()==="POST"),
+              button(label).click(),
+            ]);
+            expect(response.status()).toBe(200);
+            const input=superjson.deserialize<{incidentId:number;expectedStatusRevision:number}>(response.request().postDataJSON());
+            expect(input.incidentId).toBe(field.id);
+            expect(input.expectedStatusRevision).toBe(revision);
+          };
+          stage="accept";
+          await act("Aceitar despacho","respondToAssignment",dispatched.statusRevision);
+          stage="start";
+          await note.fill("Synthetic start");
+          await act("Iniciar/Retomar","transition",dispatched.statusRevision+1);
+          await button("Pausar").waitFor();
+          stage="pause";
+          await note.fill("Synthetic pause");
+          await act("Pausar","transition",dispatched.statusRevision+2);
+          await button("Iniciar/Retomar").waitFor();
+          stage="resume";
+          await note.fill("Synthetic resume");
+          await act("Iniciar/Retomar","transition",dispatched.statusRevision+3);
+          await button("Concluir").waitFor();
+          stage="remote revision";
+          await note.fill("Synthetic obsolete draft");
+          for(const [expectedStatus,nextStatus,delta] of [
+            ["em_atendimento","pausada",4],["pausada","em_atendimento",5],
+          ] as const){
+            const remote=await centralRequest(b,"incidents.transition",{...authorized,mutation:true,input:{
+              incidentId:field.id,expectedStatus,nextStatus,expectedStatusRevision:dispatched.statusRevision+delta,
+              note:"Synthetic remote revision",
+            }});
+            expect(remote.status).toBe(200);
+          }
+          await button("Atualizar").click();
+          await page.waitForFunction(()=>document.querySelector<HTMLTextAreaElement>(".note-label textarea")?.value==="");
+          expect(await button("Concluir").isDisabled()).toBe(true);
+          stage="finish";
+          await note.fill("Synthetic browser completion");
+          page.once("dialog",(dialog:any)=>dialog.accept());
+          await act("Concluir","transition",dispatched.statusRevision+6);
+          await page.getByText("Ação registrada. Situação atualizada com dados do servidor.",{exact:true}).waitFor();
+          const [saved]=await db.select().from(incidents).where(eq(incidents.id,field.id));
+          expect(saved).toMatchObject({status:"concluida",statusRevision:dispatched.statusRevision+7,
+            closedByUserId:agent.id,closeSummary:"Synthetic browser completion"});
+          expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,field.id),
+            eq(incidentEvents.nextStatus,"concluida")))).toHaveLength(1);
+          console.log("AXD_FIELD_UI_CYCLE_PASS");
+        }catch{
+          throw new Error("AXD_FIELD_UI_FAILED stage="+stage+" HTTP="+statuses.slice(-12).join(","));
+        }finally{await browser.close();}
+      }
+
       expect(await db.select().from(incidentEvents).where(and(
         eq(incidentEvents.incidentId,closing.id),eq(incidentEvents.nextStatus,"concluida"),
       ))).toHaveLength(1);

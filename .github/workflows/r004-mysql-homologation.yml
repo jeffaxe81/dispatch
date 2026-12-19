@@ -99,8 +99,37 @@ jobs:
       - run: corepack pnpm install --frozen-lockfile
         env:
           NODE_ENV: development
+      - name: Checkout reviewed Mobile PWA for the integration branch
+        if: github.ref == 'refs/heads/integration/master-30-frentes'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jeffaxe81/axe-despacho-mobile
+          ref: a8afc339c3c77b3aec41a75302d952efee71c05b
+          path: .r004-mobile
+          persist-credentials: false
+      - name: Build pinned Mobile and prepare Chrome driver
+        if: github.ref == 'refs/heads/integration/master-30-frentes'
+        env:
+          NODE_ENV: development
+        run: |
+          set -euo pipefail
+          test "$(git -C .r004-mobile rev-parse HEAD)" = "a8afc339c3c77b3aec41a75302d952efee71c05b"
+          cd .r004-mobile
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          test -s dist/index.html
+          npm install --prefix "$RUNNER_TEMP/r004-browser" --ignore-scripts --no-audit --no-fund --no-save playwright-core@1.56.1
+          test -x "$(command -v google-chrome)"
+          echo "AXE_V8_BROWSER_DIST=$PWD/dist" >> "$GITHUB_ENV"
+          echo "AXE_FIELD_BROWSER=$RUNNER_TEMP/r004-browser/node_modules/playwright-core/index.mjs" >> "$GITHUB_ENV"
+          echo "AXE_FIELD_CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: R004 integration against disposable MySQL
         env:
           AXE_R004_MYSQL_TEST_DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
           DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
-        run: corepack pnpm exec vitest run --config vitest.integration.config.ts server/r004SessionRevocation.integration.test.ts
+        run: |
+          set -euo pipefail
+          corepack pnpm exec vitest run --config vitest.integration.config.ts server/r004SessionRevocation.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/r004-vitest.log"
+          if [ "$GITHUB_REF" = refs/heads/integration/master-30-frentes ]; then
+            grep -q 'AXD_FIELD_UI_CYCLE_PASS' "$RUNNER_TEMP/r004-vitest.log"
+          fi
