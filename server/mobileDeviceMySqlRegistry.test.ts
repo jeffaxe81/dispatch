@@ -228,6 +228,23 @@ describe("MySQL mobile device gate (adapter-level query/locking tests)",()=>{
     await createMySqlMobileSessionStore().revokeDevice(deviceHash,now+1);
     expect(db.device?.revokedAtMs).toBe(now);
   });
+  it("rejects malformed direct session revocations before any SQL",async()=>{
+    const db=simulatedDb();
+    const store=createMySqlMobileSessionStore();
+    for(const hash of ["", "bad", "B".repeat(64), "b".repeat(65)])
+      await expect(store.revokeSession(hash,now)).rejects.toThrow(/recusada/);
+    for(const time of [0,-1,NaN,Infinity,now+0.5,Number.MAX_SAFE_INTEGER+1])
+      await expect(store.revokeSession(sessionHash,time)).rejects.toThrow(/recusada/);
+    expect(db.calls).toEqual([]);
+    expect(db.session?.revokedAtMs).toBeNull();
+  });
+  it("locks device before session revocation and rolls back failed writes",async()=>{
+    const db=simulatedDb({failUpdate:true});
+    await expect(createMySqlMobileSessionStore().revokeSession(sessionHash,now))
+      .rejects.toThrow("MySQL write failed");
+    expect(db.calls).toEqual(["BEGIN","lock:device:update","lock:session:update","update:session","ROLLBACK"]);
+    expect(db.session?.revokedAtMs).toBeNull();
+  });
   it.each(["bad","", "x".repeat(65), "X".repeat(64)])(
     "rejects invalid device hashes before any SQL: %s",async hash=>{
       const db=simulatedDb();
