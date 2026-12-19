@@ -811,8 +811,8 @@ async function pwaCase() {
     expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(0);
     // Fresher coordinates win even when two physical HTTP processes write
     // concurrently. Both legitimate history points may remain for audit.
-    const olderFix={...gps,latitude:-27.11,capturedAt:new Date(gpsNow-10_000)};
-    const newerFix={...gps,latitude:-27.22,capturedAt:new Date(gpsNow-5_000)};
+    const olderFix={...gps,latitude:-27.11,capturedAt:new Date(gpsNow-5_000+321)};
+    const newerFix={...gps,latitude:-27.22,capturedAt:new Date(gpsNow-5_000+322)};
     const updates=await Promise.all([
       centralRequest(a,"teams.recordLocation",{...authorized,mutation:true,input:newerFix}),
       centralRequest(b,"teams.recordLocation",{...authorized,mutation:true,input:olderFix}),
@@ -840,7 +840,11 @@ async function pwaCase() {
     expect((await centralRequest(a,"teams.recordLocation",{...authorized,mutation:true,input:{...reconnectFix,captureId:randomUUID()}})).status).toBe(200);
     expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(4);
     const [recoveredGps]=await db.select().from(teams).where(eq(teams.id,team.id));
-    expect(recoveredGps.lastLocationAt).toEqual(new Date(gpsNow-1000));
+    expect(recoveredGps.lastLocationAt).toEqual(reconnectFix.capturedAt);
+    const persisted=await db.select().from(teamLocations).where(and(
+      eq(teamLocations.teamId,team.id),eq(teamLocations.captureId,reconnectFix.captureId)));
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].capturedAt).toEqual(reconnectFix.capturedAt);
     expect(Number(recoveredGps.lastLatitude)).toBe(reconnectFix.latitude);
 
     // Grant users.view to a distinct synthetic administrator; never grant it
