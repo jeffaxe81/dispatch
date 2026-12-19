@@ -47,7 +47,7 @@ import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploa
 import { EVIDENCE_RESERVATION_STALE_MINUTES, evidenceRecoveryReason, classifyEvidenceIntegrity } from "./evidenceReconciliation";
 import { assertOperationalSessionAtWriteBoundary, hashLocalSessionId, type LocalSessionIdentity } from "./localAuthSessions";
 import { requirePriorityChangeJustification } from "./priorityChangeJustification";
-import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
+import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision, shouldRecordIncidentStart } from "./incidentTransitionConcurrency";
 import { assertShiftHandoffRequest, assertShiftHandoffConfirmation, HANDOFF_WINDOW_MS } from "./shiftHandoff";
 import { withIncidentStageEntry } from "./incidentStageMetrics";
 import { assertRequiredIncidentClosureForms } from "./forms/incidentClosureFormGate";
@@ -834,7 +834,7 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
     const now = new Date();
     const patch: Partial<typeof incidents.$inferInsert> = { status: input.nextStatus, updatedAt: now };
     if (input.nextStatus === "aceita") patch.acceptedAt = now;
-    if (input.nextStatus === "em_atendimento") patch.startedAt = now;
+    if (shouldRecordIncidentStart(before.status, input.nextStatus)) patch.startedAt = now;
     if (input.nextStatus === "concluida") {
       patch.completedAt = now;
       patch.closedByUserId = input.actorUserId;

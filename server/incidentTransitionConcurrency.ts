@@ -32,3 +32,9 @@ export function assertExpectedIncidentStatusRevision(currentRevision: number, ex
   if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision <= 0 || currentRevision !== expectedRevision))
     throw new TRPCError({code:"CONFLICT",message:"A ocorrência foi alterada desde a última consulta. Recarregue a fila antes de tentar novamente."});
 }
+
+// A resume has its own incident event. Never invent a first start on resume,
+// even for a historical paused incident whose initial timestamp is unknown.
+export function shouldRecordIncidentStart(previous: IncidentStatus, next: IncidentStatus): boolean {
+  return previous === "aceita" && next === "em_atendimento";
+}

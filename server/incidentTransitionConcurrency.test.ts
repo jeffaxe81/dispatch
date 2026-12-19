@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { TRPCError } from "@trpc/server";
-import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
+import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision, shouldRecordIncidentStart } from "./incidentTransitionConcurrency";
 
 describe("AXED-F020 — primeira barreira contra transição concorrente", () => {
   it("admite uma transição válida quando o estado informado corresponde ao banco", () => {
@@ -151,5 +151,21 @@ describe("dispatch CAS across competing teams",()=>{
     }
     const ui=fs.readFileSync(path.resolve(import.meta.dirname,"../client/src/pages/IncidentDetailPage.tsx"),"utf8");
     expect(ui).toContain("assign.mutate({ incidentId, teamId: Number(teamId), expectedStatusRevision: incident.statusRevision })");
+  });
+});
+
+describe("AXD-TEST-000003 — início do atendimento",()=>{
+  it("preserva o primeiro início após duas pausas e a conclusão",()=>{
+    const states=["aceita","em_atendimento","pausada","em_atendimento","pausada","em_atendimento","concluida"] as const;
+    let startedAt:number|null=null;
+    for(let i=1;i<states.length;i++){
+      const before=states[i-1]!,next=states[i]!;
+      assertCurrentIncidentTransition(before,next,before);
+      if(shouldRecordIncidentStart(before,next))startedAt=i;
+      expect(startedAt).toBe(1);
+    }
+  });
+  it("não inventa um horário ao retomar registro legado",()=>{
+    expect(shouldRecordIncidentStart("pausada","em_atendimento")).toBe(false);
   });
 });
