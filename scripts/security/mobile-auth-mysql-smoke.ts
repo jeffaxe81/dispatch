@@ -256,6 +256,26 @@ async function main():Promise<void> {
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,{...first,organizationId:999},now+381));
     await assert.rejects(verifyMobileSession(sessionStore,native.handle,second,now+381));
 
+    // A rolled-back physical device lock must not lose a waiting logout.
+    const rollbackGrant=await issueMobileAuthorizationCode(codeStore,request,config,first,now+382);
+    const rollbackSession=await issueSessionAfterCodeRedemption(
+      codeStore,sessionStore,credentials(rollbackGrant.code),first,now+383);
+    await locker.beginTransaction();transactionOpen=true;
+    await locker.execute("SELECT device_hash FROM mobile_registered_devices WHERE device_hash=? FOR UPDATE",[firstHash]);
+    let logoutSettled=false;
+    const waitingLogout=sessionStore.revokeSession(handleHash(rollbackSession.handle),now+384)
+      .then(()=>{logoutSettled=true;return true;},()=>{logoutSettled=true;return false;});
+    await sleep(180);
+    assert.equal(logoutSettled,false,"logout must wait for physical device lock");
+    await locker.rollback();transactionOpen=false;
+    assert.equal(await waitingLogout,true);
+    const [afterRollback]=await observer.execute<RowDataPacket[]>(
+      "SELECT revoked_at_ms FROM mobile_sessions WHERE session_hash=?",[handleHash(rollbackSession.handle)]);
+    assert.equal(Number(afterRollback[0]?.revoked_at_ms),now+384);
+    await assert.rejects(verifyMobileSession(sessionStore,rollbackSession.handle,first,now+385));
+    await verifyMobileSession(sessionStore,native.handle,first,now+385);
+    console.log("PASS: waiting logout survives physical device-lock rollback without revoking independent session.");
+
     // Revocation invalidates both already issued grants and future issuance.
     const pendingSecond=await issueMobileAuthorizationCode(codeStore,request,config,second,now+400);
     const existingSecond=await issueMobileAuthorizationCode(codeStore,request,config,second,now+401);
