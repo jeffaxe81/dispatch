@@ -15,3 +15,6 @@ IDs iniciais deste registro; reconciliar com registros anteriores antes de expan
 ## 2026-12-19 · Formulário obrigatório
 [AXD-TEST-000006](runs/2026-12-19_1919_UTC_F06_FORM.md) · PASS [PWA e MySQL 8.4.13](https://github.com/jeffaxe81/dispatch/actions/runs/50528961641/job/155910890621), 21/21. HTTP 412 sem mudança de estado, revisão, evento ou auditoria de transição. Após regularização sintética e atualização, uma conclusão e uma nova auditoria.
 Pendente verificar perda de resposta após a gravação, sem reenvio automático. Regularização simulada no banco. Produção NO-GO.
+
+## 2026-12-19 · AXD-20261219-2203-P10
+[Relatório de execução](runs/2026-12-19_2203_UTC_PARALLEL10.md): concluída correção GPS de retenção com dez regressões Node locais (escopo AXD-REQ-000003). Teste de perda de resposta implementado no R004; execução integrada MySQL/Chrome e Vitest/build integral PENDING. Manter abertas homologação pós-commit, dispositivo físico, autenticação institucional e regressão concorrente; produção NO-GO.
