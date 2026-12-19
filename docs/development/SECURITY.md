@@ -1,0 +1,2 @@
+# Segurança de desenvolvimento
+Preservar main e produção; usar dados sintéticos, não versionar segredos ou coordenadas reais. Validar sessões, RBAC, isolamento e autorização no backend em laboratório. Mobile useFieldLocation.ts contém controle de escopo, recuperação volátil e tratamento de revogação; inspeção não equivale a auditoria. Central declara script security:check. Executar auditorias autorizadas e registrar resultados sanitizados; nenhum scan executado neste lote.
