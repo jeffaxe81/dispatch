@@ -2172,11 +2172,49 @@ export async function createVehicle(input: { prefix: string; licensePlate: strin
   });
 }
 
-export async function updateVehicleStatus(input: { vehicleId: number; status: typeof vehicles.$inferInsert.status; actorUserId: number }) {
+export async function updateVehicleStatus(input: { vehicleId: number; status: typeof vehicles.$inferInsert.status; actorUserId: number; session: LocalSessionIdentity; expectedActor?: IncidentWriteActorSnapshot; expectedTenantId?: number }) {
   const db = await requireDb();
   await db.transaction(async tx => {
-    const before = (await tx.select().from(vehicles).where(eq(vehicles.id, input.vehicleId)).limit(1))[0];
-    if (!before) throw new Error("Viatura não encontrada.");
+    if (input.expectedTenantId !== undefined &&
+        (!Number.isSafeInteger(input.expectedTenantId) || input.expectedTenantId <= 0))
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Empresa operacional inválida." });
+    // Revalidate session, current actor and permission at the write boundary.
+    const [actor] = await tx.select({
+      id: users.id, active: users.active, openId: users.openId, role: users.role,
+      operationalRole: users.operationalRole, teamId: users.teamId,
+    }).from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update");
+    await assertOperationalSessionAtWriteBoundary({
+      identity: input.session, actorUserId: input.actorUserId,
+      lockUser: async () => actor,
+      lockSession: async () => (await tx.select({
+        userId: localAuthSessions.userId, expiresAt: localAuthSessions.expiresAt,
+        revokedAt: localAuthSessions.revokedAt,
+      }).from(localAuthSessions)
+        .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
+        .limit(1).for("update"))[0],
+    });
+    const liveActor = assertIncidentWriteActor(actor, input.expectedActor);
+    const { getLockedMutationPermission } = await import("./accessControl");
+    const scope = await getLockedMutationPermission(tx, liveActor, "vehicles.manage");
+    // Match the team-before-vehicle lock order of dispatch. This initial read
+    // is only a lock-order hint and may not be used as a current authorization.
+    const [hint] = await tx.select({ teamId: vehicles.teamId })
+      .from(vehicles).where(eq(vehicles.id, input.vehicleId)).limit(1);
+    if (!hint) throw new TRPCError({ code: "NOT_FOUND", message: "Viatura não encontrada." });
+    const team = hint.teamId === null ? undefined :
+      await assertIncidentWriteTeam(tx, hint.teamId, input.expectedTenantId, false);
+    const [before] = await tx.select().from(vehicles)
+      .where(eq(vehicles.id, input.vehicleId)).limit(1).for("update");
+    if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Viatura não encontrada." });
+    if (before.teamId !== hint.teamId)
+      throw new TRPCError({ code: "CONFLICT", message: "Vínculo da viatura alterado. Atualize os dados." });
+    const [vehicleScope] = await tx.select({ organizationId: vehicleTenantScopes.organizationId })
+      .from(vehicleTenantScopes).where(eq(vehicleTenantScopes.vehicleId, input.vehicleId)).limit(1).for("update");
+    if (input.expectedTenantId !== undefined && vehicleScope?.organizationId !== input.expectedTenantId)
+      throw new TRPCError({ code: "FORBIDDEN", message: "Viatura fora da empresa autorizada." });
+    // Reject scope/team mismatches, expired permissions and inactive tenants
+    // even if the router's earlier tenant check passed.
+    await assertMutationTarget(tx, scope, team, input.expectedTenantId ?? vehicleScope?.organizationId, input.session);
     await tx.update(vehicles).set({ status: input.status }).where(eq(vehicles.id, input.vehicleId));
     await tx.insert(auditLogs).values({
       resourceType: "vehicle",
