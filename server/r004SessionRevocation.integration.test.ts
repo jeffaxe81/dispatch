@@ -799,10 +799,56 @@ async function pwaCase() {
           await note.fill("Synthetic start");
           await act("Iniciar/Retomar","transition",dispatched.statusRevision+1);
           await button("Pausar").waitFor();
-          stage="pause";
-          await note.fill("Synthetic pause");
-          await act("Pausar","transition",dispatched.statusRevision+2);
-          await button("Iniciar/Retomar").waitFor();
+          // Lost ACK after a real commit: forward exactly one browser POST to
+          // Central, then drop its response before it reaches the field client.
+          stage="pause with lost response";
+          const pauseEvents=()=>db.select().from(incidentEvents).where(and(
+            eq(incidentEvents.incidentId,field.id),eq(incidentEvents.nextStatus,"pausada")));
+          const transitionAudits=()=>db.select().from(auditLogs).where(and(
+            eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,field.id),
+            eq(auditLogs.action,"status_transition")));
+          const beforePauseEvents=(await pauseEvents()).length;
+          const beforePauseAudits=(await transitionAudits()).length;
+          const transitionUrl=origin+"/api/trpc/incidents.transition";
+          let pausePosts=0;
+          let upstreamStatus:number|undefined;
+          let pauseInput:{incidentId:number;expectedStatusRevision:number;nextStatus:string}|undefined;
+          await page.route(transitionUrl+"*",async(route:any)=>{
+            if(route.request().method()!=="POST"){await route.continue();return;}
+            pausePosts++;
+            if(pausePosts===1){
+              pauseInput=superjson.deserialize<{incidentId:number;expectedStatusRevision:number;nextStatus:string}>(route.request().postDataJSON());
+              const committed=await route.fetch({maxRedirects:0,maxRetries:0});
+              upstreamStatus=committed.status();
+              await committed.dispose();
+            }
+            // Any accidental second POST is counted and blocked, not replayed.
+            await route.abort("failed");
+          });
+          try{
+            await note.fill("Synthetic pause with lost response");
+            await button("Pausar").click();
+            await page.getByText("Resultado da ação não confirmado. Consulte a central antes de tentar novamente.",{exact:true}).waitFor();
+            expect(upstreamStatus).toBe(200);
+            expect(pauseInput).toMatchObject({incidentId:field.id,expectedStatusRevision:dispatched.statusRevision+2,nextStatus:"pausada"});
+            const [committedPause]=await db.select().from(incidents).where(eq(incidents.id,field.id));
+            expect(committedPause).toMatchObject({status:"pausada",statusRevision:dispatched.statusRevision+3});
+            await button("Iniciar/Retomar").waitFor();
+            await page.waitForFunction(()=>document.querySelector<HTMLTextAreaElement>(".note-label textarea")?.value==="");
+            expect(await button("Iniciar/Retomar").isDisabled()).toBe(true);
+            // The operator explicitly re-reads the committed state; no mutation
+            // is replayed and a new action needs a new note.
+            await Promise.all([
+              page.waitForResponse((response:any)=>response.url().startsWith(origin+"/api/trpc/incidents.list")&&response.request().method()==="GET"&&response.status()===200),
+              button("Atualizar").click(),
+            ]);
+            expect(pausePosts).toBe(1);
+            expect(await pauseEvents()).toHaveLength(beforePauseEvents+1);
+            expect(await transitionAudits()).toHaveLength(beforePauseAudits+1);
+            const [reconciledPause]=await db.select().from(incidents).where(eq(incidents.id,field.id));
+            expect(reconciledPause).toMatchObject({status:"pausada",statusRevision:dispatched.statusRevision+3});
+            console.log("AXD_LOST_ACK_NO_REPLAY_PASS");
+          }finally{await page.unroute(transitionUrl+"*");}
           stage="resume";
           await note.fill("Synthetic resume");
           await act("Iniciar/Retomar","transition",dispatched.statusRevision+3);
