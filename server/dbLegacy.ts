@@ -2131,9 +2131,26 @@ export async function listVehicles() {
   return db.select({ vehicle: vehicles, teamCode: teams.code, teamName: teams.name }).from(vehicles).leftJoin(teams, eq(vehicles.teamId, teams.id)).orderBy(vehicles.prefix);
 }
 
-export async function createVehicle(input: { prefix: string; licensePlate: string; model?: string; type: string; teamId?: number; actorUserId: number }) {
+export async function createVehicle(input: { prefix: string; licensePlate: string; model?: string; type: string; teamId?: number; actorUserId: number; organizationId?: number }) {
   const db = await requireDb();
   return db.transaction(async tx => {
+    // Tenant-aware creation and its scope link must commit atomically.
+    // Lock and recheck the team/tenant inside the same transaction.
+    if (input.organizationId !== undefined) {
+      if (!Number.isSafeInteger(input.organizationId) || input.organizationId <= 0)
+        throw new TRPCError({ code: "FORBIDDEN", message: "Tenant operacional inválido." });
+      if (input.teamId !== undefined) {
+        const [team] = await tx.select({ organizationId: teams.organizationId })
+          .from(teams).where(eq(teams.id, input.teamId)).limit(1).for("share");
+        if (!team) throw new TRPCError({ code: "NOT_FOUND", message: "Equipe não encontrada." });
+        if (team.organizationId !== input.organizationId)
+          throw new TRPCError({ code: "FORBIDDEN", message: "A equipe pertence a outra empresa." });
+      }
+      const [organization] = await tx.select({ active: organizations.active })
+        .from(organizations).where(eq(organizations.id, input.organizationId)).limit(1).for("share");
+      if (!organization?.active)
+        throw new TRPCError({ code: "FORBIDDEN", message: "Organização operacional inativa ou indisponível." });
+    }
     const [created] = await tx.insert(vehicles).values({
       prefix: input.prefix,
       licensePlate: input.licensePlate,
@@ -2141,6 +2158,8 @@ export async function createVehicle(input: { prefix: string; licensePlate: strin
       type: input.type,
       teamId: input.teamId ?? null,
     }).$returningId();
+    if (input.organizationId !== undefined)
+      await tx.insert(vehicleTenantScopes).values({ vehicleId: created.id, organizationId: input.organizationId });
     await tx.insert(auditLogs).values({
       resourceType: "vehicle",
       resourceId: created.id,
