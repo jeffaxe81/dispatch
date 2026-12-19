@@ -174,12 +174,10 @@ export async function listVehiclesForTenant(tenantId: number) {
     .orderBy(vehicles.prefix);
 }
 
-export async function createVehicleForTenant(tenantId: number, input: Parameters<typeof createVehicle>[0]) {
-  if (input.teamId) await assertTeamTenant(tenantId, input.teamId);
-  const created = await createVehicle(input);
-  const db = await requireDb();
-  await db.insert(vehicleTenantScopes).values({ vehicleId: created.id, organizationId: tenantId });
-  return created;
+export async function createVehicleForTenant(tenantId: number, input: Omit<Parameters<typeof createVehicle>[0], "organizationId">) {
+  if (!Number.isSafeInteger(tenantId) || tenantId <= 0)
+    throw new TRPCError({ code: "FORBIDDEN", message: "Tenant operacional inválido." });
+  return createVehicle({ ...input, organizationId: tenantId });
 }
 
 export async function getDashboardDataForTenant(tenantId: number, teamId?: number) {
