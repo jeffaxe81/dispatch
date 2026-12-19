@@ -11,3 +11,7 @@ IDs iniciais deste registro; reconciliar com registros anteriores antes de expan
 
 ## 2026-12-19 · PWA integrada
 [AXD-TEST-000005](runs/2026-12-19_190716_UTC_F05_PWA.md) PASS em Chrome com Mobile a8afc339c3c7, Central f4cafc2e4838 e MySQL 8.4.13. Verificado o ciclo desde o aceite até a conclusão, inclusive descarte de rascunho após alteração externa. Despacho preparado pelo backend. Android nativo permanece em laboratório. Produção NO-GO. Pendências de AXD-REQ-000003: formulário obrigatório, interrupção de rede durante comando e observação em campo.
+
+## 2026-12-19 · Formulário obrigatório
+[AXD-TEST-000006](runs/2026-12-19_1919_UTC_F06_FORM.md) · PASS [PWA e MySQL 8.4.13](https://github.com/jeffaxe81/dispatch/actions/runs/50528961641/job/155910890621), 21/21. HTTP 412 sem mudança de estado, revisão, evento ou auditoria de transição. Após regularização sintética e atualização, uma conclusão e uma nova auditoria.
+Pendente verificar perda de resposta após a gravação, sem reenvio automático. Regularização simulada no banco. Produção NO-GO.

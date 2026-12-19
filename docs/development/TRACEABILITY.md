@@ -24,3 +24,9 @@ Não confundir inspeção estática com execução. Reconciliar IDs e evidência
 | ID | Requisito | Evidência | Resultado |
 |---|---|---|---|
 | AXD-TEST-000005 | AXD-REQ-000003 | [R004](https://github.com/jeffaxe81/dispatch/actions/runs/50527711249/job/155906984284) | PASS PWA/HTTP/MySQL |
+
+## 2026-12-19 · Formulário obrigatório
+[AXD-TEST-000006](runs/2026-12-19_1919_UTC_F06_FORM.md) · PASS [PWA e MySQL 8.4.13](https://github.com/jeffaxe81/dispatch/actions/runs/50528961641/job/155910890621), 21/21. HTTP 412 sem mudança de estado, revisão, evento ou auditoria de transição. Após regularização sintética e atualização, uma conclusão e uma nova auditoria.
+AXD-REQ-000003 · Central 86fa3694e3105139ebc699f1bcb52e0479d0a1d2 · Mobile a8870b77a8fbe94ea79a89fa26682e9b84ead0ef
+
+AXD-TEST-000007 · Mobile 6c3906a8b7735363ee5b1057cf05413a03ca9c81 · [GPS Android 34/35/36](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50529760293) PASS em emuladores com Central f47c3a9780d1. Produção NO-GO.
