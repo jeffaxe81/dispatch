@@ -20,7 +20,7 @@ import { evidenceRecoveryReason } from "./evidenceReconciliation";
 import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
-import { createIncidentForTenant } from "./tenantOperational";
+import { createIncidentForTenant, createVehicleForTenant } from "./tenantOperational";
 import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
@@ -1585,6 +1585,114 @@ async function delegatedHttpCase() {
 }
 
 describe("R004 — real MySQL role replacement and session revocation", () => {
+  it("creates vehicle, tenant scope and audit atomically and rejects a concurrent cross-tenant team transfer", async () => {
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const constraint = "r004_vehicle_scope_" + suffix;
+    const prefix = "rollback-" + suffix;
+    const racePrefix = "transfer-" + suffix;
+    let actorId: number | undefined;
+    let teamId: number | undefined;
+    let orgIds: number[] = [];
+    const clients: Connection[] = [];
+    let checkInstalled = false;
+    let pending: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      const [actor] = await db.insert(users).values({ openId: "r004-vehicle-" + suffix }).$returningId();
+      actorId = actor.id;
+      const ids = await db.insert(organizations).values([
+        { code: "veh-a-" + suffix, name: "Synthetic vehicle A" },
+        { code: "veh-b-" + suffix, name: "Synthetic vehicle B" },
+        { code: "veh-c-" + suffix, name: "Synthetic vehicle inactive", active: false },
+      ]).$returningId();
+      orgIds = ids.map(row => row.id);
+      const [orgA, orgB, inactiveOrg] = orgIds;
+      const [team] = await db.insert(teams).values({
+        code: "veh-team-" + suffix, name: "Synthetic vehicle team", agency: "CI", organizationId: orgA,
+      }).$returningId();
+      teamId = team.id;
+      const input = { prefix, licensePlate: "V" + suffix, type: "CI", teamId, actorUserId: actor.id };
+      const vehicleRows = (value: string) => db.select().from(vehicles).where(eq(vehicles.prefix, value));
+      const vehicleAudits = () => db.select().from(auditLogs).where(and(
+        eq(auditLogs.resourceType, "vehicle"), eq(auditLogs.action, "create"), eq(auditLogs.actorUserId, actor.id),
+      ));
+      // A real CHECK on the disposable schema makes the tenant-link INSERT
+      // fail after the vehicle INSERT. The vehicle and audit must not survive.
+      expect(Number.isSafeInteger(orgA) && orgA > 0).toBe(true);
+      await connection!.query(`ALTER TABLE vehicle_tenant_scopes ADD CONSTRAINT \`${constraint}\` CHECK (organization_id <> ${orgA})`);
+      checkInstalled = true;
+      const [failed] = await Promise.allSettled([createVehicleForTenant(orgA, input)]);
+      expect(failed.status).toBe("rejected");
+      if (failed.status === "rejected") {
+        let error: unknown = failed.reason;
+        const seen = new Set<object>();
+        const codes: string[] = [];
+        while (error && typeof error === "object" && !seen.has(error)) {
+          seen.add(error);
+          const current = error as { code?: string; cause?: unknown };
+          if (current.code) codes.push(current.code);
+          error = current.cause;
+        }
+        expect(codes).toContain("ER_CHECK_CONSTRAINT_VIOLATED");
+      }
+      expect(await vehicleRows(prefix)).toHaveLength(0);
+      expect(await vehicleAudits()).toHaveLength(0);
+      expect(await db.select().from(vehicleTenantScopes).where(eq(vehicleTenantScopes.organizationId, orgA))).toHaveLength(0);
+      await connection!.query(`ALTER TABLE vehicle_tenant_scopes DROP CHECK \`${constraint}\``);
+      checkInstalled = false;
+      // Retry the identical unique prefix/plate successfully after rollback.
+      const created = await createVehicleForTenant(orgA, input);
+      expect(await vehicleRows(prefix)).toHaveLength(1);
+      expect(await db.select().from(vehicleTenantScopes).where(eq(vehicleTenantScopes.vehicleId, created.id)))
+        .toMatchObject([{ vehicleId: created.id, organizationId: orgA }]);
+      expect(await vehicleAudits()).toHaveLength(1);
+      const raceInput = { ...input, prefix: racePrefix, licensePlate: "T" + suffix };
+      await expect(createVehicleForTenant(inactiveOrg, { ...raceInput, teamId: undefined })).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(createVehicleForTenant(orgB, raceInput)).rejects.toMatchObject({ code: "FORBIDDEN" });
+      // Hold an actual cross-tenant team update on a separate connection.
+      // Creation must block on the team SELECT FOR SHARE, then re-evaluate
+      // the committed organization and reject instead of using a stale check.
+      for (let i = 0; i < 2; i++) {
+        const client = await createConnection(settings());
+        clients.push(client);
+        await client.query("SET SESSION time_zone = '+00:00'");
+        await client.query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+        await client.query("SET SESSION innodb_lock_wait_timeout = 12");
+      }
+      const [transferring, creating] = clients;
+      await transferring.beginTransaction();
+      // Synthetic fixture transfer only; no operational transfer route implied.
+      await transferring.query("UPDATE teams SET organization_id = ? WHERE id = ?", [orgB, teamId]);
+      const [threads] = await creating.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      setDbForTesting(drizzle({ client: creating }));
+      pending = Promise.allSettled([createVehicleForTenant(orgA, raceInput)]);
+      await observeWaitingUserLock(Number(threads[0].id), query => {
+        const normalized = query.toLowerCase();
+        return normalized.includes("from `teams`") && normalized.includes("for share");
+      });
+      await transferring.commit();
+      const [result] = await pending;
+      expect(result.status).toBe("rejected");
+      if (result.status === "rejected") expect(result.reason).toMatchObject({ code: "FORBIDDEN" });
+      expect(await vehicleRows(racePrefix)).toHaveLength(0);
+      expect(await vehicleAudits()).toHaveLength(1);
+    } finally {
+      // Restore the lock/DDL state before fixture removal, even on assertion failure.
+      await clients[0]?.rollback();
+      await pending;
+      setDbForTesting(db);
+      for (const client of clients) await client.end();
+      if (checkInstalled) await connection!.query(`ALTER TABLE vehicle_tenant_scopes DROP CHECK \`${constraint}\``);
+      if (actorId !== undefined)
+        await db.delete(auditLogs).where(eq(auditLogs.actorUserId, actorId));
+      // vehicles delete their tenant-scope row through its ON DELETE CASCADE.
+      await db.delete(vehicles).where(eq(vehicles.prefix, racePrefix));
+      await db.delete(vehicles).where(eq(vehicles.prefix, prefix));
+      if (teamId !== undefined) await db.delete(teams).where(eq(teams.id, teamId));
+      for (const id of orgIds) await db.delete(organizations).where(eq(organizations.id, id));
+      if (actorId !== undefined) await db.delete(users).where(eq(users.id, actorId));
+    }
+  }, 35000);
+
   it("serializes concurrent team status and shift changes, auditing the committed predecessor only", async () => {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
     const [actor] = await db.insert(users).values({ openId: "r004-team-shift-" + suffix }).$returningId();
