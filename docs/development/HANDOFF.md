@@ -12,3 +12,6 @@ Central: jeffaxe81/dispatch. Mobile: jeffaxe81/axe-despacho-mobile. Branch exclu
 Pendente verificar perda de resposta após a gravação, sem reenvio automático. Regularização simulada no banco. Produção NO-GO.
 
 AXD-TEST-000007 · Mobile 6c3906a8b7735363ee5b1057cf05413a03ca9c81 · [GPS Android 34/35/36](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50529760293) PASS em emuladores com Central f47c3a9780d1. Produção NO-GO.
+
+## 2026-12-19 · AXD-20261219-2203-P10
+[Relatório de execução](runs/2026-12-19_2203_UTC_PARALLEL10.md). Correção e 10 regressões GPS locais publicadas. Não repetir ensaio Android anterior sem mudança relevante. Próximo: executar o novo R004 de perda de ACK em Chrome/MySQL 8.4 isolado e verificar `AXD_LOST_ACK_NO_REPLAY_PASS`; confirmar pin Mobile no workflow antes do ensaio. Executar Vitest/build no SHA novo, aparelho físico e regressão concorrente restante. Login institucional continua restrito ao laboratório. Preservar main/produção.
