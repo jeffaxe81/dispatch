@@ -12,7 +12,8 @@ import { isReservedIncidentEvidenceKey, storageGetSignedUrl } from "../../server
 import { registerStorageProxy } from "../../server/_core/storageProxy";
 import { COOKIE_NAME } from "../../shared/const";
 
-type Mode = "success" | "presign_503" | "put_503_after_store" | "revoke_during_put" | "deactivate_team_during_put";
+type Mode = "success" | "presign_503" | "put_503_after_store" | "revoke_during_put" | "deactivate_team_during_put"
+  | "revoke_grant_during_put" | "change_grant_scope_during_put" | "expire_grant_during_put" | "deactivate_org_during_put" | "transfer_tenant_during_put";
 const STORE_ORIGIN = "http://127.0.0.1:8765";
 const CI_KEY = "ci-synthetic-storage-only";
 
@@ -39,7 +40,7 @@ async function main() {
   // Module dependencies read the Forge URL when imported; it is a CI-only
   // localhost endpoint. No environment switches after import are supported.
   const [{ hashLocalPassword, createLocalSessionToken, verifyLocalSessionToken },
-    { revokeAllLocalAuthSessions }, { addIncidentEvidence, listEvidenceReconciliationCandidates, listEvidenceIntegrityReview }] = await Promise.all([
+    { revokeAllLocalAuthSessions, isLocalAuthSessionActive }, { addIncidentEvidence, listEvidenceReconciliationCandidates, listEvidenceIntegrityReview }] = await Promise.all([
     import("../../server/localAuth"),
     import("../../server/localAuthSessions"),
     import("../../server/db"),
@@ -55,6 +56,7 @@ async function main() {
   let organizationId: number | null = null;
   let otherOrganizationId: number | null = null;
   let scopedRoleId: number | null = null;
+  let uploadRoleId: number | null = null;
   let incidentId: number | null = null;
   let mode: Mode = "success";
   let presignRequests = 0;
@@ -104,6 +106,27 @@ async function main() {
         if (mode === "revoke_during_put") {
           if (!userId) throw new Error("Missing disposable user.");
           await revokeAllLocalAuthSessions(userId);
+        }
+        // Modify grants independently of the session registry during actual
+        // HTTP I/O. A fresh publish transaction must observe these changes.
+        if (mode === "revoke_grant_during_put") {
+          if (!uploadRoleId) throw new Error("Missing disposable upload role.");
+          await conn.execute("DELETE FROM role_permissions WHERE role_id=?", [uploadRoleId]);
+        }
+        if (mode === "change_grant_scope_during_put") {
+          await conn.execute("UPDATE user_role_assignments SET organization_id=?, team_id=? WHERE user_id=? AND role_id=?",
+            [otherOrganizationId, unrelatedTeamId, userId, uploadRoleId]);
+        }
+        if (mode === "expire_grant_during_put") {
+          await conn.execute("UPDATE user_role_assignments SET expires_at=NOW()-INTERVAL 1 MINUTE WHERE user_id=? AND role_id=?", [userId, uploadRoleId]);
+        }
+        if (mode === "deactivate_org_during_put") {
+          await conn.execute("UPDATE organizations SET active=FALSE WHERE id=?", [organizationId]);
+        }
+        if (mode === "transfer_tenant_during_put") {
+          await conn.execute("UPDATE teams SET organization_id=? WHERE id=?", [otherOrganizationId, teamId]);
+          await conn.execute("UPDATE incident_tenant_scopes SET organization_id=? WHERE incident_id=?", [otherOrganizationId, incidentId]);
+          await conn.execute("UPDATE user_role_assignments SET organization_id=? WHERE user_id=? AND role_id=?", [otherOrganizationId,userId,uploadRoleId]);
         }
         if (mode === "put_503_after_store")
           { res.writeHead(503); res.end("synthetic provider failure after object persistence"); return; }
@@ -585,6 +608,85 @@ async function main() {
     assert.ok(readPresignRequests >= 3);
     assert.ok(readObjectRequests >= 4);
     console.log("PASS: loopback HTTP presign/PUT/GET, verified evidence bytes, blocked modified/invalid/missing objects and digest mismatch, SHA-256 in evidence event and audit, denied anonymous reads, missing objects, 503 before/after PUT, concurrent team deactivation/revocation, durable cleanup and no deletion.");
+
+    // Start a fresh valid session after the previous session-revocation test.
+    // Use a managed team-scoped role, not legacy-agent fallback.
+    const freshToken = await createLocalSessionToken(userId, passwordHash);
+    const freshIdentity = await verifyLocalSessionToken(freshToken);
+    assert.ok(freshIdentity);
+    const [uploadRole] = await conn.execute<ResultSetHeader>(
+      "INSERT INTO access_roles (code, name, role_scope) VALUES (?, 'Disposable upload role', 'equipe')",
+      ["storage_upload_" + randomUUID().replaceAll("-", "")],
+    );
+    uploadRoleId = uploadRole.insertId;
+    await conn.execute("INSERT INTO user_role_assignments (user_id, role_id, organization_id, team_id, active_user_id) VALUES (?, ?, ?, ?, ?)",
+      [userId, uploadRoleId, organizationId, teamId, userId]);
+    const grantUpload = () => conn.execute(
+      "INSERT INTO role_permissions (role_id, permission_id) SELECT ?, id FROM access_permissions WHERE code='occurrences.view'",
+      [uploadRoleId],
+    );
+    const freshInput = { ...input, session: freshIdentity };
+    mode = "success";
+    const beforeDeniedReservation = await rows();
+    const beforeDeniedProvider = [presignRequests, putRequests];
+    await assert.rejects(addIncidentEvidence({ ...freshInput, fileName:"http-no-grant.pdf" }), /Permissão operacional revogada/);
+    assert.deepEqual(await rows(), beforeDeniedReservation);
+    assert.deepEqual([presignRequests, putRequests], beforeDeniedProvider);
+    assert.equal(await isLocalAuthSessionActive(freshIdentity),true);
+    await grantUpload();
+    // Even the legacy internal call cannot create inaccessible evidence
+    // without a committed incident tenant.
+    await conn.execute("DELETE FROM incident_tenant_scopes WHERE incident_id=?", [incidentId]);
+    try {
+      await assert.rejects(addIncidentEvidence({ ...freshInput, expectedTenantId:undefined, fileName:"http-no-tenant.pdf" }), /tenant autorizado/);
+      assert.deepEqual(await rows(), beforeDeniedReservation);
+      assert.deepEqual([presignRequests, putRequests], beforeDeniedProvider);
+    } finally {
+      await conn.execute("INSERT INTO incident_tenant_scopes (incident_id, organization_id) VALUES (?, ?)", [incidentId, organizationId]);
+    }
+    const managedWrite=await addIncidentEvidence({ ...freshInput, fileName:"http-managed-ok.pdf" });
+    assert.ok(managedWrite.id>0);
+    await checkNoExtraEvidence(2);
+    const countSideEffects = async () => {
+      const [eventRows]=await conn.execute<RowDataPacket[]>("SELECT COUNT(*) AS total FROM incident_events WHERE incident_id=? AND event_type='evidence_added'",[incidentId]);
+      const [auditRows]=await conn.execute<RowDataPacket[]>("SELECT COUNT(*) AS total FROM audit_logs WHERE actor_user_id=? AND resource_type='incident_evidence' AND action='create'",[userId]);
+      return [Number(eventRows[0]?.total),Number(auditRows[0]?.total)];
+    };
+    const stableSideEffects = await countSideEffects();
+    assert.deepEqual(stableSideEffects,[2,2]);
+    const rejectAfterPut = async (nextMode:Mode, fileName:string, reason:RegExp, implicitTenant=false) => {
+      mode = nextMode;
+      const beforeRows=await rows();
+      const beforeProvider=[presignRequests,putRequests];
+      await assert.rejects(addIncidentEvidence({ ...freshInput, ...(implicitTenant?{expectedTenantId:undefined}:{}), fileName }),reason);
+      const afterRows=await rows();
+      assert.equal(afterRows.length,beforeRows.length+1);
+      const record=afterRows.find(row=>String(row.storage_key).endsWith("-"+fileName));
+      assert.equal(record?.state,"cleanup_required");
+      assert.equal(record?.evidence_id,null);
+      assert.ok(objects.has(String(record?.storage_key)));
+      assert.deepEqual([presignRequests,putRequests],[beforeProvider[0]+1,beforeProvider[1]+1]);
+      assert.equal(await isLocalAuthSessionActive(freshIdentity),true,"RBAC must fail despite a valid session");
+      await checkNoExtraEvidence(2);
+      assert.deepEqual(await countSideEffects(),stableSideEffects);
+    };
+    await rejectAfterPut("revoke_grant_during_put","http-grant-revoked.pdf",/Permissão operacional revogada/);
+    await grantUpload();
+    try { await rejectAfterPut("change_grant_scope_during_put","http-grant-moved.pdf",/Escopo operacional revogado/); }
+    finally { await conn.execute("UPDATE user_role_assignments SET organization_id=?, team_id=? WHERE user_id=? AND role_id=?", [organizationId,teamId,userId,uploadRoleId]); }
+    try { await rejectAfterPut("expire_grant_during_put","http-grant-expired.pdf",/Permissão operacional revogada/); }
+    finally { await conn.execute("UPDATE user_role_assignments SET expires_at=NULL WHERE user_id=? AND role_id=?", [userId,uploadRoleId]); }
+    try { await rejectAfterPut("deactivate_org_during_put","http-org-disabled.pdf",/Organização operacional inativa/); }
+    finally { await conn.execute("UPDATE organizations SET active=TRUE WHERE id=?", [organizationId]); }
+    // All the new tenant's associations and grants are internally consistent,
+    // but a reservation made in the old tenant must not move with the team.
+    try { await rejectAfterPut("transfer_tenant_during_put","http-tenant-transferred.pdf",/tenant autorizado/,true); }
+    finally {
+      await conn.execute("UPDATE teams SET organization_id=? WHERE id=?", [organizationId,teamId]);
+      await conn.execute("UPDATE incident_tenant_scopes SET organization_id=? WHERE incident_id=?", [organizationId,incidentId]);
+      await conn.execute("UPDATE user_role_assignments SET organization_id=? WHERE user_id=? AND role_id=?", [organizationId,userId,uploadRoleId]);
+    }
+    console.log("PASS: evidence upload revalidates managed grant, team scope, expiration, active organization and original tenant before reservation and publication; denied uploads retain only reconciliation state, no evidence/event/audit.");
   } finally {
     if (proxyServer) await new Promise<void>(resolve => proxyServer!.close(() => resolve()));
     if (serverStarted) await new Promise<void>(resolve => server.close(() => resolve()));
@@ -597,6 +699,7 @@ async function main() {
     if (teamId) await conn.execute("DELETE FROM teams WHERE id = ?", [teamId]).catch(() => {});
     if (userId) await conn.execute("DELETE FROM local_auth_sessions WHERE user_id = ?", [userId]).catch(() => {});
     if (userId) await conn.execute("DELETE FROM users WHERE id = ?", [userId]).catch(() => {});
+    if (uploadRoleId) await conn.execute("DELETE FROM access_roles WHERE id=?", [uploadRoleId]).catch(() => {});
     if (organizationId) await conn.execute("DELETE FROM organizations WHERE id=?", [organizationId]).catch(() => {});
     if (otherOrganizationId) await conn.execute("DELETE FROM organizations WHERE id=?", [otherOrganizationId]).catch(() => {});
     await conn.end();

@@ -1369,6 +1369,7 @@ export async function addIncidentEvidence(input: {
   // A crash in between leaves a discoverable reservation, not an invisible blob.
   const checkWriteBoundary = async (
     tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+    expectedTenantId: number | undefined = input.expectedTenantId,
   ) => {
     let currentUser: typeof users.$inferSelect | undefined;
     await assertOperationalSessionAtWriteBoundary({
@@ -1387,38 +1388,40 @@ export async function addIncidentEvidence(input: {
         .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
         .limit(1).for("update"))[0],
     });
+    if (!currentUser) throw new TRPCError({code:"FORBIDDEN",message:"Acesso operacional revogado."});
+    // Keep the same actor -> session -> grants -> incident -> team ordering
+    // as other operational writes. No grant or row lock spans the remote PUT.
+    // Re-read the real permission and the QA route fence in BOTH phases.
+    const { getLockedMutationPermission } = await import("./accessControl");
+    const scope = await getLockedMutationPermission(tx, currentUser, "occurrences.view", "incidents.evidence.upload");
     const currentIncident = (await tx.select().from(incidents)
       .where(eq(incidents.id, input.incidentId)).limit(1).for("update"))[0];
     if (!currentIncident) throw new Error("Ocorrência não encontrada.");
-    if (!currentUser) throw new Error("Acesso operacional revogado.");
-    // This check uses fresh, locked rows, not an earlier tRPC snapshot.
     if (currentUser.teamId !== input.teamId)
-      throw new Error("A equipe do agente foi alterada. Entre novamente.");
+      throw new TRPCError({code:"FORBIDDEN",message:"A equipe do agente foi alterada. Entre novamente."});
     assertCanAddIncidentEvidence(currentUser, currentIncident);
-    if (input.expectedTenantId !== undefined) {
-      const scope = (await tx.select({ organizationId: incidentTenantScopes.organizationId })
-        .from(incidentTenantScopes)
-        .where(eq(incidentTenantScopes.incidentId, input.incidentId))
-        .limit(1).for("update"))[0];
-      if (!scope || scope.organizationId !== input.expectedTenantId)
-        throw new Error("A ocorrência não pertence ao tenant autorizado.");
-    }
-    // Team availability and tenant membership may change during an external
-    // PUT. Revalidate locked rows in BOTH the reservation and publish phases.
-    const [currentTeam] = await tx.select({active:teams.active,organizationId:teams.organizationId})
-      .from(teams).where(eq(teams.id,input.teamId)).limit(1).for("update");
-    if (!currentTeam?.active ||
-        (input.expectedTenantId !== undefined && currentTeam.organizationId !== input.expectedTenantId))
-      throw new TRPCError({code:"FORBIDDEN",message:"Equipe inativa ou fora da organização autorizada."});
+    // Never accept an unscoped write (including older callers that omitted
+    // expectedTenantId): the canonical incident mapping is authoritative.
+    const [mapping] = await tx.select({ organizationId: incidentTenantScopes.organizationId })
+      .from(incidentTenantScopes).where(eq(incidentTenantScopes.incidentId, input.incidentId))
+      .limit(1).for("update");
+    if (!mapping || !Number.isSafeInteger(mapping.organizationId) || mapping.organizationId <= 0 ||
+        (expectedTenantId !== undefined && mapping.organizationId !== expectedTenantId))
+      throw new TRPCError({code:"FORBIDDEN",message:"A ocorrência não pertence ao tenant autorizado."});
+    const tenantId = mapping.organizationId;
+    const team = await assertIncidentWriteTeam(tx, input.teamId, tenantId);
+    await assertMutationTarget(tx, scope, team, tenantId, input.session);
+    return { scope, team, tenantId };
   };
 
-  await db.transaction(async tx => {
-    await checkWriteBoundary(tx);
+  const reservedTenantId = await db.transaction(async tx => {
+    const authorization = await checkWriteBoundary(tx);
     await tx.insert(incidentEvidenceUploadAttempts).values({
       attemptId, storageKey, incidentId: input.incidentId,
       actorUserId: input.actorUserId, teamId: input.teamId,
       state: "reserved",
     });
+    return authorization.tenantId;
   });
 
   try {
@@ -1426,13 +1429,17 @@ export async function addIncidentEvidence(input: {
     if (stored.key !== storageKey) throw new Error("Divergência na chave reservada do objeto.");
 
     return await db.transaction(async tx => {
-      await checkWriteBoundary(tx);
+      // Keep the original tenant even if the caller omitted an explicit
+      // selector and the incident/team ownership changes during the PUT.
+      const authorization = await checkWriteBoundary(tx, reservedTenantId);
       const [reservation] = await tx.select().from(incidentEvidenceUploadAttempts)
         .where(eq(incidentEvidenceUploadAttempts.attemptId, attemptId)).limit(1).for("update");
       if (!reservation || reservation.state !== "reserved" ||
           reservation.storageKey !== storageKey || reservation.incidentId !== input.incidentId ||
           reservation.actorUserId !== input.actorUserId || reservation.teamId !== input.teamId)
         throw new Error("Reserva de evidência inválida.");
+      // A wait on the reservation row must not extend a grant/session expiry.
+      await assertMutationTarget(tx, authorization.scope, authorization.team, authorization.tenantId, input.session);
       const [created] = await tx.insert(incidentEvidence).values({
         incidentId: input.incidentId,
         storageKey,
