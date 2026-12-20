@@ -742,7 +742,12 @@ export const appRouter = router({
         if (await hasAnyOrganization()) {
           throw new TRPCError({ code: "CONFLICT", message: "A configuração inicial já foi concluída. Use Administração → Escopos organizacionais para gerenciar empresas." });
         }
-        return createOrganization({ ...input, actorUserId: ctx.user.id });
+        try {
+          return await createOrganization({ ...input, actorUserId: ctx.user.id, initializeOnly: true }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        } catch (error) {
+          if (isDelegationConcurrencyError(error)) throw new TRPCError({ code: "CONFLICT", message: "Configuração inicial concorrente. Atualize os dados." });
+          throw error;
+        }
       }),
     roles: operationalProcedure.query(async ({ ctx }) => {
       await assertPermission(ctx.user, "roles.view");
@@ -767,25 +772,25 @@ export const appRouter = router({
       .input(z.object({ code: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(48), name: z.string().trim().min(3).max(200) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "system.configure");
-        return createOrganization({ ...input, actorUserId: ctx.user.id });
+        return createOrganization({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     createOrganizationalUnit: operationalProcedure
       .input(z.object({ organizationId: z.number().int().positive(), parentId: z.number().int().positive().nullable().optional(), type: z.enum(["organizacao", "regional", "unidade", "departamento", "grupo"]), code: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(48), name: z.string().trim().min(3).max(200) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "system.configure");
-        return createOrganizationalUnit({ ...input, actorUserId: ctx.user.id });
+        return createOrganizationalUnit({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateOrganization: operationalProcedure
       .input(z.object({ organizationId: z.number().int().positive(), code: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(48), name: z.string().trim().min(3).max(200) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "system.configure");
-        return updateOrganization({ ...input, actorUserId: ctx.user.id });
+        return updateOrganization({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateOrganizationalUnit: operationalProcedure
       .input(z.object({ unitId: z.number().int().positive(), parentId: z.number().int().positive().nullable().optional(), type: z.enum(["organizacao", "regional", "unidade", "departamento", "grupo"]), code: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(48), name: z.string().trim().min(3).max(200) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "system.configure");
-        return updateOrganizationalUnit({ ...input, actorUserId: ctx.user.id });
+        return updateOrganizationalUnit({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     users: operationalProcedure
       .input(paginationInput.extend({ search: z.string().trim().max(120).optional(), active: z.boolean().optional() }))
@@ -806,7 +811,7 @@ export const appRouter = router({
       .mutation(async ({ ctx }) => {
         await assertSuperAdministrator(ctx.user);
         await assertPermission(ctx.user, "roles.create");
-        return installHomologationProfiles({ actorUserId: ctx.user.id });
+        return installHomologationProfiles({ actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     createRole: operationalProcedure
       .input(z.object({ code: z.string().trim().regex(/^[a-z0-9_]+$/).min(3).max(80), name: z.string().trim().min(3).max(160), description: z.string().trim().max(1000).optional(), defaultScope: accessScopeEnum, permissionIds: z.array(z.number().int().positive()).max(100) }))
@@ -932,13 +937,13 @@ export const appRouter = router({
       .input(z.object({ centerLatitude: z.number().min(-90).max(90), centerLongitude: z.number().min(-180).max(180), defaultZoom: z.number().int().min(8).max(20), mapType: z.enum(["roadmap", "satellite", "terrain", "hybrid"]), trafficEnabled: z.boolean(), autoFitEnabled: z.boolean(), fallbackMode: z.enum(["automatic", "openstreetmap", "google_only"]) }))
       .mutation(async ({ ctx, input }) => {
         await assertSuperAdministrator(ctx.user);
-        return updateGeneralMapSettings({ ...input, actorUserId: ctx.user.id });
+        return updateGeneralMapSettings({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     resetOperationalData: operationalProcedure
       .input(z.object({ scope: z.enum(["operational", "total"]), confirmation: z.string().trim().max(80), reason: z.string().trim().min(10).max(1000) }))
       .mutation(async ({ ctx, input }) => {
         await assertSuperAdministrator(ctx.user);
-        return resetSolutionOperationalData({ ...input, actorUserId: ctx.user.id });
+        return resetSolutionOperationalData({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
   }),
 });

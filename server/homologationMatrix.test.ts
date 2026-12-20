@@ -161,13 +161,14 @@ describe("matriz controlada de homologação", () => {
   });
 
   it("protege configurações globais por Super Administrador e preserva a auditoria no escritor", async () => {
-    const caller = appRouter.createCaller(context());
+    const fixture = await signedFixture();
+    const caller = appRouter.createCaller(context(true, fixture.cookie));
 
     await caller.settings.generalMap();
     await caller.settings.updateGeneralMap({ centerLatitude: -27.0976, centerLongitude: -48.9104, defaultZoom: 13, mapType: "roadmap", trafficEnabled: true, autoFitEnabled: true, fallbackMode: "automatic" });
 
     expect(mocks.assertSuperAdministrator).toHaveBeenCalledTimes(2);
-    expect(mocks.updateGeneralMapSettings).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, fallbackMode: "automatic" }));
+    expect(mocks.updateGeneralMapSettings).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, fallbackMode: "automatic" }), expect.objectContaining({ session: expect.objectContaining(fixture.identity) }));
   });
 
   it("exige a permissão de ocorrência para confirmar uma prévia externa", async () => {

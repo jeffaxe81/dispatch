@@ -12,7 +12,7 @@ import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { and, eq } from "drizzle-orm";
-import { accessPermissions, accessRoles, auditLogs, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
+import { accessPermissions, accessRoles, auditLogs, generalSettings, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
@@ -21,7 +21,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant } from "./tenantOperational";
-import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
+import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -1730,6 +1730,111 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     }
     return { organization, otherOrganization, team, role, permission, actors };
   }
+
+  it("enforces organization configuration scope, valid hierarchy and global settings authorization", async () => {
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const adminSnapshot = { role: "admin", operationalRole: "administrador", teamId: null } as const;
+    const ordinarySnapshot = { role: "user", operationalRole: "operador", teamId: null } as const;
+    const [admin] = await db.insert(users).values({ openId: "org-admin-" + suffix, passwordHash: syntheticHash, ...adminSnapshot }).$returningId();
+    const [scoped] = await db.insert(users).values({ openId: "org-scoped-" + suffix, passwordHash: syntheticHash, ...ordinarySnapshot }).$returningId();
+    const adminSession = identity(admin.id), scopedSession = identity(scoped.id);
+    await registerLocalAuthSession(adminSession, syntheticHash);
+    await registerLocalAuthSession(scopedSession, syntheticHash);
+    const adminAuth = { session: adminSession, expectedActor: adminSnapshot };
+    const scopedAuth = { session: scopedSession, expectedActor: ordinarySnapshot };
+    const a = await createOrganization({ code: "oc_a_" + suffix, name: "Synthetic organization A", actorUserId: admin.id }, adminAuth);
+    const b = await createOrganization({ code: "oc_b_" + suffix, name: "Synthetic organization B", actorUserId: admin.id }, adminAuth);
+    const [role] = await db.insert(accessRoles).values({ code: "oc_role_" + suffix, name: "Synthetic scoped configuration", defaultScope: "organizacao" }).$returningId();
+    const [existing] = await db.select({ id: accessPermissions.id }).from(accessPermissions).where(eq(accessPermissions.code, "system.configure")).limit(1);
+    const permission = existing ?? (await db.insert(accessPermissions).values({ code: "system.configure", resource: "system", action: "configure" }).$returningId())[0];
+    await db.insert(rolePermissions).values({ roleId: role.id, permissionId: permission.id });
+    await db.insert(userRoleAssignments).values({ userId: scoped.id, roleId: role.id, organizationId: a.id, activeUserId: scoped.id });
+    const unit = { type: "unidade" as const, code: "oc_unit_" + suffix, name: "Synthetic unit" };
+    const parent = await createOrganizationalUnit({ ...unit, organizationId: a.id, actorUserId: scoped.id }, scopedAuth);
+    const foreign = await createOrganizationalUnit({ ...unit, organizationId: b.id, actorUserId: admin.id }, adminAuth);
+    const child = await createOrganizationalUnit({ ...unit, code: "oc_child_" + suffix, organizationId: a.id, parentId: parent.id, actorUserId: scoped.id }, scopedAuth);
+    await updateOrganization({ organizationId: a.id, code: "oc_a_" + suffix, name: "Synthetic renamed A", actorUserId: scoped.id }, scopedAuth);
+    // The uniqueness key is per company. This code exists in B but not A.
+    await updateOrganizationalUnit({ ...unit, unitId: foreign.id, code: "oc_shared_" + suffix, actorUserId: admin.id }, adminAuth);
+    await updateOrganizationalUnit({ ...unit, unitId: child.id, code: "oc_shared_" + suffix, parentId: parent.id, actorUserId: scoped.id }, scopedAuth);
+    const beforeUnits = await db.select().from(organizationalUnits).where(eq(organizationalUnits.organizationId, a.id));
+    const auditCount = async (id: number) => (await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, id))).length;
+    const auditBefore = await auditCount(scoped.id);
+    const deniedUnit = { ...unit, code: "oc_denied_" + suffix, actorUserId: scoped.id };
+    await expect(createOrganization({ code: "oc_denied_" + suffix, name: "Denied global creation", actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(createOrganization({ code: "oc_init_" + suffix, name: "Denied repeat bootstrap", actorUserId: admin.id, initializeOnly: true }, adminAuth)).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(updateOrganization({ organizationId: b.id, code: "oc_b_" + suffix, name: "Denied rename", actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(createOrganizationalUnit({ ...deniedUnit, organizationId: b.id }, scopedAuth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(createOrganizationalUnit({ ...deniedUnit, organizationId: a.id, parentId: foreign.id }, scopedAuth)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(createOrganizationalUnit({ ...deniedUnit, organizationId: a.id, parentId: 2147483647 }, scopedAuth)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(updateOrganizationalUnit({ ...unit, unitId: parent.id, parentId: child.id, actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(updateOrganizationalUnit({ ...unit, unitId: parent.id, parentId: foreign.id, actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    const map = { centerLatitude: -27.0976, centerLongitude: -48.9104, defaultZoom: 13, mapType: "roadmap" as const, trafficEnabled: true, autoFitEnabled: true, fallbackMode: "automatic" as const };
+    await updateGeneralMapSettings({ ...map, actorUserId: admin.id }, adminAuth);
+    const beforeMap = await db.select().from(generalSettings).where(eq(generalSettings.id, 1));
+    await expect(updateGeneralMapSettings({ ...map, trafficEnabled: false, actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    // Destructive operation is never executed here: denied before deletion.
+    await expect(resetSolutionOperationalData({ scope: "operational", confirmation: SOLUTION_RESET_CONFIRMATIONS.operational, reason: "Synthetic denied reset regression", actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(await db.select().from(organizationalUnits).where(eq(organizationalUnits.organizationId, a.id))).toEqual(beforeUnits);
+    expect(await db.select().from(generalSettings).where(eq(generalSettings.id, 1))).toEqual(beforeMap);
+    expect(await auditCount(scoped.id)).toBe(auditBefore);
+    await db.update(localAuthSessions).set({ revokedAt: new Date() }).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(adminSession.jti)));
+    await expect(updateGeneralMapSettings({ ...map, trafficEnabled: false, actorUserId: admin.id }, adminAuth)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(resetSolutionOperationalData({ scope: "operational", confirmation: SOLUTION_RESET_CONFIRMATIONS.operational, reason: "Synthetic revoked session reset regression", actorUserId: admin.id }, adminAuth)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(await db.select().from(generalSettings).where(eq(generalSettings.id, 1))).toEqual(beforeMap);
+  }, 35000);
+
+  it("serializes concurrent same-organization reparenting and rejects the resulting cycle", async () => {
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const expectedActor = { role: "admin", operationalRole: "administrador", teamId: null } as const;
+    const actors = [];
+    for (const label of ["a", "b"]) {
+      const [actor] = await db.insert(users).values({ openId: "hierarchy-" + label + "-" + suffix, passwordHash: syntheticHash, ...expectedActor }).$returningId();
+      const session = identity(actor.id);
+      await registerLocalAuthSession(session, syntheticHash);
+      actors.push({ actorUserId: actor.id, authorization: { expectedActor, session } });
+    }
+    const [firstActor, secondActor] = actors;
+    const organization = await createOrganization({ code: "hier_" + suffix, name: "Synthetic hierarchy", actorUserId: firstActor.actorUserId }, firstActor.authorization);
+    const firstInput = { type: "unidade" as const, code: "hier_a_" + suffix, name: "Synthetic A", actorUserId: firstActor.actorUserId };
+    const secondInput = { type: "unidade" as const, code: "hier_b_" + suffix, name: "Synthetic B", actorUserId: secondActor.actorUserId };
+    const a = await createOrganizationalUnit({ ...firstInput, organizationId: organization.id }, firstActor.authorization);
+    const b = await createOrganizationalUnit({ ...secondInput, organizationId: organization.id }, secondActor.authorization);
+    const clients: Connection[] = [];
+    let gate: ReturnType<typeof pauseAtUserLock> | undefined;
+    let first: Promise<PromiseSettledResult<unknown>[]> | undefined, second: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    const isOrganizationLock = (query: string) => query.toLowerCase().includes("from `organizations`") && query.toLowerCase().includes("for update");
+    try {
+      for (let i = 0; i < 2; i++) {
+        const client = await createConnection(settings());
+        clients.push(client);
+        await client.query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+        await client.query("SET SESSION innodb_lock_wait_timeout = 12");
+      }
+      const [rows] = await clients[1].query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      gate = pauseAtUserLock(clients[0], isOrganizationLock);
+      setDbForTesting(gate.database);
+      first = Promise.allSettled([updateOrganizationalUnit({ ...firstInput, unitId: a.id, parentId: b.id }, firstActor.authorization)]);
+      await deadline(gate.locked.promise, "organization hierarchy lock");
+      setDbForTesting(drizzle({ client: clients[1] }));
+      second = Promise.allSettled([updateOrganizationalUnit({ ...secondInput, unitId: b.id, parentId: a.id }, secondActor.authorization)]);
+      await observeWaitingUserLock(Number(rows[0].id), isOrganizationLock);
+      gate.release.resolve();
+      expect((await first)[0].status).toBe("fulfilled");
+      const [result] = await second;
+      expect(result.status).toBe("rejected");
+      if (result.status === "rejected") expect(result.reason).toMatchObject({ code: "BAD_REQUEST" });
+    } finally {
+      gate?.release.resolve();
+      await first; await second;
+      setDbForTesting(db);
+      for (const client of clients) await client.end();
+    }
+    expect((await db.select().from(organizationalUnits).where(eq(organizationalUnits.id, a.id)))[0].parentId).toBe(b.id);
+    expect((await db.select().from(organizationalUnits).where(eq(organizationalUnits.id, b.id)))[0].parentId).toBeNull();
+    const audits = await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType, "organizational_unit"), eq(auditLogs.action, "update"), eq(auditLogs.actorUserId, secondActor.actorUserId)));
+    expect(audits).toHaveLength(0);
+  }, 35000);
 
   it("requires current global administration for account privilege, credential and legacy role mutations", async () => {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 12);

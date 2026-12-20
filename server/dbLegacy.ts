@@ -676,13 +676,14 @@ export async function getSolutionResetPreview(input: { scope: SolutionResetScope
   };
 }
 
-export async function resetSolutionOperationalData(input: { actorUserId: number; reason: string; confirmation: string; scope: SolutionResetScope }) {
+export async function resetSolutionOperationalData(input: { actorUserId: number; reason: string; confirmation: string; scope: SolutionResetScope }, authorization?: GlobalUserAdministrationAuthorization) {
   if (!isSolutionResetConfirmationValid(input.scope, input.confirmation)) throw new Error(`Confirmação inválida. Digite exatamente \"${SOLUTION_RESET_CONFIRMATIONS[input.scope]}\".`);
   const db = await requireDb();
   const reason = input.reason.trim();
   if (reason.length < 10) throw new Error("Informe um motivo com pelo menos 10 caracteres.");
 
   return db.transaction(async tx => {
+    const check = authorization && await lockGlobalUserAdministration(tx, input.actorUserId, authorization, []);
     const totalScope = input.scope === "total";
     const [occurrences, assignments, evidenceReferences, occurrenceEvents, teamLocationsCount, workflowsCount, workflowVersionsCount, workflowExecutionsCount, workflowExecutionStepsCount, integrationConnectionsCount, integrationCredentialsCount, integrationWebhooksCount, integrationLogsCount, importedOpenapiSpecs, importedOpenapiOperations, usersCount, userProfilesCount, userRoleAssignmentsCount, teamsCount, vehiclesCount] = await Promise.all([
       tx.select({ total: count() }).from(incidents),
@@ -735,6 +736,7 @@ export async function resetSolutionOperationalData(input: { actorUserId: number;
       preserved: totalScope ? ["sessão e perfil do Super Administrador que executa a ação", "catálogo de papéis e permissões", "estrutura organizacional", "configurações gerais", "catálogo interno de eventos", "log de operações"] : ["usuários e perfis", "papéis, permissões e escopos", "equipes e viaturas cadastradas", "configurações gerais", "catálogo interno de eventos", "log de operações"],
       evidenceStorageNote: "As referências de evidências são removidas; os objetos de armazenamento tornam-se inacessíveis após a remoção das chaves do banco.",
     };
+    if (check) await check();
     await tx.delete(integrationLogs);
     await tx.delete(integrationWebhooks);
     await tx.delete(integrationOpenapiSpecs);
@@ -2084,6 +2086,9 @@ async function lockGlobalUserAdministration(
   const scopes: LockedMutationPermissionScope[] = [];
   for (const permission of permissions) scopes.push(await getLockedMutationPermission(tx, liveActor, permission));
   const check = async () => {
+    // Global settings require super-administrator authority without a
+    // separate permission code; even then recheck JWT expiry after waits.
+    await assertMutationTarget(tx, undefined, undefined, undefined, session);
     for (const scope of scopes) await assertMutationTarget(tx, scope, undefined, undefined, session);
     checkAdmin();
   };
@@ -2456,7 +2461,7 @@ export async function listFutureGeneralSettingEntries() {
   return db.select().from(generalSettingEntries).where(eq(generalSettingEntries.active, true)).orderBy(generalSettingEntries.section, generalSettingEntries.settingKey);
 }
 
-export async function updateGeneralMapSettings(input: OperationalMapSettings & { actorUserId: number }) {
+export async function updateGeneralMapSettings(input: OperationalMapSettings & { actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   const settings: OperationalMapSettings = {
     centerLatitude: input.centerLatitude,
@@ -2468,7 +2473,9 @@ export async function updateGeneralMapSettings(input: OperationalMapSettings & {
     fallbackMode: input.fallbackMode,
   };
   return db.transaction(async tx => {
-    const before = (await tx.select().from(generalSettings).where(eq(generalSettings.id, 1)).limit(1))[0];
+    const check = await lockGlobalUserAdministration(tx, input.actorUserId, authorization, []);
+    const before = (await tx.select().from(generalSettings).where(eq(generalSettings.id, 1)).limit(1).for("update"))[0];
+    await check();
     const values = { mapCenterLatitude: String(settings.centerLatitude), mapCenterLongitude: String(settings.centerLongitude), mapDefaultZoom: settings.defaultZoom, mapType: settings.mapType, mapTrafficEnabled: settings.trafficEnabled, mapAutoFitEnabled: settings.autoFitEnabled, mapFallbackMode: settings.fallbackMode };
     if (before) await tx.update(generalSettings).set(values).where(eq(generalSettings.id, 1));
     else await tx.insert(generalSettings).values({ id: 1, ...values });
@@ -2489,65 +2496,129 @@ export function requiresTeamForOperationalRole(role: OperationalRole) {
   return role === "agente";
 }
 
-export async function createOrganization(input: { code: string; name: string; actorUserId: number }) {
+/** system.configure may be granted at organization scope. Require a
+ * current organization-wide grant for hierarchy writes, and a global grant
+ * for creating a new organization, rather than widening a unit/team grant. */
+async function lockOrganizationConfiguration(tx: MutationTx, actorUserId: number, authorization: GlobalUserAdministrationAuthorization) {
+  const [actor] = await tx.select({
+    id: users.id, active: users.active, openId: users.openId, role: users.role,
+    operationalRole: users.operationalRole, teamId: users.teamId,
+  }).from(users).where(eq(users.id, actorUserId)).limit(1).for("update");
+  const { session, expectedActor } = authorization;
+  await assertOperationalSessionAtWriteBoundary({
+    identity: session, actorUserId, lockUser: async () => actor,
+    lockSession: async () => (await tx.select({
+      userId: localAuthSessions.userId, expiresAt: localAuthSessions.expiresAt,
+      revokedAt: localAuthSessions.revokedAt,
+    }).from(localAuthSessions).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(session.jti)))
+      .limit(1).for("update"))[0],
+  });
+  const liveActor = assertIncidentWriteActor(actor, expectedActor);
+  const { getLockedMutationPermission } = await import("./accessControl");
+  const scope = await getLockedMutationPermission(tx, liveActor, "system.configure");
+  return (organizationId?: number) => assertMutationTarget(tx, scope, undefined, organizationId, session);
+}
+
+export async function createOrganization(input: { code: string; name: string; actorUserId: number; initializeOnly?: boolean }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
+    const check = input.initializeOnly
+      ? await lockGlobalUserAdministration(tx, input.actorUserId, authorization, [])
+      : await lockOrganizationConfiguration(tx, input.actorUserId, authorization);
+    await check();
+    if (input.initializeOnly) {
+      // The bootstrap emptiness check belongs to the insertion transaction.
+      // Explicit repeatable-read plus locking range read prevents concurrent
+      // first-organization inserts; a deadlock loser aborts, never retries here.
+      const [existing] = await tx.select({ id: organizations.id }).from(organizations)
+        .orderBy(organizations.id).limit(1).for("update");
+      if (existing) throw new TRPCError({ code: "CONFLICT", message: "A configuração inicial já foi concluída." });
+    }
+    await check();
     const [created] = await tx.insert(organizations).values({ code: input.code, name: input.name }).$returningId();
     await tx.insert(auditLogs).values({ resourceType: "organization", resourceId: created.id, action: "create", actorUserId: input.actorUserId, beforeData: null, afterData: { code: input.code, name: input.name } });
     return created;
-  });
+  }, { isolationLevel: "repeatable read" });
 }
 
-export async function createOrganizationalUnit(input: { organizationId: number; parentId?: number | null; type: typeof organizationalUnits.$inferInsert.type; code: string; name: string; actorUserId: number }) {
+/** Serialize all hierarchy changes for one organization before reading
+ * descendant/parent rows. Different organizations retain independent locks. */
+async function lockOrganizationHierarchy(tx: MutationTx, organizationId: number) {
+  const [organization] = await tx.select({ active: organizations.active }).from(organizations)
+    .where(eq(organizations.id, organizationId)).limit(1).for("update");
+  if (!organization?.active) throw new TRPCError({ code: "FORBIDDEN", message: "Organização operacional inativa ou indisponível." });
+  return tx.select().from(organizationalUnits).where(eq(organizationalUnits.organizationId, organizationId))
+    .orderBy(organizationalUnits.id).for("update");
+}
+
+export async function createOrganizationalUnit(input: { organizationId: number; parentId?: number | null; type: typeof organizationalUnits.$inferInsert.type; code: string; name: string; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
+    const check = await lockOrganizationConfiguration(tx, input.actorUserId, authorization);
+    const units = await lockOrganizationHierarchy(tx, input.organizationId);
+    await check(input.organizationId);
+    const parentIssue = getOrganizationalUnitParentIssue({ unitId: 0, organizationId: input.organizationId, parentId: input.parentId, units });
+    if (parentIssue) throw new TRPCError({ code: "BAD_REQUEST", message: parentIssue });
     const [created] = await tx.insert(organizationalUnits).values({ organizationId: input.organizationId, parentId: input.parentId ?? null, type: input.type, code: input.code, name: input.name }).$returningId();
     await tx.insert(auditLogs).values({ resourceType: "organizational_unit", resourceId: created.id, action: "create", actorUserId: input.actorUserId, beforeData: null, afterData: { organizationId: input.organizationId, parentId: input.parentId ?? null, type: input.type, code: input.code, name: input.name } });
     return created;
   });
 }
 
-type OrganizationalUnitHierarchy = Pick<typeof organizationalUnits.$inferSelect, "id" | "organizationId" | "parentId">;
+type OrganizationalUnitHierarchy = Pick<typeof organizationalUnits.$inferSelect, "id" | "organizationId" | "parentId"> & { active?: boolean };
 
 export function getOrganizationalUnitParentIssue(input: { unitId: number; organizationId: number; parentId?: number | null; units: OrganizationalUnitHierarchy[] }) {
   if (input.parentId === null || input.parentId === undefined) return null;
   if (input.parentId === input.unitId) return "Uma unidade não pode ser pai de si mesma.";
   const unitsById = new Map(input.units.map(unit => [unit.id, unit]));
   const visited = new Set<number>();
-  let current = unitsById.get(input.parentId);
-  while (current) {
-    if (current.organizationId !== input.organizationId) return "A unidade-pai deve pertencer à mesma organização.";
+  let currentId: number | null = input.parentId;
+  while (currentId !== null) {
+    const current = unitsById.get(currentId);
+    if (!current || current.organizationId !== input.organizationId) return "A unidade-pai deve existir e pertencer à mesma organização.";
+    if (current.active === false) return "A unidade-pai e seus ancestrais devem estar ativos.";
     if (current.id === input.unitId) return "A unidade-pai não pode ser uma unidade filha desta hierarquia.";
     if (visited.has(current.id)) return "A hierarquia atual contém um ciclo e precisa ser corrigida antes da edição.";
     visited.add(current.id);
-    current = current.parentId ? unitsById.get(current.parentId) : undefined;
+    currentId = current.parentId;
   }
   return null;
 }
 
-export async function updateOrganization(input: { organizationId: number; code: string; name: string; actorUserId: number }) {
+export async function updateOrganization(input: { organizationId: number; code: string; name: string; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const before = (await tx.select().from(organizations).where(eq(organizations.id, input.organizationId)).limit(1))[0];
+    const check = await lockOrganizationConfiguration(tx, input.actorUserId, authorization);
+    const before = (await tx.select().from(organizations).where(eq(organizations.id, input.organizationId)).limit(1).for("update"))[0];
     if (!before) throw new Error("Organização não encontrada.");
+    await check(input.organizationId);
     const duplicate = (await tx.select({ id: organizations.id }).from(organizations).where(eq(organizations.code, input.code)).limit(1))[0];
     if (duplicate && duplicate.id !== input.organizationId) throw new Error("Já existe uma organização com este código.");
+    await check(input.organizationId);
     await tx.update(organizations).set({ code: input.code, name: input.name }).where(eq(organizations.id, input.organizationId));
     await tx.insert(auditLogs).values({ resourceType: "organization", resourceId: input.organizationId, action: "update", actorUserId: input.actorUserId, beforeData: { code: before.code, name: before.name }, afterData: { code: input.code, name: input.name } });
     return { id: input.organizationId };
   });
 }
 
-export async function updateOrganizationalUnit(input: { unitId: number; parentId?: number | null; type: typeof organizationalUnits.$inferInsert.type; code: string; name: string; actorUserId: number }) {
+export async function updateOrganizationalUnit(input: { unitId: number; parentId?: number | null; type: typeof organizationalUnits.$inferInsert.type; code: string; name: string; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const before = (await tx.select().from(organizationalUnits).where(eq(organizationalUnits.id, input.unitId)).limit(1))[0];
-    if (!before) throw new Error("Unidade organizacional não encontrada.");
-    const organizationUnits = await tx.select({ id: organizationalUnits.id, organizationId: organizationalUnits.organizationId, parentId: organizationalUnits.parentId }).from(organizationalUnits).where(eq(organizationalUnits.organizationId, before.organizationId));
-    const parentIssue = getOrganizationalUnitParentIssue({ unitId: before.id, organizationId: before.organizationId, parentId: input.parentId, units: organizationUnits });
-    if (parentIssue) throw new Error(parentIssue);
-    const duplicate = (await tx.select({ id: organizationalUnits.id }).from(organizationalUnits).where(eq(organizationalUnits.code, input.code)).limit(1))[0];
-    if (duplicate && duplicate.id !== input.unitId) throw new Error("Já existe uma unidade organizacional com este código.");
+    const check = await lockOrganizationConfiguration(tx, input.actorUserId, authorization);
+    // A nonlocking lookup only identifies the organization lock; all actual
+    // hierarchy decisions use the current rows read after that lock.
+    const [hint] = await tx.select({ organizationId: organizationalUnits.organizationId }).from(organizationalUnits)
+      .where(eq(organizationalUnits.id, input.unitId)).limit(1);
+    if (!hint) throw new Error("Unidade organizacional não encontrada.");
+    const units = await lockOrganizationHierarchy(tx, hint.organizationId);
+    const before = units.find(unit => unit.id === input.unitId);
+    if (!before) throw new TRPCError({ code: "CONFLICT", message: "Vínculo da unidade organizacional alterado." });
+    await check(before.organizationId);
+    const parentIssue = getOrganizationalUnitParentIssue({ unitId: before.id, organizationId: before.organizationId, parentId: input.parentId, units });
+    if (parentIssue) throw new TRPCError({ code: "BAD_REQUEST", message: parentIssue });
+    // The schema enforces uniqueness per organization, not globally.
+    if (units.some(unit => unit.id !== input.unitId && unit.code === input.code))
+      throw new Error("Já existe uma unidade organizacional com este código nesta organização.");
     await tx.update(organizationalUnits).set({ parentId: input.parentId ?? null, type: input.type, code: input.code, name: input.name }).where(eq(organizationalUnits.id, input.unitId));
     await tx.insert(auditLogs).values({ resourceType: "organizational_unit", resourceId: input.unitId, action: "update", actorUserId: input.actorUserId, beforeData: { parentId: before.parentId, type: before.type, code: before.code, name: before.name }, afterData: { parentId: input.parentId ?? null, type: input.type, code: input.code, name: input.name } });
     return { id: input.unitId };
@@ -2642,10 +2713,11 @@ export async function setUserLocalCredentials(input: { userId: number; username:
  * Creates neither credentials nor user assignments. The DB transaction is
  * atomic and idempotent for an unchanged protected catalogue.
  */
-export async function installHomologationProfiles(input: { actorUserId: number }) {
+export async function installHomologationProfiles(input: { actorUserId: number }, authorization?: GlobalUserAdministrationAuthorization) {
   if (!currentHomologationRuntimeEnabled()) throw new Error("Perfis de homologação disponíveis apenas no ambiente isolado autorizado.");
   const db = await requireDb();
   return db.transaction(async tx => {
+    const check = authorization && await lockGlobalUserAdministration(tx, input.actorUserId, authorization, ["roles.create"]);
     const requiredCodes = [...new Set(HOMOLOGATION_PROFILES.flatMap(profile => [...profile.permissionCodes]))];
     const permissions = await tx.select({ id: accessPermissions.id, code: accessPermissions.code })
       .from(accessPermissions).where(and(inArray(accessPermissions.code, requiredCodes), eq(accessPermissions.active, true)));
@@ -2671,6 +2743,7 @@ export async function installHomologationProfiles(input: { actorUserId: number }
         existing.push(profile.code);
         continue;
       }
+      if (check) await check();
       const [saved] = await tx.insert(accessRoles).values({
         code: profile.code, name: profile.name, description: profile.description,
         defaultScope: profile.defaultScope, isSystem: true, active: true,

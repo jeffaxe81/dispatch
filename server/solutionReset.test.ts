@@ -1,4 +1,7 @@
 import { TRPCError } from "@trpc/server";
+import { SignJWT } from "jose";
+import { randomBytes } from "node:crypto";
+import { COOKIE_NAME } from "../shared/const";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { TrpcContext } from "./_core/context";
 
@@ -23,7 +26,7 @@ vi.mock("./db", async importOriginal => ({
 import { isSolutionResetConfirmationValid, SOLUTION_RESET_CONFIRMATIONS } from "./db";
 import { appRouter } from "./routers";
 
-function context(): TrpcContext {
+function context(cookie?: string): TrpcContext {
   return {
     user: {
       id: 45,
@@ -39,7 +42,7 @@ function context(): TrpcContext {
       updatedAt: new Date(),
       lastSignedIn: new Date(),
     },
-    req: { headers: {}, protocol: "https" } as TrpcContext["req"],
+    req: { headers: cookie ? { cookie } : {}, protocol: "https" } as TrpcContext["req"],
     res: {} as TrpcContext["res"],
   };
 }
@@ -63,14 +66,20 @@ describe("reinicialização controlada da solução", () => {
   });
 
   it("expõe a prévia e executa a reinicialização somente sob autorização de Super Administrador", async () => {
-    const caller = appRouter.createCaller(context());
+    const key = "unit-test-only-session-secret-2026";
+    if (process.env.NODE_ENV !== "test" || process.env.JWT_SECRET !== key) throw new Error("Dedicated unit-test secret required.");
+    const now = Math.floor(Date.now() / 1000), jti = randomBytes(32).toString("hex"), exp = now + 300;
+    const jwt = await new SignJWT({ userId: 45, kind: "local" }).setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .setIssuer("axe-dispatch-local").setAudience("axe-dispatch").setJti(jti).setIssuedAt(now).setExpirationTime(exp)
+      .sign(new TextEncoder().encode(key));
+    const caller = appRouter.createCaller(context(COOKIE_NAME + "=" + jwt));
     const preview = await caller.settings.resetPreview({ scope: "operational" });
     const result = await caller.settings.resetOperationalData({ scope: "operational", confirmation: SOLUTION_RESET_CONFIRMATIONS.operational, reason: "Preparar o ambiente para novo ciclo controlado." });
 
     expect(preview.totalRecords).toBe(3);
     expect(result.auditPreserved).toBe(true);
     expect(mocks.assertSuperAdministrator).toHaveBeenCalledTimes(2);
-    expect(mocks.resetSolutionOperationalData).toHaveBeenCalledWith({ actorUserId: 45, scope: "operational", confirmation: SOLUTION_RESET_CONFIRMATIONS.operational, reason: "Preparar o ambiente para novo ciclo controlado." });
+    expect(mocks.resetSolutionOperationalData).toHaveBeenCalledWith({ actorUserId: 45, scope: "operational", confirmation: SOLUTION_RESET_CONFIRMATIONS.operational, reason: "Preparar o ambiente para novo ciclo controlado." }, expect.objectContaining({ session: { userId: 45, jti, expiresAt: new Date(exp * 1000) } }));
   });
 
   it("bloqueia prévia e reinicialização quando a validação de Super Administrador falha", async () => {
