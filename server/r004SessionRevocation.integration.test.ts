@@ -26,7 +26,7 @@ import { evidenceRecoveryReason } from "./evidenceReconciliation";
 import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
-import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant } from "./tenantOperational";
+import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant, listTeamsForTenant, listVehiclesForTenant } from "./tenantOperational";
 import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, consumeAlrtDistributedRateLimit, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
@@ -3069,5 +3069,73 @@ describe("R004 ALRT distributed capacity reservation", () => {
       await Promise.all([poolA.end(), poolB.end()]);
       await connection!.query("DELETE FROM integration_logs WHERE source = ?", [source]);
     }
+  }, 15_000);
+});
+
+// These synthetic associations model rows predating the tenant write guards.
+// A tenant read must remain safe even before historical data reconciliation.
+describe("R004 tenant-safe team and vehicle read model", () => {
+  it("keeps GPS teams and owned vehicles visible without projecting foreign or unscoped relationships", async () => {
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const [orgA, orgB] = await db.insert(organizations).values([
+      { code: "read-a-" + suffix, name: "Synthetic A" },
+      { code: "read-b-" + suffix, name: "Synthetic B" },
+    ]).$returningId();
+    const [aTeam, emptyTeam, bTeam] = await db.insert(teams).values([
+      { code: "a-" + suffix, name: "Synthetic A GPS team", agency: "CI", organizationId: orgA.id },
+      { code: "empty-" + suffix, name: "Synthetic empty team", agency: "CI", organizationId: orgA.id },
+      { code: "b-" + suffix, name: "Synthetic B team", agency: "CI", organizationId: orgB.id },
+    ]).$returningId();
+    const makeVehicle = (tag: string, teamId?: number) => ({
+      prefix: tag + "-" + suffix, licensePlate: tag + suffix, type: "CI", teamId,
+    });
+    const [owned, foreign, scopeless, foreignOnly, reverse, unassigned] = await db.insert(vehicles).values([
+      makeVehicle("a1", aTeam.id),
+      makeVehicle("b1", aTeam.id),
+      makeVehicle("u1", aTeam.id),
+      makeVehicle("b2", emptyTeam.id),
+      makeVehicle("a2", bTeam.id),
+      makeVehicle("a3"),
+    ]).$returningId();
+    await db.insert(vehicleTenantScopes).values([
+      { vehicleId: owned.id, organizationId: orgA.id },
+      { vehicleId: foreign.id, organizationId: orgB.id },
+      { vehicleId: foreignOnly.id, organizationId: orgB.id },
+      { vehicleId: reverse.id, organizationId: orgA.id },
+      { vehicleId: unassigned.id, organizationId: orgA.id },
+    ]);
+    const teamA = await listTeamsForTenant(orgA.id);
+    expect(teamA).toHaveLength(2);
+    expect(teamA.find(row => row.team.id === aTeam.id)).toMatchObject({
+      vehiclePrefix: "a1-" + suffix, vehicleType: "CI", vehicleStatus: "operacional",
+    });
+    expect(teamA.find(row => row.team.id === emptyTeam.id)).toMatchObject({
+      vehiclePrefix: null, vehicleType: null, vehicleStatus: null,
+    });
+    expect(await listTeamsForTenant(orgA.id, bTeam.id)).toEqual([]);
+    const teamB = await listTeamsForTenant(orgB.id);
+    expect(teamB).toHaveLength(1);
+    expect(teamB[0]).toMatchObject({
+      team: { id: bTeam.id }, vehiclePrefix: null, vehicleType: null, vehicleStatus: null,
+    });
+
+    const vehicleA = await listVehiclesForTenant(orgA.id);
+    expect(vehicleA.map(row => row.vehicle.id).sort((a,b)=>a-b))
+      .toEqual([owned.id, reverse.id, unassigned.id].sort((a,b)=>a-b));
+    expect(vehicleA.find(row => row.vehicle.id === owned.id)).toMatchObject({
+      vehicle: { teamId: aTeam.id }, teamCode: "a-" + suffix, teamName: "Synthetic A GPS team",
+    });
+    for (const vehicle of [reverse, unassigned]) {
+      expect(vehicleA.find(row => row.vehicle.id === vehicle.id)).toMatchObject({
+        vehicle: { teamId: null }, teamCode: null, teamName: null,
+      });
+    }
+    const vehicleB = await listVehiclesForTenant(orgB.id);
+    expect(vehicleB.map(row => row.vehicle.id).sort((a,b)=>a-b))
+      .toEqual([foreign.id, foreignOnly.id].sort((a,b)=>a-b));
+    expect(vehicleB.every(row => row.vehicle.teamId === null && row.teamCode === null && row.teamName === null)).toBe(true);
+    // Read filtering does not mutate historical links or invent scopes.
+    expect((await db.select().from(vehicles).where(eq(vehicles.id, reverse.id)))[0].teamId).toBe(bTeam.id);
+    expect(await db.select().from(vehicleTenantScopes).where(eq(vehicleTenantScopes.vehicleId, scopeless.id))).toHaveLength(0);
   }, 15_000);
 });

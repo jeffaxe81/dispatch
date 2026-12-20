@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, inArray, isNotNull, like, lt, lte, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, exists, gte, inArray, isNotNull, like, lt, lte, or, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidents, organizations, teams, users, vehicles, type User } from "../drizzle/schema";
@@ -155,8 +155,15 @@ export async function listTeamsForTenant(tenantId: number, teamId?: number) {
   const where = teamId
     ? and(eq(teams.active, true), eq(teams.organizationId, tenantId), eq(teams.id, teamId))
     : and(eq(teams.active, true), eq(teams.organizationId, tenantId));
+  // A historical vehicle/team association is not a tenant grant. Restrict
+  // the nullable join itself so teams without a visible vehicle stay visible
+  // and foreign/unscoped vehicles cannot expose metadata or multiply rows.
+  const visibleVehicle = exists(db.select({ id: vehicleTenantScopes.vehicleId })
+    .from(vehicleTenantScopes)
+    .where(and(eq(vehicleTenantScopes.vehicleId, vehicles.id), eq(vehicleTenantScopes.organizationId, tenantId))));
   return db.select({ team: teams, vehiclePrefix: vehicles.prefix, vehicleType: vehicles.type, vehicleStatus: vehicles.status })
-    .from(teams).leftJoin(vehicles, eq(vehicles.teamId, teams.id)).where(where).orderBy(teams.code);
+    .from(teams).leftJoin(vehicles, and(eq(vehicles.teamId, teams.id), visibleVehicle))
+    .where(where).orderBy(teams.code);
 }
 
 export async function createTeamForTenant(tenantId: number, input: Omit<Parameters<typeof createTeam>[0], "organizationId"> & { organizationId?: number | null }) {
@@ -168,12 +175,17 @@ export async function createTeamForTenant(tenantId: number, input: Omit<Paramete
 
 export async function listVehiclesForTenant(tenantId: number) {
   const db = await requireDb();
-  return db.select({ vehicle: vehicles, teamCode: teams.code, teamName: teams.name })
+  // Retain the owned vehicle, but hide any historical foreign team
+  // reference (including its ID) rather than exposing it through the DTO.
+  const rows = await db.select({ vehicle: vehicles, visibleTeamId: teams.id, teamCode: teams.code, teamName: teams.name })
     .from(vehicles)
     .innerJoin(vehicleTenantScopes, eq(vehicleTenantScopes.vehicleId, vehicles.id))
-    .leftJoin(teams, eq(vehicles.teamId, teams.id))
+    .leftJoin(teams, and(eq(vehicles.teamId, teams.id), eq(teams.organizationId, tenantId)))
     .where(eq(vehicleTenantScopes.organizationId, tenantId))
     .orderBy(vehicles.prefix);
+  return rows.map(({ visibleTeamId, vehicle, ...rest }) => ({
+    ...rest, vehicle: { ...vehicle, teamId: visibleTeamId ?? null },
+  }));
 }
 
 export async function createVehicleForTenant(tenantId: number, input: Omit<Parameters<typeof createVehicle>[0], "organizationId">) {
