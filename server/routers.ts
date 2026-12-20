@@ -18,7 +18,7 @@ import {
   assertOperation,
   assertOwnTeam,
 } from "./authorization";
-import { assertIntegrationApprovalAdministrator, assertPermission, assertSuperAdministrator, assertTeamScope, getEffectiveAccess, resolveAuthorizedTeamFilter } from "./accessControl";
+import { assertIntegrationApprovalAdministrator, assertGlobalPermission, assertOrganizationPermission, assertPermission, assertSuperAdministrator, assertTeamScope, getEffectiveAccess, resolveAuthorizedTeamFilter } from "./accessControl";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { AdministrativeDelegationDenied, delegationMode, isDelegationConcurrencyError } from "./administrativeDelegationMode";
 import { createLocalSessionToken, hashLocalPassword, loginWithLocalCredentials, normalizeUsername, requireOperationalSessionIdentity, revokeLocalSessionFromRequest } from "./localAuth";
@@ -75,6 +75,7 @@ import {
   importSimulatedOpenapiSpec,
   listFutureGeneralSettingEntries,
   listEvidenceReconciliationCandidates,
+  listProfilePhotoReconciliationCandidates,
   listEvidenceIntegrityReview,
   listOperationLogs,
   getDashboardData,
@@ -323,7 +324,7 @@ export const appRouter = router({
   }),
   integrations: router({
     overview: operationalProcedure.query(async ({ ctx }) => {
-      await assertPermission(ctx.user, "integrations.view");
+      await assertGlobalPermission(ctx.user, "integrations.view");
       return getSimulatedIntegrationsOverview(await getSimulatedIntegrationMetrics());
     }),
     embeddedApplications: router({
@@ -341,22 +342,24 @@ export const appRouter = router({
       return listIntegrationEventCatalog();
     }),
     ingressTestLog: operationalProcedure.input(z.object({ limit: z.number().int().min(1).max(100).default(25) })).query(async ({ ctx, input }) => {
-      await assertPermission(ctx.user, "integrations.view");
+      await assertGlobalPermission(ctx.user, "integrations.view");
       return listAlrtIngressTestLog(input.limit);
     }),
     externalReviews: router({
       list: operationalProcedure.query(async ({ ctx }) => {
-        await assertPermission(ctx.user, "integrations.view");
+        await assertGlobalPermission(ctx.user, "integrations.view");
         return listExternalIncidentReviews();
       }),
       confirm: operationalProcedure.input(z.object({ reviewId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "occurrences.create");
-        return confirmExternalIncidentReview({ ...input, actorUserId: ctx.user.id });
+        const organizationId = await requireActiveTenant(ctx.user, ctx.req);
+        await assertOrganizationPermission(ctx.user, "occurrences.create", organizationId);
+        return confirmExternalIncidentReview({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     }),
     connections: router({
       list: operationalProcedure.query(async ({ ctx }) => {
-        await assertPermission(ctx.user, "integrations.view");
+        await assertGlobalPermission(ctx.user, "integrations.view");
         return listSimulatedIntegrationConnections();
       }),
       create: operationalProcedure.input(z.object({ code: z.string().trim().min(3).max(100), name: z.string().trim().min(3).max(180), description: z.string().trim().max(5000).nullable().optional(), connectionType: z.string().trim().min(2).max(80), baseUrl: z.string().trim().max(2048).nullable().optional() })).mutation(async ({ ctx, input }) => {
@@ -369,7 +372,7 @@ export const appRouter = router({
       }),
       approveAlrtProductionReadiness: operationalProcedure.mutation(async ({ ctx }) => {
         await assertIntegrationApprovalAdministrator(ctx.user);
-        return approveAlrtProductionReadiness({ actorUserId: ctx.user.id });
+        return approveAlrtProductionReadiness({ actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       update: operationalProcedure.input(z.object({ connectionId: z.number().int().positive(), code: z.string().trim().min(3).max(100), name: z.string().trim().min(3).max(180), description: z.string().trim().max(5000).nullable().optional(), connectionType: z.string().trim().min(2).max(80), baseUrl: z.string().trim().max(2048).nullable().optional() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "integrations.manage");
@@ -384,7 +387,7 @@ export const appRouter = router({
     }),
     webhooks: router({
       list: operationalProcedure.query(async ({ ctx }) => {
-        await assertPermission(ctx.user, "webhook.manage");
+        await assertGlobalPermission(ctx.user, "webhook.manage");
         return listSimulatedIntegrationWebhooks();
       }),
       create: operationalProcedure.input(z.object({ name: z.string().trim().min(3).max(180), method: z.enum(["POST", "PUT", "PATCH"]).default("POST"), path: z.string().trim().min(2).max(255), workflowId: z.number().int().positive().nullable().optional(), allowedIps: z.array(z.string().trim().min(3).max(64)).max(30).nullable().optional() })).mutation(async ({ ctx, input }) => {
@@ -399,7 +402,7 @@ export const appRouter = router({
     }),
     credentials: router({
       list: operationalProcedure.query(async ({ ctx }) => {
-        await assertPermission(ctx.user, "credentials.manage");
+        await assertGlobalPermission(ctx.user, "credentials.manage");
         return listSimulatedIntegrationCredentials();
       }),
       create: operationalProcedure.input(z.object({ name: z.string().trim().min(3).max(180), credentialType: z.string().trim().min(2).max(80), description: z.string().trim().max(5000).nullable().optional() })).mutation(async ({ ctx, input }) => {
@@ -413,7 +416,7 @@ export const appRouter = router({
       }),
     }),
     logs: operationalProcedure.input(z.object({ workflowId: z.number().int().positive().optional(), level: z.enum(["info", "aviso", "erro"]).optional(), limit: z.number().int().min(1).max(200).optional() }).optional()).query(async ({ ctx, input }) => {
-      await assertPermission(ctx.user, "logs.view");
+      await assertGlobalPermission(ctx.user, "logs.view");
       return listSanitizedIntegrationLogs(input ?? {});
     }),
     openapi: router({
@@ -422,11 +425,11 @@ export const appRouter = router({
         return getInternalOpenapiCatalog();
       }),
       specs: operationalProcedure.query(async ({ ctx }) => {
-        await assertPermission(ctx.user, "apidocs.view");
+        await assertGlobalPermission(ctx.user, "apidocs.view");
         return listImportedOpenapiSpecs();
       }),
       spec: operationalProcedure.input(z.object({ specId: z.number().int().positive() })).query(async ({ ctx, input }) => {
-        await assertPermission(ctx.user, "apidocs.view");
+        await assertGlobalPermission(ctx.user, "apidocs.view");
         return getImportedOpenapiSpec(input.specId);
       }),
       import: operationalProcedure.input(z.object({ document: z.string().min(1).max(1_000_000), format: z.enum(["auto", "json", "yaml"]).default("auto") })).mutation(async ({ ctx, input }) => {
@@ -448,54 +451,64 @@ export const appRouter = router({
     list: operationalProcedure.query(async ({ ctx }) => {
       await assertPermission(ctx.user, "workflow.view");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
+      await assertOrganizationPermission(ctx.user, "workflow.view", organizationId);
       return listSimulatedWorkflowsForTenant(organizationId);
     }),
     get: operationalProcedure.input(z.object({ workflowId: z.number().int().positive() })).query(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.view");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
+      await assertOrganizationPermission(ctx.user, "workflow.view", organizationId);
       return getSimulatedWorkflowForTenant(input.workflowId, organizationId);
     }),
     create: operationalProcedure.input(z.object({ name: z.string().trim().min(3).max(180), description: z.string().trim().max(5000).nullable().optional() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.create");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      return createSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id });
+      await assertOrganizationPermission(ctx.user, "workflow.create", organizationId);
+      return createSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
     }),
     update: operationalProcedure.input(z.object({ workflowId: z.number().int().positive(), name: z.string().trim().min(3).max(180), description: z.string().trim().max(5000).nullable().optional(), definition: z.unknown().optional(), changeSummary: z.string().trim().max(500).nullable().optional() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.edit");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      return updateSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id });
+      await assertOrganizationPermission(ctx.user, "workflow.edit", organizationId);
+      return updateSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
     }),
     setActive: operationalProcedure.input(z.object({ workflowId: z.number().int().positive(), active: z.boolean() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.activate");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      await setSimulatedWorkflowActive({ ...input, organizationId, actorUserId: ctx.user.id });
+      await assertOrganizationPermission(ctx.user, "workflow.activate", organizationId);
+      await setSimulatedWorkflowActive({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       return { success: true };
     }),
     delete: operationalProcedure.input(z.object({ workflowId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.delete");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      await deleteSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id });
+      await assertOrganizationPermission(ctx.user, "workflow.delete", organizationId);
+      await deleteSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       return { success: true };
     }),
     executions: operationalProcedure.input(z.object({ workflowId: z.number().int().positive().optional(), limit: z.number().int().min(1).max(100).optional() }).optional()).query(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "logs.view");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
+      await assertOrganizationPermission(ctx.user, "logs.view", organizationId);
       return listSimulatedWorkflowExecutionsForTenant(organizationId, input ?? {});
     }),
     execution: operationalProcedure.input(z.object({ executionId: z.number().int().positive() })).query(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "logs.view");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
+      await assertOrganizationPermission(ctx.user, "logs.view", organizationId);
       return getSimulatedWorkflowExecutionForTenant(input.executionId, organizationId);
     }),
     execute: operationalProcedure.input(z.object({ workflowId: z.number().int().positive(), simulateFailure: z.boolean().optional() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.execute");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      return executeSimulatedWorkflow({ workflowId: input.workflowId, organizationId, actorUserId: ctx.user.id, inputData: input.simulateFailure ? { simulateFailure: true } : {} });
+      await assertOrganizationPermission(ctx.user, "workflow.execute", organizationId);
+      return executeSimulatedWorkflow({ workflowId: input.workflowId, organizationId, actorUserId: ctx.user.id, inputData: input.simulateFailure ? { simulateFailure: true } : {} }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
     }),
     retryExecution: operationalProcedure.input(z.object({ executionId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.execute");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      return retrySimulatedWorkflowExecution({ ...input, organizationId, actorUserId: ctx.user.id });
+      await assertOrganizationPermission(ctx.user, "workflow.execute", organizationId);
+      return retrySimulatedWorkflowExecution({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
     }),
   }),
   incidents: router({
@@ -921,6 +934,13 @@ export const appRouter = router({
       .query(async ({ ctx, input }) => {
         await assertSuperAdministrator(ctx.user);
         return listEvidenceReconciliationCandidates(input);
+      }),
+    profilePhotoRecovery: operationalProcedure
+      .input(z.object({ page: z.number().int().min(1).max(10000).default(1),
+        pageSize: z.number().int().min(1).max(100).default(25) }))
+      .query(async ({ ctx, input }) => {
+        await assertSuperAdministrator(ctx.user);
+        return listProfilePhotoReconciliationCandidates(input);
       }),
     evidenceIntegrityReview: operationalProcedure
       .input(z.object({afterId:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),

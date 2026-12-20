@@ -218,6 +218,13 @@
       "when": 1793998800000,
       "tag": "0030_gps_millisecond_precision",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "5",
+      "when": 1794002400000,
+      "tag": "0031_profile_photo_upload_reservations",
+      "breakpoints": true
     }
   ]
 }

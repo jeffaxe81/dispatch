@@ -1,5 +1,5 @@
 import { auditLogs, workflowVersions, workflows } from "../../drizzle/schema";
-import { buildWorkflowAuditLog, createInitialSimulatedWorkflowDefinition, getDb } from "../dbLegacy";
+import { buildWorkflowAuditLog, createInitialSimulatedWorkflowDefinition, getDb, lockConfigurationPermission, type GlobalUserAdministrationAuthorization } from "../dbLegacy";
 import { workflowTenantScopes } from "./workflowTenantScopeSchema";
 
 export async function createSimulatedWorkflowWithTenant(input: {
@@ -7,12 +7,14 @@ export async function createSimulatedWorkflowWithTenant(input: {
   description?: string | null;
   organizationId: number;
   actorUserId: number;
-}) {
+}, authorization: GlobalUserAdministrationAuthorization) {
   const db = await getDb();
   if (!db) throw new Error("Banco de dados indisponível.");
 
   const definition = createInitialSimulatedWorkflowDefinition();
   return db.transaction(async tx => {
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "workflow.create");
+    await check(input.organizationId);
     const [created] = await tx.insert(workflows).values({
       name: input.name.trim(),
       description: input.description?.trim() || null,

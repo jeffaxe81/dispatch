@@ -302,6 +302,23 @@ export async function getPermissionScope(user: CurrentUser, permission: Permissi
   return { usesDynamicRoles, grants };
 }
 
+/** Global catalog rows have no tenant ownership; a scoped grant must not
+ * become a global read just because its permission code matches. */
+export async function assertGlobalPermission(user: CurrentUser, permission: PermissionCode) {
+  const { usesDynamicRoles, grants } = await getPermissionScope(user, permission);
+  if (usesDynamicRoles && !grants.some(isCanonicalGlobalScope))
+    throw new TRPCError({ code: "FORBIDDEN", message: "A consulta exige permissão de escopo global." });
+}
+
+/** A team/unit grant cannot authorize reading an organization-wide workflow. */
+export async function assertOrganizationPermission(user: CurrentUser, permission: PermissionCode, organizationId: number) {
+  const { usesDynamicRoles, grants } = await getPermissionScope(user, permission);
+  if (usesDynamicRoles && !grants.some(grant => isCanonicalGlobalScope(grant) ||
+    (grant.defaultScope === "organizacao" && grant.organizationId === organizationId &&
+      grant.organizationalUnitId === null && grant.teamId === null)))
+    throw new TRPCError({ code: "FORBIDDEN", message: "Permissão sem escopo integral da organização." });
+}
+
 export async function assertTeamScope(user: CurrentUser, teamId: number, permission: PermissionCode, activeOrganizationId?: number | null) {
   const { usesDynamicRoles, grants } = await getPermissionScope(user, permission);
   if (!usesDynamicRoles && activeOrganizationId === undefined) {
@@ -360,6 +377,35 @@ export async function assertSuperAdministrator(user: CurrentUser) {
   throw new TRPCError({ code: "FORBIDDEN", message: "Configurações gerais disponíveis somente para o perfil Super Administrador." });
 }
 
+/** The ALRT catalog entry is global, not scoped to a tenant. Keep the
+ * existing legacy administrator path only when no managed grants apply. */
+function canApproveGlobalIntegration(user: CurrentUser, assignments: AccessAssignment[], hasAssignmentHistory: boolean, hasHistoricQaRole: boolean) {
+  if (!user.active || hasHistoricQaRole ||
+      managedProfileUnavailable({ role: user.role, openId: user.openId, ownerOpenId: ENV.ownerOpenId,
+        hasAssignmentHistory, validAssignmentCount: assignments.length })) return false;
+  const globals = assignments.filter(isCanonicalGlobalScope);
+  if (assignments.length === 0) return user.operationalRole === "administrador";
+  return globals.some(a => a.roleCode === "administrador") ||
+    (user.operationalRole === "administrador" && globals.length > 0);
+}
+
+export async function lockGlobalIntegrationApproval(tx: PermissionTransaction, user: CurrentUser) {
+  const grants = await tx.select({ roleCode: accessRoles.code, defaultScope: accessRoles.defaultScope,
+    organizationId: userRoleAssignments.organizationId, organizationalUnitId: userRoleAssignments.organizationalUnitId,
+    teamId: userRoleAssignments.teamId, active: userRoleAssignments.active, roleActive: accessRoles.active,
+    expiresAt: userRoleAssignments.expiresAt }).from(userRoleAssignments)
+    .innerJoin(accessRoles, eq(userRoleAssignments.roleId, accessRoles.id))
+    .where(eq(userRoleAssignments.userId, user.id)).for("share");
+  const check = () => {
+    const now = Date.now();
+    if (!canApproveGlobalIntegration(user, grants.filter(g => g.active && g.roleActive && isCurrentGrant(g, now)),
+        grants.length > 0, grants.some(g => isReservedHomologationCode(g.roleCode))))
+      throw new TRPCError({ code: "FORBIDDEN", message: "A pré-aprovação ALRT exige Administrador de escopo global." });
+  };
+  check();
+  return check;
+}
+
 export async function assertIntegrationApprovalAdministrator(user: CurrentUser, organizationId?: number) {
   if (!user.active) throw new TRPCError({ code: "FORBIDDEN", message: "Usuário operacional inativo." });
   const snapshot = await getAccessSnapshot(user.id);
@@ -374,7 +420,6 @@ export async function assertIntegrationApprovalAdministrator(user: CurrentUser, 
     throw new TRPCError({ code: "FORBIDDEN", message: "O Administrador não possui escopo para a organização da integração." });
   }
 
-  if (user.operationalRole === "administrador") return;
-  if (hasAdministratorAssignment(snapshot.assignments)) return;
+  if (canApproveGlobalIntegration(user, snapshot.assignments, snapshot.hasAssignmentHistory, snapshot.hasHistoricQaRole)) return;
   throw new TRPCError({ code: "FORBIDDEN", message: "A pré-aprovação de integrações produtivas é permitida somente ao perfil Administrador." });
 }

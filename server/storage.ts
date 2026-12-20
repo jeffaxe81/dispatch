@@ -61,6 +61,17 @@ export async function storagePutReservedIncidentEvidence(
   return putAtKnownKey(key, data, contentType);
 }
 
+/** Use exactly the durable key reserved by the photo writer. Never overwrite
+ * an arbitrary key; the UUID identifies one upload attempt. */
+export async function storagePutReservedProfilePhoto(
+  key: string, data: Buffer, contentType: string, signal: AbortSignal,
+): Promise<{ key: string; url: string }> {
+  const match = /^profile-photos\/\d+\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(jpg|png|webp)$/.exec(key);
+  const expected: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
+  if (!match || match[1] !== expected[contentType]) throw new Error("Invalid reserved profile photo storage key.");
+  return putAtKnownKey(key, data, contentType, signal);
+}
+
 async function putAtKnownKey(
   key: string,
   data: Buffer | Uint8Array | string,

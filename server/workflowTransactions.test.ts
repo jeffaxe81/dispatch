@@ -40,12 +40,15 @@ function createWorkflowTransactionHarness() {
     select: () => ({
       from: (table: unknown) => ({
         where: () => ({
-          limit: async () => {
+          limit: () => {
+            const read = async () => {
             if (table === workflows) return workflow ? [workflow] : [];
             if (table === workflowTenantScopes) return workflow ? [{ organizationId: 10 }] : [];
             if (table === workflowPublicationPointers) return workflow ? [{ id: workflow.id, publishedVersion: workflow.publishedVersion ?? null }] : [];
             if (table === workflowVersions) return workflow ? versions.filter(version => version.version === workflow?.currentVersion).slice(0, 1) : [];
             return [];
+            };
+            return Object.assign(read(), { for: read });
           },
         }),
       }),

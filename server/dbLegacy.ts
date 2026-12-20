@@ -43,7 +43,9 @@ import {
 import { workShiftEvents, workShiftSessions } from "../drizzle/workShiftSchema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
+import { workflowTenantScopes } from "./workflow/workflowTenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
+import { profilePhotoUploadAttempts } from "../drizzle/profilePhotoUploadSchema";
 import { EVIDENCE_RESERVATION_STALE_MINUTES, evidenceRecoveryReason, classifyEvidenceIntegrity } from "./evidenceReconciliation";
 import { assertOperationalSessionAtWriteBoundary, hashLocalSessionId, type LocalSessionIdentity } from "./localAuthSessions";
 import { requirePriorityChangeJustification } from "./priorityChangeJustification";
@@ -67,7 +69,7 @@ import {
   isReservedHomologationCode, validateHomologationRoleAssignment,
 } from "../shared/homologationProfiles";
 import { parseOpenapiDocument } from "./openapi";
-import { storageGet, storagePut, storagePutReservedIncidentEvidence } from "./storage";
+import { storageGet, storagePutReservedProfilePhoto, storagePutReservedIncidentEvidence } from "./storage";
 import { assertCanAddIncidentEvidence, assertCanEditIncident, assertCanReadIncident, assertCanTransitionIncident, assertOwnTeam } from "./authorization";
 import type {LockedMutationPermissionScope} from "./accessControl";
 import { TRPCError } from "@trpc/server";
@@ -1174,29 +1176,82 @@ export async function getOwnProfilePhoto(userId: number) {
 export async function uploadUserProfilePhoto(input: { userId: number; actorUserId: number; fileName: string; contentType: string; dataBase64: string }, authorization: GlobalUserAdministrationAuthorization) {
   const { bytes, extension } = decodeProfilePhotoBase64(input);
   const db = await requireDb();
-  const safeName = evidenceFilename(input.fileName, extension).replace(/^evidencia\./, "perfil.");
-  return db.transaction(async tx => {
-    // Authorize and lock both users BEFORE any external write. Bounded storage
-    // I/O keeps logout and privilege changes from being blocked indefinitely.
+  const attemptId = randomUUID();
+  const storageKey = `profile-photos/${input.userId}/${attemptId}.${extension}`;
+  const validate = async (tx: MutationTx) => {
     const check = await lockGlobalUserAdministration(tx, input.actorUserId, authorization, ["users.edit"], input.userId);
     const user = (await tx.select({ id: users.id }).from(users).where(eq(users.id, input.userId)).limit(1).for("update"))[0];
     if (!user) throw new TRPCError({ code: "NOT_FOUND", message: "Usuário não encontrado." });
-    const before = (await tx.select({ storageKey: userProfiles.avatarStorageKey, contentType: userProfiles.avatarContentType, updatedAt: userProfiles.avatarUpdatedAt }).from(userProfiles).where(eq(userProfiles.userId, input.userId)).limit(1).for("update"))[0];
     await check();
-    const stored = await storagePut(`profile-photos/${input.userId}/${Date.now()}-${safeName}`, bytes, input.contentType, AbortSignal.timeout(15_000));
-    await check();
-    const photoPatch = { userId: input.userId, avatarStorageKey: stored.key, avatarContentType: input.contentType, avatarUpdatedAt: new Date() };
-    await tx.insert(userProfiles).values(photoPatch).onDuplicateKeyUpdate({ set: photoPatch });
-    await tx.insert(auditLogs).values({
-      resourceType: "user",
-      resourceId: input.userId,
-      action: "profile_photo_updated",
-      actorUserId: input.actorUserId,
-      beforeData: { hasProfilePhoto: Boolean(before?.storageKey), contentType: before?.contentType ?? null, updatedAt: before?.updatedAt?.toISOString() ?? null },
-      afterData: { hasProfilePhoto: true, contentType: input.contentType, byteSize: bytes.length, storagePersisted: true, updatedAt: photoPatch.avatarUpdatedAt.toISOString() },
-    });
-    return { contentType: input.contentType, byteSize: bytes.length, updatedAt: photoPatch.avatarUpdatedAt, url: stored.url };
+    return check;
+  };
+  // A committed reservation exists before I/O, so crashes do not lose the key.
+  await db.transaction(async tx => {
+    await validate(tx);
+    await tx.insert(profilePhotoUploadAttempts).values({ attemptId, storageKey, userId: input.userId, actorUserId: input.actorUserId });
   });
+  try {
+    return await db.transaction(async tx => {
+      const check = await validate(tx);
+      const [reservation] = await tx.select().from(profilePhotoUploadAttempts)
+        .where(eq(profilePhotoUploadAttempts.attemptId, attemptId)).limit(1).for("update");
+      if (!reservation || reservation.state !== "reserved" || reservation.storageKey !== storageKey ||
+          reservation.userId !== input.userId || reservation.actorUserId !== input.actorUserId)
+        throw new Error("Reserva de foto inválida.");
+      const before = (await tx.select({ storageKey: userProfiles.avatarStorageKey, contentType: userProfiles.avatarContentType, updatedAt: userProfiles.avatarUpdatedAt }).from(userProfiles).where(eq(userProfiles.userId, input.userId)).limit(1).for("update"))[0];
+      await check();
+      const stored = await storagePutReservedProfilePhoto(storageKey, bytes, input.contentType, AbortSignal.timeout(15_000));
+      if (stored.key !== storageKey) throw new Error("Chave de foto divergente da reserva.");
+      await check();
+      const photoPatch = { userId: input.userId, avatarStorageKey: storageKey, avatarContentType: input.contentType, avatarUpdatedAt: new Date() };
+      await tx.insert(userProfiles).values(photoPatch).onDuplicateKeyUpdate({ set: photoPatch });
+      await tx.update(profilePhotoUploadAttempts).set({ state: "committed" }).where(eq(profilePhotoUploadAttempts.attemptId, attemptId));
+      await tx.insert(auditLogs).values({
+        resourceType: "user", resourceId: input.userId, action: "profile_photo_updated", actorUserId: input.actorUserId,
+        beforeData: { hasProfilePhoto: Boolean(before?.storageKey), contentType: before?.contentType ?? null, updatedAt: before?.updatedAt?.toISOString() ?? null },
+        afterData: { hasProfilePhoto: true, contentType: input.contentType, byteSize: bytes.length, storagePersisted: true, updatedAt: photoPatch.avatarUpdatedAt.toISOString() },
+      });
+      return { contentType: input.contentType, byteSize: bytes.length, updatedAt: photoPatch.avatarUpdatedAt, url: stored.url };
+    });
+  } catch (error) {
+    // An ambiguous commit must not relabel a committed reservation.
+    // If this best-effort write also fails, stale reserved rows remain visible.
+    try {
+      await db.update(profilePhotoUploadAttempts).set({ state: "cleanup_required" })
+        .where(and(eq(profilePhotoUploadAttempts.attemptId, attemptId), eq(profilePhotoUploadAttempts.state, "reserved")));
+    } catch { /* preserve the original failure and durable reservation */ }
+    throw error;
+  }
+}
+
+/** Read-only reconciliation inventory; never issues signed URLs or deletes
+ * objects. Only rows without a live profile reference are eligible. */
+export async function listProfilePhotoReconciliationCandidates(input: {
+  page: number; pageSize: number; now?: Date;
+}) {
+  if (!Number.isSafeInteger(input.page) || input.page < 1 || input.page > 10000 ||
+      !Number.isSafeInteger(input.pageSize) || input.pageSize < 1 || input.pageSize > 100)
+    throw new Error("Paginação de conciliação inválida.");
+  const now = input.now ?? new Date();
+  if (!Number.isFinite(now.getTime())) throw new Error("Data de conciliação inválida.");
+  const cutoff = new Date(now.getTime() - EVIDENCE_RESERVATION_STALE_MINUTES * 60_000);
+  const db = await requireDb();
+  const referenceExists = sql`EXISTS (SELECT 1 FROM user_profiles AS up WHERE up.avatar_storage_key = profile_photo_upload_attempts.storage_key)`;
+  const pending = and(sql`NOT (${referenceExists})`, or(
+    eq(profilePhotoUploadAttempts.state, "cleanup_required"),
+    eq(profilePhotoUploadAttempts.state, "committed"),
+    and(eq(profilePhotoUploadAttempts.state, "reserved"), lt(profilePhotoUploadAttempts.updatedAt, cutoff)),
+  ));
+  return db.transaction(async tx => {
+    const items = await tx.select({ attemptId: profilePhotoUploadAttempts.attemptId,
+      userId: profilePhotoUploadAttempts.userId, actorUserId: profilePhotoUploadAttempts.actorUserId,
+      state: profilePhotoUploadAttempts.state, createdAt: profilePhotoUploadAttempts.createdAt,
+      updatedAt: profilePhotoUploadAttempts.updatedAt }).from(profilePhotoUploadAttempts)
+      .where(pending).orderBy(profilePhotoUploadAttempts.updatedAt, profilePhotoUploadAttempts.attemptId)
+      .limit(input.pageSize).offset((input.page - 1) * input.pageSize);
+    const [total] = await tx.select({ total: count() }).from(profilePhotoUploadAttempts).where(pending);
+    return { items, total: Number(total?.total ?? 0), page: input.page, pageSize: input.pageSize };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
 export async function listIncidentEvidence(incidentId: number) {
@@ -1964,15 +2019,23 @@ export async function listExternalIncidentReviews() {
   return db.select({ review: externalIncidentReviews, workflowName: workflows.name }).from(externalIncidentReviews).innerJoin(workflows, eq(externalIncidentReviews.workflowId, workflows.id)).orderBy(desc(externalIncidentReviews.createdAt)).limit(50);
 }
 
-export async function confirmExternalIncidentReview(input: { reviewId: number; actorUserId: number }) {
+export async function confirmExternalIncidentReview(input: { reviewId: number; actorUserId: number; organizationId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const review = (await tx.select().from(externalIncidentReviews).where(eq(externalIncidentReviews.id, input.reviewId)).limit(1))[0];
-    if (!review) throw new Error("Prévia externa não encontrada.");
-    if (review.status !== "pendente") throw new Error("Esta prévia já foi revisada.");
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "occurrences.create");
+    await check(input.organizationId);
+    const review = (await tx.select().from(externalIncidentReviews).where(eq(externalIncidentReviews.id, input.reviewId)).limit(1).for("update"))[0];
+    if (!review) throw new TRPCError({ code: "NOT_FOUND", message: "Prévia externa não encontrada." });
+    if (review.status !== "pendente") throw new TRPCError({ code: "CONFLICT", message: "Esta prévia já foi revisada." });
+    const [scope] = await tx.select({ organizationId: workflowTenantScopes.organizationId }).from(workflowTenantScopes)
+      .where(eq(workflowTenantScopes.workflowId, review.workflowId)).limit(1).for("share");
+    if (!scope || scope.organizationId !== input.organizationId)
+      throw new TRPCError({ code: "FORBIDDEN", message: "Prévia externa sem escopo da organização autorizada." });
+    await check(input.organizationId);
     const [created] = await tx.insert(incidents).values({ code: createIncidentCode(), category: review.category, priority: review.priority, origin: review.origin, requesterName: review.requesterName, requesterContact: review.requesterContact, description: review.description, address: review.address, latitude: review.latitude, longitude: review.longitude, createdByUserId: input.actorUserId }).$returningId();
     const incident = (await tx.select().from(incidents).where(eq(incidents.id, created.id)).limit(1))[0];
     if (!incident) throw new Error("Falha ao criar a ocorrência revisada.");
+    await tx.insert(incidentTenantScopes).values({ incidentId: incident.id, organizationId: input.organizationId });
     const now = new Date();
     await tx.insert(incidentEvents).values({ incidentId: incident.id, actorUserId: input.actorUserId, eventType: "occurrence_created", nextStatus: incident.status, message: "Ocorrência criada após revisão de evento externo.", metadata: { origin: incident.origin, priority: incident.priority, externalReviewId: review.id, correlationId: review.correlationId } });
     await tx.update(externalIncidentReviews).set({ status: "confirmada", reviewedByUserId: input.actorUserId, reviewedAt: now, createdIncidentId: incident.id }).where(eq(externalIncidentReviews.id, review.id));
@@ -2061,7 +2124,7 @@ export async function listUsersForAdministration() {
   return db.select({ user: users, teamCode: teams.code, teamName: teams.name }).from(users).leftJoin(teams, eq(users.teamId, teams.id));
 }
 
-type GlobalUserAdministrationAuthorization = { session: LocalSessionIdentity; expectedActor: IncidentWriteActorSnapshot };
+export type GlobalUserAdministrationAuthorization = { session: LocalSessionIdentity; expectedActor: IncidentWriteActorSnapshot };
 
 /** Global management can create base administrators or modify any account.
  * Organizational delegation is deliberately limited to its audited lab
@@ -2504,7 +2567,7 @@ export function requiresTeamForOperationalRole(role: OperationalRole) {
 /** system.configure may be granted at organization scope. Require a
  * current organization-wide grant for hierarchy writes, and a global grant
  * for creating a new organization, rather than widening a unit/team grant. */
-async function lockConfigurationPermission(tx: MutationTx, actorUserId: number, authorization: GlobalUserAdministrationAuthorization, permission = "system.configure") {
+async function lockConfigurationActor(tx: MutationTx, actorUserId: number, authorization: GlobalUserAdministrationAuthorization) {
   const [actor] = await tx.select({
     id: users.id, active: users.active, openId: users.openId, role: users.role,
     operationalRole: users.operationalRole, teamId: users.teamId,
@@ -2519,6 +2582,12 @@ async function lockConfigurationPermission(tx: MutationTx, actorUserId: number, 
       .limit(1).for("update"))[0],
   });
   const liveActor = assertIncidentWriteActor(actor, expectedActor);
+  return liveActor;
+}
+
+export async function lockConfigurationPermission(tx: MutationTx, actorUserId: number, authorization: GlobalUserAdministrationAuthorization, permission = "system.configure") {
+  const liveActor = await lockConfigurationActor(tx, actorUserId, authorization);
+  const { session } = authorization;
   const { getLockedMutationPermission } = await import("./accessControl");
   const scope = await getLockedMutationPermission(tx, liveActor, permission);
   return (organizationId?: number) => assertMutationTarget(tx, scope, undefined, organizationId, session);
@@ -3509,10 +3578,18 @@ export async function getSimulatedWorkflow(workflowId: number) {
   return { ...workflow[0], versions };
 }
 
-export async function updateSimulatedWorkflow(input: { workflowId: number; name: string; description?: string | null; definition?: unknown; changeSummary?: string | null; actorUserId: number }) {
+export async function updateSimulatedWorkflow(input: { workflowId: number; name: string; description?: string | null; definition?: unknown; changeSummary?: string | null; actorUserId: number; organizationId?: number }, authorization?: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const before = (await tx.select().from(workflows).where(eq(workflows.id, input.workflowId)).limit(1))[0];
+    const check = authorization ? await lockConfigurationPermission(tx, input.actorUserId, authorization, "workflow.edit") : undefined;
+    if (check && input.organizationId === undefined) throw new TRPCError({ code: "BAD_REQUEST", message: "Organização obrigatória." });
+    const before = (await tx.select().from(workflows).where(eq(workflows.id, input.workflowId)).limit(1).for("update"))[0];
+    if (check) {
+      const [scope] = await tx.select({ organizationId: workflowTenantScopes.organizationId }).from(workflowTenantScopes)
+        .where(eq(workflowTenantScopes.workflowId, input.workflowId)).limit(1).for("share");
+      if (!scope || scope.organizationId !== input.organizationId) throw new TRPCError({ code: "FORBIDDEN", message: "Workflow fora da organização autorizada." });
+      await check(input.organizationId);
+    }
     if (!before) throw new Error("Workflow não encontrado.");
     if (!before.simulationOnly) throw new Error("Esta entrega permite editar somente workflows em modo de simulação.");
     const latestVersion = (await tx.select().from(workflowVersions).where(and(eq(workflowVersions.workflowId, input.workflowId), eq(workflowVersions.version, before.currentVersion))).limit(1))[0];
@@ -3524,6 +3601,7 @@ export async function updateSimulatedWorkflow(input: { workflowId: number; name:
     const name = input.name.trim();
     const description = input.description?.trim() || null;
     const changeSummary = input.changeSummary?.trim() || "Metadados atualizados em modo de simulação";
+    if (check) await check(input.organizationId);
     await tx.update(workflows).set({ name, description, currentVersion: nextVersion, updatedByUserId: input.actorUserId }).where(eq(workflows.id, input.workflowId));
     const [createdVersion] = await tx.insert(workflowVersions).values({
       workflowId: input.workflowId,
@@ -3558,10 +3636,18 @@ export async function setSimulatedWorkflowActive(input: { workflowId: number; ac
   });
 }
 
-export async function deleteSimulatedWorkflow(input: { workflowId: number; actorUserId: number }) {
+export async function deleteSimulatedWorkflow(input: { workflowId: number; actorUserId: number; organizationId?: number }, authorization?: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const before = (await tx.select().from(workflows).where(eq(workflows.id, input.workflowId)).limit(1))[0];
+    const check = authorization ? await lockConfigurationPermission(tx, input.actorUserId, authorization, "workflow.delete") : undefined;
+    if (check && input.organizationId === undefined) throw new TRPCError({ code: "BAD_REQUEST", message: "Organização obrigatória." });
+    const before = (await tx.select().from(workflows).where(eq(workflows.id, input.workflowId)).limit(1).for("update"))[0];
+    if (check) {
+      const [scope] = await tx.select({ organizationId: workflowTenantScopes.organizationId }).from(workflowTenantScopes)
+        .where(eq(workflowTenantScopes.workflowId, input.workflowId)).limit(1).for("share");
+      if (!scope || scope.organizationId !== input.organizationId) throw new TRPCError({ code: "FORBIDDEN", message: "Workflow fora da organização autorizada." });
+      await check(input.organizationId);
+    }
     if (!before) throw new Error("Workflow não encontrado.");
     if (!before.simulationOnly) throw new Error("Esta entrega permite excluir somente workflows em modo de simulação.");
     await tx.delete(workflows).where(eq(workflows.id, input.workflowId));
@@ -3673,11 +3759,16 @@ export async function activateAlrtHomologationConnection(input: { actorUserId: n
   });
 }
 
-export async function approveAlrtProductionReadiness(input: { actorUserId: number }) {
+export async function approveAlrtProductionReadiness(input: { actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   const defaults = getAlrtHomologationConnectionDefaults();
   return db.transaction(async tx => {
-    const before = (await tx.select().from(integrationConnections).where(eq(integrationConnections.code, defaults.code)).limit(1))[0];
+    const actor = await lockConfigurationActor(tx, input.actorUserId, authorization);
+    const { lockGlobalIntegrationApproval } = await import("./accessControl");
+    const checkAdmin = await lockGlobalIntegrationApproval(tx, actor);
+    const before = (await tx.select().from(integrationConnections).where(eq(integrationConnections.code, defaults.code)).limit(1).for("update"))[0];
+    await assertMutationTarget(tx, undefined, undefined, undefined, authorization.session);
+    checkAdmin();
     if (!before || !before.simulationOnly) throw new Error("A referência de homologação ALRT não está disponível para pré-aprovação.");
     const previousConfiguration = before.configuration ?? {};
     const approvedAt = new Date().toISOString();

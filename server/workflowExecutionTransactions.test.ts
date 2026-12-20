@@ -67,7 +67,8 @@ function createExecutionHarness() {
     select: () => ({
       from: (table: unknown) => ({
         where: (condition: unknown) => ({
-          limit: async () => {
+          limit: () => {
+            const read = async () => {
             if (table === workflowTenantScopes) return [{ organizationId }];
             if (table === workflowExecutionTenantScopes) {
               const requestedId = conditionNumber(condition);
@@ -84,6 +85,8 @@ function createExecutionHarness() {
               return matching.slice(0, 1);
             }
             return [];
+            };
+            return Object.assign(read(), { for: read });
           },
         }),
       }),

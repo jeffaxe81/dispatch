@@ -12,7 +12,13 @@ import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { and, eq } from "drizzle-orm";
-import { accessPermissions, accessRoles, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
+import { profilePhotoUploadAttempts } from "../drizzle/profilePhotoUploadSchema";
+import { assertGlobalPermission, assertOrganizationPermission, assertIntegrationApprovalAdministrator } from "./accessControl";
+import { workflowTenantScopes } from "./workflow/workflowTenantScopeSchema";
+import { createSimulatedWorkflowForTenant, updateSimulatedWorkflowForTenant, deleteSimulatedWorkflowForTenant } from "./workflow/workflowTenantFacade";
+import { setSimulatedWorkflowActive } from "./workflow/workflowPersistence";
+import { executeSimulatedWorkflow, retrySimulatedWorkflowExecution } from "./workflow/workflowExecutionPersistence";
+import { accessPermissions, accessRoles, alrtIncomingEvents, externalIncidentReviews, workflows, workflowVersions, workflowExecutions, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
@@ -21,7 +27,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant } from "./tenantOperational";
-import { uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
+import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -1730,6 +1736,85 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     }
     return { organization, otherOrganization, team, role, permission, actors };
   }
+
+  it("requires current global ALRT approval and exact workflow tenant permissions", async () => {
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const adminSnapshot = { role: "admin", operationalRole: "administrador", teamId: null } as const;
+    const scopedSnapshot = { role: "user", operationalRole: "administrador", teamId: null } as const;
+    const [admin] = await db.insert(users).values({ openId: "wf-admin-" + suffix, passwordHash: syntheticHash, ...adminSnapshot }).$returningId();
+    const [scoped] = await db.insert(users).values({ openId: "wf-scoped-" + suffix, passwordHash: syntheticHash, ...scopedSnapshot }).$returningId();
+    const [orgA] = await db.insert(organizations).values({ code: "wf-a-" + suffix, name: "Synthetic A" }).$returningId();
+    const [orgB] = await db.insert(organizations).values({ code: "wf-b-" + suffix, name: "Synthetic B" }).$returningId();
+    const [role] = await db.insert(accessRoles).values({ code: "wf-role-" + suffix, name: "Synthetic tenant admin", defaultScope: "organizacao" }).$returningId();
+    for (const code of ["integrations.view", "workflow.view", "workflow.create", "workflow.edit", "workflow.activate", "workflow.delete", "workflow.execute", "occurrences.create"]) {
+      const [existing] = await db.select({ id: accessPermissions.id }).from(accessPermissions).where(eq(accessPermissions.code, code)).limit(1);
+      const permission = existing ?? (await db.insert(accessPermissions).values({ code, resource: code.split(".")[0], action: code.split(".")[1] }).$returningId())[0];
+      await db.insert(rolePermissions).values({ roleId: role.id, permissionId: permission.id });
+    }
+    await db.insert(userRoleAssignments).values({ userId: scoped.id, roleId: role.id, organizationId: orgA.id, activeUserId: scoped.id });
+    const adminSession = identity(admin.id), scopedSession = identity(scoped.id);
+    await registerLocalAuthSession(adminSession, syntheticHash); await registerLocalAuthSession(scopedSession, syntheticHash);
+    const adminAuth = { session: adminSession, expectedActor: adminSnapshot };
+    const scopedAuth = { session: scopedSession, expectedActor: scopedSnapshot };
+    const adminUser = (await db.select().from(users).where(eq(users.id, admin.id)))[0];
+    const scopedUser = (await db.select().from(users).where(eq(users.id, scoped.id)))[0];
+    await assertGlobalPermission(adminUser, "integrations.view");
+    await expect(assertGlobalPermission(scopedUser, "integrations.view")).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await assertOrganizationPermission(scopedUser, "workflow.view", orgA.id);
+    await expect(assertOrganizationPermission(scopedUser, "workflow.view", orgB.id)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(assertIntegrationApprovalAdministrator(scopedUser)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    const alrt = await activateAlrtHomologationConnection({ actorUserId: admin.id }, adminAuth);
+    const beforeAlrt = await db.select().from(integrationConnections).where(eq(integrationConnections.id, alrt.id));
+    await expect(approveAlrtProductionReadiness({ actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(await db.select().from(integrationConnections).where(eq(integrationConnections.id, alrt.id))).toEqual(beforeAlrt);
+    // Dedicated disposable MySQL only; this preapproval cannot enable external calls.
+    expect(await approveAlrtProductionReadiness({ actorUserId: admin.id }, adminAuth)).toMatchObject({ simulationOnly: true, activationAllowed: false, externalRequestsEnabled: false });
+    const a = await createSimulatedWorkflowForTenant({ name: "Synthetic A", organizationId: orgA.id, actorUserId: scoped.id }, scopedAuth);
+    const b = await createSimulatedWorkflowForTenant({ name: "Synthetic B", organizationId: orgB.id, actorUserId: admin.id }, adminAuth);
+    const definition = { nodes: [{ id: "trigger-1", type: "trigger.manual", label: "Manual", position: { x: 0, y: 0 }, configuration: { mode: "simulacao", inputLabel: "test" } }], edges: [], metadata: { mode: "simulacao", definitionVersion: 1 } };
+    const revised = await updateSimulatedWorkflowForTenant({ workflowId: a.id, organizationId: orgA.id, actorUserId: scoped.id, name: "Synthetic A revised", definition }, scopedAuth);
+    expect(revised.version).toBe(2);
+    await setSimulatedWorkflowActive({ workflowId: a.id, organizationId: orgA.id, actorUserId: scoped.id, active: true }, scopedAuth);
+    const execution = await executeSimulatedWorkflow({ workflowId: a.id, organizationId: orgA.id, actorUserId: scoped.id }, scopedAuth);
+    expect(execution.status).toBe("concluida");
+    const beforeB = await db.select().from(workflows).where(eq(workflows.id, b.id));
+    await expect(createSimulatedWorkflowForTenant({ name: "Denied B", organizationId: orgB.id, actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(updateSimulatedWorkflowForTenant({ workflowId: b.id, organizationId: orgA.id, actorUserId: scoped.id, name: "Denied B" }, scopedAuth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(deleteSimulatedWorkflowForTenant({ workflowId: b.id, organizationId: orgB.id, actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(await db.select().from(workflows).where(eq(workflows.id, b.id))).toEqual(beforeB);
+    const eventData = { correlationId: "cor-" + suffix, category: "Synthetic category", priority: "media" as const, description: "Synthetic review", address: "Synthetic address", latitude: "-27.0000000", longitude: "-48.0000000" };
+    const [event] = await db.insert(alrtIncomingEvents).values({ ...eventData, eventId: "evt-"+suffix, idempotencyKey: "idem-"+suffix, sourceEnvironment: "homologacao", eventType: "alert.created", schemaVersion: "v1", reportedAt: new Date(), payloadDigest: "a".repeat(64) }).$returningId();
+    const [review] = await db.insert(externalIncidentReviews).values({ ...eventData, incomingEventId: event.id, workflowId: a.id, workflowVersionId: revised.versionId }).$returningId();
+    await expect(confirmExternalIncidentReview({ reviewId: review.id, organizationId: orgB.id, actorUserId: admin.id }, adminAuth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    const confirmation = await confirmExternalIncidentReview({ reviewId: review.id, organizationId: orgA.id, actorUserId: scoped.id }, scopedAuth);
+    expect(await db.select().from(incidentTenantScopes).where(eq(incidentTenantScopes.incidentId, confirmation.incident.id))).toMatchObject([{ organizationId: orgA.id }]);
+    await expect(confirmExternalIncidentReview({ reviewId: review.id, organizationId: orgA.id, actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "CONFLICT" });
+    const beforeVersions = await db.select().from(workflowVersions).where(eq(workflowVersions.workflowId, a.id));
+    await db.update(localAuthSessions).set({ revokedAt: new Date() }).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(scopedSession.jti)));
+    await expect(updateSimulatedWorkflowForTenant({ workflowId: a.id, organizationId: orgA.id, actorUserId: scoped.id, name: "Revoked" }, scopedAuth)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(setSimulatedWorkflowActive({ workflowId: a.id, organizationId: orgA.id, actorUserId: scoped.id, active: false }, scopedAuth)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(executeSimulatedWorkflow({ workflowId: a.id, organizationId: orgA.id, actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(retrySimulatedWorkflowExecution({ executionId: execution.executionId, organizationId: orgA.id, actorUserId: scoped.id }, scopedAuth)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(await db.select().from(workflowVersions).where(eq(workflowVersions.workflowId, a.id))).toEqual(beforeVersions);
+    await db.update(localAuthSessions).set({ revokedAt: new Date() }).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(adminSession.jti)));
+    await expect(approveAlrtProductionReadiness({ actorUserId: admin.id }, adminAuth)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+  }, 35000);
+
+  it("reconciles durable profile-photo reservations without exposing keys or deleting objects", async () => {
+    const [user] = await db.insert(users).values({ openId: "photo-"+randomUUID(), passwordHash: syntheticHash }).$returningId();
+    const old = new Date(Date.now() - 60 * 60_000);
+    const rows = (["reserved", "committed", "cleanup_required", "committed", "reserved"] as const).map((state, index) => {
+      const attemptId = randomUUID();
+      return { attemptId, storageKey: "profile-photos/"+user.id+"/"+attemptId+".png", userId: user.id, actorUserId: user.id, state, updatedAt: index === 4 ? new Date() : old };
+    });
+    await db.insert(profilePhotoUploadAttempts).values(rows);
+    await db.insert(userProfiles).values({ userId: user.id, avatarStorageKey: rows[3].storageKey, avatarContentType: "image/png" });
+    const result = await listProfilePhotoReconciliationCandidates({ page: 1, pageSize: 100 });
+    const own = result.items.filter(item => item.userId === user.id);
+    expect(own.map(item => item.attemptId).sort()).toEqual(rows.slice(0,3).map(row => row.attemptId).sort());
+    expect(own.every(item => !("storageKey" in item))).toBe(true);
+    expect(await db.select().from(profilePhotoUploadAttempts).where(eq(profilePhotoUploadAttempts.userId, user.id))).toHaveLength(5);
+  }, 15000);
 
   it("guards global integration catalog writes against scoped grants and revoked sessions", async () => {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
