@@ -59,6 +59,8 @@ async function main() {
   let uploadRoleId: number | null = null;
   let incidentId: number | null = null;
   let mode: Mode = "success";
+  // One-shot mutation inside the actual provider GET, before returning bytes.
+  let duringGet: (() => Promise<unknown>) | undefined;
   let presignRequests = 0;
   let putRequests = 0;
   let readPresignRequests = 0;
@@ -159,6 +161,9 @@ async function main() {
         }
         const object = objects.get(signed.key);
         if (!object) { res.writeHead(404); res.end(); return; }
+        const change = duringGet;
+        duringGet = undefined;
+        if (change) await change();
         res.writeHead(200, {
           "content-type": object.contentType,
           "content-length": String(object.bytes.length),
@@ -436,6 +441,74 @@ async function main() {
     }
     assert.equal(beforeUnassigned, signBeforeWrongTeam + 1, "only the authorized scoped read may contact the provider before unassigned denial");
     console.log("PASS: evidence ownership, tenant mismatch, moved team, inactive tenant, unmapped reference and team-vs-organization grants enforced before storage.");
+    // Revoke current access after preauthorization while valid object bytes
+    // are being fetched. Neither the redirect nor attachment headers/bytes
+    // may escape after a committed authorization or reference change.
+    const scopedIdentity = await verifyLocalSessionToken(otherToken);
+    assert.ok(scopedIdentity);
+    const rejectDuringRead = async (request:()=>Promise<Response>, change:()=>Promise<unknown>,
+      restore:()=>Promise<unknown>, status:number) => {
+      const before = [readPresignRequests,readObjectRequests];
+      let fired = false;
+      duringGet = async () => { fired = true; await change(); };
+      try {
+        const response = await request();
+        assert.ok(fired,"mutation must execute inside the provider GET");
+        assert.deepEqual([readPresignRequests,readObjectRequests],[before[0]+1,before[1]+1]);
+        assert.equal(response.status,status);
+        assert.equal(response.headers.get("location"),null);
+        assert.equal(response.headers.get("content-disposition"),null);
+        assert.equal(response.headers.get("cache-control"),"no-store");
+        assert.notEqual(response.headers.get("content-type"),"application/pdf");
+        assert.ok(!Buffer.from(await response.arrayBuffer()).equals(saved.bytes));
+      } finally {
+        duringGet = undefined;
+        await restore();
+      }
+    };
+    await rejectDuringRead(scopedDownload,
+      () => conn.execute("DELETE FROM role_permissions WHERE role_id=?",[scopedRoleId]),
+      () => conn.execute("INSERT INTO role_permissions (role_id,permission_id) SELECT ?,id FROM access_permissions WHERE code='occurrences.view'",[scopedRoleId]),403);
+    assert.equal(await isLocalAuthSessionActive(scopedIdentity),true);
+    await rejectDuringRead(scopedDownload,
+      () => conn.execute("UPDATE user_role_assignments SET organization_id=? WHERE user_id=? AND role_id=?",[otherOrganizationId,unrelatedUserId,scopedRoleId]),
+      () => conn.execute("UPDATE user_role_assignments SET organization_id=? WHERE user_id=? AND role_id=?",[organizationId,unrelatedUserId,scopedRoleId]),403);
+    await rejectDuringRead(scopedDownload,
+      () => conn.execute("UPDATE user_role_assignments SET expires_at=NOW()-INTERVAL 1 MINUTE WHERE user_id=? AND role_id=?",[unrelatedUserId,scopedRoleId]),
+      () => conn.execute("UPDATE user_role_assignments SET expires_at=NULL WHERE user_id=? AND role_id=?",[unrelatedUserId,scopedRoleId]),403);
+    await rejectDuringRead(scopedDownload,
+      () => conn.execute("UPDATE organizations SET active=FALSE WHERE id=?",[organizationId]),
+      () => conn.execute("UPDATE organizations SET active=TRUE WHERE id=?",[organizationId]),403);
+    assert.equal(await isLocalAuthSessionActive(scopedIdentity),true);
+    await rejectDuringRead(download,
+      async () => {
+        await conn.execute("UPDATE teams SET organization_id=? WHERE id=?",[otherOrganizationId,teamId]);
+        await conn.execute("UPDATE incident_tenant_scopes SET organization_id=? WHERE incident_id=?",[otherOrganizationId,incidentId]);
+      },
+      async () => {
+        await conn.execute("UPDATE teams SET organization_id=? WHERE id=?",[organizationId,teamId]);
+        await conn.execute("UPDATE incident_tenant_scopes SET organization_id=? WHERE incident_id=?",[organizationId,incidentId]);
+      },403);
+    await rejectDuringRead(download,
+      () => conn.execute("UPDATE incidents SET assigned_team_id=? WHERE id=?",[unrelatedTeamId,incidentId]),
+      () => conn.execute("UPDATE incidents SET assigned_team_id=? WHERE id=?",[teamId,incidentId]),403);
+    await rejectDuringRead(download,
+      () => conn.execute("UPDATE incident_evidence SET file_name='changed.pdf' WHERE id=?",[successful.id]),
+      () => conn.execute("UPDATE incident_evidence SET file_name='http-success.pdf' WHERE id=?",[successful.id]),403);
+    await rejectDuringRead(download,
+      () => conn.execute("UPDATE incident_events SET metadata=JSON_SET(metadata,'$.contentSha256',?) WHERE incident_id=? AND event_type='evidence_added'",["0".repeat(64),incidentId]),
+      () => conn.execute("UPDATE incident_events SET metadata=JSON_SET(metadata,'$.contentSha256',?) WHERE incident_id=? AND event_type='evidence_added'",[digest,incidentId]),409);
+    // Positive control after policy/metadata restoration; then revoke a
+    // distinct reader's session without affecting the subsequent PUT tests.
+    const recoveredRead = await scopedDownload();
+    assert.equal(recoveredRead.status,200);
+    assert.deepEqual(Buffer.from(await recoveredRead.arrayBuffer()),saved.bytes);
+    await rejectDuringRead(scopedDownload,
+      () => revokeAllLocalAuthSessions(unrelatedUserId!),
+      async () => {},401);
+    assert.equal(await isLocalAuthSessionActive(scopedIdentity),false);
+    console.log("PASS: after real evidence GET, current session, grants, scope, expiry, active tenant, incident team, original tenant, reference and integrity revalidated; no attachment or evidence bytes on denial.");
+
 
     // Test signature expiration behavior of the CI fake provider without
     // waiting for the TTL; this does not assert Forge's real expiration.

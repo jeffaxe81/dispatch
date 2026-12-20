@@ -1310,16 +1310,87 @@ export async function getIncidentEvidenceDownloadDigest(ref: EvidenceDownloadRef
     { isolationLevel:"repeatable read", accessMode:"read only" });
 }
 
-async function inspectEvidenceIntegrity(db: Pick<Awaited<ReturnType<typeof requireDb>>, "select">, ref: EvidenceDownloadReference) {
+async function inspectEvidenceIntegrity(db: Pick<Awaited<ReturnType<typeof requireDb>>, "select">, ref: EvidenceDownloadReference, lock = false) {
+  const auditQuery = db.select({ data: auditLogs.afterData }).from(auditLogs)
+    .where(and(eq(auditLogs.resourceType, "incident_evidence"), eq(auditLogs.resourceId, ref.id),
+      eq(auditLogs.action, "create"))).limit(2);
+  const eventQuery = db.select({ data: incidentEvents.metadata }).from(incidentEvents)
+    .where(and(eq(incidentEvents.incidentId, ref.incidentId), eq(incidentEvents.eventType, "evidence_added"),
+      sql`JSON_EXTRACT(${incidentEvents.metadata}, '$.evidenceId') = ${ref.id}`)).limit(2);
   const [audit, events] = await Promise.all([
-    db.select({ data: auditLogs.afterData }).from(auditLogs)
-      .where(and(eq(auditLogs.resourceType, "incident_evidence"), eq(auditLogs.resourceId, ref.id),
-        eq(auditLogs.action, "create"))).limit(2),
-    db.select({ data: incidentEvents.metadata }).from(incidentEvents)
-      .where(and(eq(incidentEvents.incidentId, ref.incidentId), eq(incidentEvents.eventType, "evidence_added"),
-        sql`JSON_EXTRACT(${incidentEvents.metadata}, '$.evidenceId') = ${ref.id}`)).limit(2),
+    lock ? auditQuery.for("share") : auditQuery,
+    lock ? eventQuery.for("share") : eventQuery,
   ]);
   return classifyEvidenceIntegrity(ref,audit.map(x=>x.data),events.map(x=>x.data));
+}
+
+/** Final, current authorization after the remote GET, before releasing any
+ * verified bytes. No DB lock is held during provider I/O. The transaction
+ * establishes a single authorization point against logout, RBAC and resource
+ * changes; lock order follows the operational write boundary. */
+export async function revalidateIncidentEvidenceDownload(input: {
+  storageKey: string;
+  session: LocalSessionIdentity;
+  actorUserId: number;
+  organizationId: number;
+  evidence: EvidenceDownloadReference;
+  digest: string;
+}): Promise<boolean> {
+  const db = await requireDb();
+  const deny = () => new TRPCError({code:"FORBIDDEN",message:"Storage object unavailable"});
+  return db.transaction(async tx => {
+    let currentUser: User | undefined;
+    await assertOperationalSessionAtWriteBoundary({
+      identity: input.session,
+      actorUserId: input.actorUserId,
+      lockUser: async () => {
+        currentUser = (await tx.select().from(users).where(eq(users.id,input.actorUserId)).limit(1).for("share"))[0];
+        return currentUser;
+      },
+      lockSession: async () => (await tx.select({
+        userId: localAuthSessions.userId, expiresAt: localAuthSessions.expiresAt, revokedAt: localAuthSessions.revokedAt,
+      }).from(localAuthSessions).where(eq(localAuthSessions.sessionHash,hashLocalSessionId(input.session.jti)))
+        .limit(1).for("share"))[0],
+    });
+    if (!currentUser) throw deny();
+    const {getLockedMutationPermission,assertLockedMutationTarget,hasBaseSuperAdministratorAccess} = await import("./accessControl");
+    const scope = await getLockedMutationPermission(tx,currentUser,"occurrences.view");
+    const [incident] = await tx.select().from(incidents).where(eq(incidents.id,input.evidence.incidentId)).limit(1).for("share");
+    if (!incident) throw deny();
+    const [mapping] = await tx.select({organizationId:incidentTenantScopes.organizationId})
+      .from(incidentTenantScopes).where(eq(incidentTenantScopes.incidentId,incident.id)).limit(1).for("share");
+    // Do not follow tenant transfers or a key repointed to another evidence,
+    // even if the new target would independently be accessible to this user.
+    if (mapping?.organizationId !== input.organizationId) throw deny();
+    const refs = await tx.select({id:incidentEvidence.id,incidentId:incidentEvidence.incidentId,
+      fileName:incidentEvidence.fileName,contentType:incidentEvidence.contentType,byteSize:incidentEvidence.byteSize})
+      .from(incidentEvidence).where(eq(incidentEvidence.storageKey,input.storageKey)).limit(2).for("share");
+    const ref = refs[0];
+    if (refs.length !== 1 || !ref || ref.id !== input.evidence.id || ref.incidentId !== incident.id ||
+        ref.fileName !== input.evidence.fileName || ref.contentType !== input.evidence.contentType ||
+        ref.byteSize !== input.evidence.byteSize) throw deny();
+    assertCanReadIncident(currentUser,incident);
+    const teamById = async (id:number) => (await tx.select({id:teams.id,organizationId:teams.organizationId,
+      organizationalUnitId:teams.organizationalUnitId}).from(teams).where(eq(teams.id,id)).limit(1).for("share"))[0];
+    const team = incident.assignedTeamId ? await teamById(incident.assignedTeamId) : undefined;
+    if (incident.assignedTeamId && !team) throw deny();
+    const [organization] = await tx.select({active:organizations.active}).from(organizations)
+      .where(eq(organizations.id,input.organizationId)).limit(1).for("share");
+    if (!organization?.active) throw deny();
+    // Managed grants prove tenant membership via their target scope. Legacy
+    // users need the same base-global or current team tenant membership as
+    // requireActiveTenant, including for historical unassigned incidents.
+    if (!scope.usesDynamicRoles && !hasBaseSuperAdministratorAccess(currentUser,ENV.ownerOpenId)) {
+      const ownTeam = currentUser.teamId === team?.id ? team :
+        currentUser.teamId ? await teamById(currentUser.teamId) : undefined;
+      if (ownTeam?.organizationId !== input.organizationId) throw deny();
+    }
+    const integrity = await inspectEvidenceIntegrity(tx,ref,true);
+    // Time can advance while waiting on the evidence/organization/audit locks.
+    if (input.session.expiresAt.getTime() <= Date.now()) throw new TRPCError({code:"UNAUTHORIZED",message:"Sessão expirada."});
+    assertLockedMutationTarget(scope,team,input.organizationId);
+    return integrity.digest === input.digest;
+  });
 }
 
 /** Bounded, read-only keyset scan. It does not sign, fetch, backfill or modify

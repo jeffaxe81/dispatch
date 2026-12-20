@@ -2,10 +2,11 @@ import type { Express } from "express";
 import { assertCanReadIncident } from "../authorization";
 import { assertOrganizationPermission, assertPermission, assertTeamScope } from "../accessControl";
 import { parseTenantHeader, requireActiveTenant } from "../tenantOperational";
-import { getStoredObjectAuthorization, getIncidentEvidenceDownloadDigest } from "../db";
+import { getStoredObjectAuthorization, getIncidentEvidenceDownloadDigest, revalidateIncidentEvidenceDownload } from "../db";
 import { readVerifiedEvidence } from "../verifiedEvidenceDownload";
 import { storageGetSignedUrl } from "../storage";
-import { authenticateLocalRequest } from "../localAuth";
+import { authenticateLocalRequest, requireOperationalSessionIdentity } from "../localAuth";
+import { TRPCError } from "@trpc/server";
 
 const PUBLIC_STORAGE_KEYS = new Set(["axe-sistemas-viking-mark_2bb3ebce.png"]);
 
@@ -23,6 +24,7 @@ export function registerStorageProxy(app: Express) {
 
     try {
       if (!isPublicStorageKey(key)) {
+        res.set("Cache-Control", "no-store");
         const user = await authenticateLocalRequest(req).catch(() => null);
         if (!user) {
           res.status(401).send("Authentication required");
@@ -63,19 +65,33 @@ export function registerStorageProxy(app: Express) {
             res.status(409).send("Evidence integrity metadata unavailable");
             return;
           }
+          const session = await requireOperationalSessionIdentity(req,user.id);
+          let bytes: Buffer;
           try {
-            const bytes = await readVerifiedEvidence(key, { ...owner.evidence, digest });
-            res.set("X-Content-Type-Options", "nosniff");
-            res.set("Content-Security-Policy", "sandbox");
-            res.attachment(owner.evidence.fileName);
-            res.type(owner.evidence.contentType);
-            res.set("Content-Length", String(bytes.length));
-            // Use end rather than send: do not generate validators or 304s.
-            res.status(200).end(req.method === "HEAD" ? undefined : bytes);
+            bytes = await readVerifiedEvidence(key, { ...owner.evidence, digest });
           } catch {
             console.warn("[StorageProxy] evidence download verification failed");
             res.status(502).send("Evidence download could not be verified");
+            return;
           }
+          // The session, grants, tenant, reference and integrity metadata may
+          // have changed while the presign/GET was in flight. Do not send even
+          // the attachment headers until the final DB authorization succeeds.
+          const unchanged = await revalidateIncidentEvidenceDownload({
+            storageKey:key, session, actorUserId:user.id, organizationId:owner.organizationId,
+            evidence:owner.evidence, digest,
+          });
+          if (!unchanged) {
+            res.status(409).send("Evidence integrity metadata unavailable");
+            return;
+          }
+          res.set("X-Content-Type-Options", "nosniff");
+          res.set("Content-Security-Policy", "sandbox");
+          res.attachment(owner.evidence.fileName);
+          res.type(owner.evidence.contentType);
+          res.set("Content-Length", String(bytes.length));
+          // Use end rather than send: do not generate validators or 304s.
+          res.status(200).end(req.method === "HEAD" ? undefined : bytes);
           return;
         }
       }
@@ -83,8 +99,12 @@ export function registerStorageProxy(app: Express) {
 
       res.set("Cache-Control", "no-store");
       res.redirect(307, url);
-    } catch {
+    } catch (error) {
       console.error("[StorageProxy] authorization or lookup failed");
+      if (error instanceof TRPCError && error.code === "UNAUTHORIZED") {
+        res.status(401).send("Authentication required");
+        return;
+      }
       res.status(403).send("Storage object unavailable");
     }
   });

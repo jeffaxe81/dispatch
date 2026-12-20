@@ -1,9 +1,10 @@
 import express from "express";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { TRPCError } from "@trpc/server";
 
-const mocks = vi.hoisted(() => ({ authenticate: vi.fn(), resolve: vi.fn(), digest: vi.fn(), read: vi.fn(), sign: vi.fn(), assertPermission: vi.fn(), assertTeamScope: vi.fn(), assertOrganizationPermission: vi.fn(), assertCanRead: vi.fn(), parseTenant: vi.fn(), requireTenant: vi.fn() }));
-vi.mock("./localAuth", () => ({ authenticateLocalRequest: mocks.authenticate }));
-vi.mock("./db", () => ({ getStoredObjectAuthorization: mocks.resolve, getIncidentEvidenceDownloadDigest: mocks.digest }));
+const mocks = vi.hoisted(() => ({ authenticate: vi.fn(), session: vi.fn(), resolve: vi.fn(), digest: vi.fn(), read: vi.fn(), revalidate: vi.fn(), sign: vi.fn(), assertPermission: vi.fn(), assertTeamScope: vi.fn(), assertOrganizationPermission: vi.fn(), assertCanRead: vi.fn(), parseTenant: vi.fn(), requireTenant: vi.fn() }));
+vi.mock("./localAuth", () => ({ authenticateLocalRequest: mocks.authenticate, requireOperationalSessionIdentity: mocks.session }));
+vi.mock("./db", () => ({ getStoredObjectAuthorization: mocks.resolve, getIncidentEvidenceDownloadDigest: mocks.digest, revalidateIncidentEvidenceDownload: mocks.revalidate }));
 vi.mock("./verifiedEvidenceDownload", () => ({ readVerifiedEvidence: mocks.read }));
 vi.mock("./storage", () => ({ storageGetSignedUrl: mocks.sign }));
 vi.mock("./accessControl", () => ({ assertPermission: mocks.assertPermission, assertTeamScope: mocks.assertTeamScope, assertOrganizationPermission: mocks.assertOrganizationPermission }));
@@ -26,7 +27,14 @@ async function withServer(run: (origin: string) => Promise<void>) {
 }
 
 describe("proxy de armazenamento privado", () => {
-  beforeEach(() => { vi.resetAllMocks(); mocks.parseTenant.mockReturnValue(null); mocks.requireTenant.mockResolvedValue(10); });
+  const session = { userId:7, jti:"a".repeat(64), expiresAt:new Date(2_000_000_000_000) };
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.parseTenant.mockReturnValue(null);
+    mocks.requireTenant.mockResolvedValue(10);
+    mocks.session.mockResolvedValue(session);
+    mocks.revalidate.mockResolvedValue(true);
+  });
   it("nega evidência a uma requisição anônima", async () => {
     mocks.authenticate.mockRejectedValueOnce(new Error("sem sessão"));
     await withServer(async origin => {
@@ -62,9 +70,30 @@ describe("proxy de armazenamento privado", () => {
       expect(response.headers.get("cache-control")).toBe("no-store");
       expect(await response.text()).toBe("%PDF-");
       expect(mocks.read).toHaveBeenCalledWith("incident-evidence/1/arquivo.pdf",{...evidence,digest:"a".repeat(64)});
+      expect(mocks.revalidate).toHaveBeenCalledWith({storageKey:"incident-evidence/1/arquivo.pdf",session,actorUserId:7,organizationId:10,evidence,digest:"a".repeat(64)});
+      expect(mocks.read.mock.invocationCallOrder[0]).toBeLessThan(mocks.revalidate.mock.invocationCallOrder[0]);
       expect(mocks.sign).not.toHaveBeenCalled();
       expect(mocks.requireTenant).toHaveBeenCalledWith({id:7}, {headers:{"x-organization-id":"10"}});
       expect(mocks.assertTeamScope).toHaveBeenCalledWith({id:7},3,"occurrences.view",10);
+    });
+  });
+  it.each([
+    {status:401,error:new TRPCError({code:"UNAUTHORIZED"})},
+    {status:403,error:new TRPCError({code:"FORBIDDEN"})},
+    {status:409,error:null},
+  ])("withholds attachment and verified bytes when final authorization returns $status", async ({status,error}) => {
+    authorize();
+    mocks.digest.mockResolvedValue("a".repeat(64));
+    mocks.read.mockResolvedValue(Buffer.from("%PDF-"));
+    if (error) mocks.revalidate.mockRejectedValue(error);
+    else mocks.revalidate.mockResolvedValue(false);
+    await withServer(async origin => {
+      const response = await fetch(origin+"/manus-storage/incident-evidence/1/arquivo.pdf",{redirect:"manual"});
+      expect(response.status).toBe(status);
+      expect(response.headers.get("content-disposition")).toBeNull();
+      expect(response.headers.get("location")).toBeNull();
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.text()).not.toContain("%PDF-");
     });
   });
   it("rejects a conflicting active tenant without contacting the provider", async () => {
