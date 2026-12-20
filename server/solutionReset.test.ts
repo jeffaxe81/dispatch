@@ -79,7 +79,7 @@ describe("reinicialização controlada da solução", () => {
     expect(preview.totalRecords).toBe(3);
     expect(result.auditPreserved).toBe(true);
     expect(mocks.assertSuperAdministrator).toHaveBeenCalledTimes(2);
-    expect(mocks.resetSolutionOperationalData).toHaveBeenCalledWith({ actorUserId: 45, scope: "operational", confirmation: SOLUTION_RESET_CONFIRMATIONS.operational, reason: "Preparar o ambiente para novo ciclo controlado." }, expect.objectContaining({ session: { userId: 45, jti, expiresAt: new Date(exp * 1000) } }));
+    expect(mocks.resetSolutionOperationalData).toHaveBeenCalledWith({ actorUserId: 45, scope: "operational", confirmation: SOLUTION_RESET_CONFIRMATIONS.operational, reason: "Preparar o ambiente para novo ciclo controlado." }, { session: { userId: 45, kind: "local", jti, expiresAt: new Date(exp * 1000) }, expectedActor: { role: "admin", operationalRole: "administrador", teamId: null } });
   });
 
   it("bloqueia prévia e reinicialização quando a validação de Super Administrador falha", async () => {
