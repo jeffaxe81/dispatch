@@ -238,6 +238,24 @@ export function assertLockedMutationTarget(
   if(!allowed)throw new TRPCError({code:"FORBIDDEN",message:"Escopo operacional revogado, expirado ou incompatível com o destino."});
 }
 
+/** A new team can be created only in an authorized organization/unit.
+ * A grant constrained to an existing team cannot authorize creating another. */
+export function assertLockedTeamCreationTarget(
+  scope: LockedMutationPermissionScope, organizationId: number | null, unitId: number | null, now = Date.now(),
+): void {
+  if (!scope.usesDynamicRoles) return;
+  const allowed = scope.grants.some(grant => {
+    if (!isCurrentGrant(grant, now) || !isRoleScopeAssignmentValid(grant)) return false;
+    if (isCanonicalGlobalScope(grant)) return true;
+    if (organizationId === null || grant.organizationId !== organizationId || grant.teamId !== null) return false;
+    if (grant.organizationalUnitId !== null && grant.organizationalUnitId !== unitId) return false;
+    return grant.defaultScope === "organizacao" ||
+      (["unidade", "departamento", "grupo"].includes(grant.defaultScope) && grant.organizationalUnitId !== null);
+  });
+  if (!allowed)
+    throw new TRPCError({ code: "FORBIDDEN", message: "Escopo operacional incompatível com a criação da equipe." });
+}
+
 export async function hasPermission(user: CurrentUser, permission: PermissionCode) {
   const snapshot = await getAccessSnapshot(user.id);
   return evaluatePermission({ active: user.active, operationalRole: user.operationalRole, hasDynamicAssignments: mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole) || requiresManagedProfile({ role: user.role, openId: user.openId, ownerOpenId: ENV.ownerOpenId, hasAssignmentHistory: snapshot.hasAssignmentHistory }), dynamicPermissions: snapshot.permissions }, permission);

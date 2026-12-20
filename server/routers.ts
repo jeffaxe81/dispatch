@@ -652,7 +652,7 @@ export const appRouter = router({
       .input(z.object({ code: z.string().trim().min(2).max(32), name: z.string().trim().min(3).max(160), agency: z.string().trim().min(3).max(160), organizationId: z.number().int().positive().nullable().optional(), organizationalUnitId: z.number().int().positive().nullable().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "teams.manage");
-        return createTeam({ ...input, actorUserId: ctx.user.id });
+        return createTeam({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateStatus: operationalProcedure
       .input(z.object({ teamId: z.number().int().positive(), status: z.enum(["disponivel", "em_deslocamento", "em_atendimento", "pausada", "indisponivel"]) }))

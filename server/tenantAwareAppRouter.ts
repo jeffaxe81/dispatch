@@ -291,7 +291,7 @@ const tenantOverrides = router({
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "teams.manage");
         const tenantId = await tenantFor(ctx);
-        return createTeamForTenant(tenantId, { ...input, actorUserId: ctx.user.id });
+        return createTeamForTenant(tenantId, { ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateStatus: operationalProcedure.input(z.object({ teamId: z.number().int().positive(), status: z.enum(["disponivel", "em_deslocamento", "em_atendimento", "pausada", "indisponivel"]) })).mutation(async ({ ctx, input }) => {
       const tenantId = await tenantFor(ctx);

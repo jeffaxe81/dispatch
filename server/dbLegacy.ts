@@ -2146,9 +2146,40 @@ export async function reconcileOperationalRoleWithAssignments(user: User): Promi
   return (await db.select().from(users).where(eq(users.id, user.id)).limit(1))[0] ?? user;
 }
 
-export async function createTeam(input: { code: string; name: string; agency: string; organizationId?: number | null; organizationalUnitId?: number | null; actorUserId: number }) {
+export async function createTeam(input: { code: string; name: string; agency: string; organizationId?: number | null; organizationalUnitId?: number | null; actorUserId: number; session: LocalSessionIdentity; expectedActor: IncidentWriteActorSnapshot }) {
   const db = await requireDb();
   return db.transaction(async tx => {
+    // A create has no existing team to authorize. Lock the current actor,
+    // session and grants before resolving its proposed organization/unit.
+    const [actor] = await tx.select({
+      id: users.id, active: users.active, openId: users.openId, role: users.role,
+      operationalRole: users.operationalRole, teamId: users.teamId,
+    }).from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update");
+    await assertOperationalSessionAtWriteBoundary({
+      identity: input.session, actorUserId: input.actorUserId,
+      lockUser: async () => actor,
+      lockSession: async () => (await tx.select({
+        userId: localAuthSessions.userId, expiresAt: localAuthSessions.expiresAt,
+        revokedAt: localAuthSessions.revokedAt,
+      }).from(localAuthSessions)
+        .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
+        .limit(1).for("update"))[0],
+    });
+    const liveActor = assertIncidentWriteActor(actor, input.expectedActor);
+    const { getLockedMutationPermission, assertLockedTeamCreationTarget } = await import("./accessControl");
+    const scope = await getLockedMutationPermission(tx, liveActor, "teams.manage");
+    const organizationId = input.organizationId ?? undefined;
+    const unitId = input.organizationalUnitId ?? null;
+    await assertMutationTarget(tx, undefined, undefined, organizationId, input.session);
+    if (unitId !== null) {
+      const [unit] = await tx.select({ active: organizationalUnits.active, organizationId: organizationalUnits.organizationId })
+        .from(organizationalUnits).where(eq(organizationalUnits.id, unitId)).limit(1).for("share");
+      if (organizationId === undefined || !unit?.active || unit.organizationId !== organizationId)
+        throw new TRPCError({ code: "FORBIDDEN", message: "Vínculo da unidade organizacional indisponível ou incompatível." });
+    }
+    if (!Number.isFinite(input.session.expiresAt.getTime()) || input.session.expiresAt.getTime() <= Date.now())
+      throw new TRPCError({ code: "UNAUTHORIZED", message: "Sessão expirada. Entre novamente." });
+    assertLockedTeamCreationTarget(scope, organizationId ?? null, unitId);
     const [created] = await tx.insert(teams).values({ code: input.code, name: input.name, agency: input.agency, organizationId: input.organizationId ?? null, organizationalUnitId: input.organizationalUnitId ?? null }).$returningId();
     await tx.insert(auditLogs).values({
       resourceType: "team",

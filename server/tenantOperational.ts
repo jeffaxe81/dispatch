@@ -160,7 +160,9 @@ export async function listTeamsForTenant(tenantId: number, teamId?: number) {
 }
 
 export async function createTeamForTenant(tenantId: number, input: Omit<Parameters<typeof createTeam>[0], "organizationId"> & { organizationId?: number | null }) {
-  if (input.organizationId && input.organizationId !== tenantId) throw new TRPCError({ code: "FORBIDDEN", message: "Não é permitido criar equipe em outra empresa." });
+  if (!Number.isSafeInteger(tenantId) || tenantId <= 0 ||
+      (input.organizationId != null && input.organizationId !== tenantId))
+    throw new TRPCError({ code: "FORBIDDEN", message: "Não é permitido criar equipe em outra empresa." });
   return createTeam({ ...input, organizationId: tenantId });
 }
 

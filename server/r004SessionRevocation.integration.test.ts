@@ -20,7 +20,7 @@ import { evidenceRecoveryReason } from "./evidenceReconciliation";
 import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
-import { createIncidentForTenant, createVehicleForTenant } from "./tenantOperational";
+import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant } from "./tenantOperational";
 import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
@@ -1719,6 +1719,45 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     }
     return { organization, otherOrganization, team, role, permission, actors };
   }
+
+  it("creates teams only within the current authorized organization and active unit, with no denied audit", async () => {
+    const f = await teamMutationFixture();
+    const [unit] = await db.insert(organizationalUnits).values({
+      organizationId: f.organization.id, type: "unidade", code: "tw-unit-" + randomUUID().slice(0, 12), name: "Synthetic authorized unit",
+    }).$returningId();
+    const [foreignUnit] = await db.insert(organizationalUnits).values({
+      organizationId: f.otherOrganization.id, type: "unidade", code: "tw-other-unit-" + randomUUID().slice(0, 12), name: "Synthetic foreign unit",
+    }).$returningId();
+    const [first, second] = f.actors;
+    const input = { code: "tw-create-" + randomUUID().slice(0, 12), name: "Synthetic team creation", agency: "CI", organizationalUnitId: unit.id };
+    const auditCount = async (actorUserId: number) =>
+      (await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType, "team"), eq(auditLogs.action, "create"), eq(auditLogs.actorUserId, actorUserId)))).length;
+    const created = await createTeamForTenant(f.organization.id, { ...input, ...first });
+    const [row] = await db.select().from(teams).where(eq(teams.id, created.id));
+    expect(row.organizationId).toBe(f.organization.id);
+    expect(row.organizationalUnitId).toBe(unit.id);
+    expect(await auditCount(first.actorUserId)).toBe(1);
+
+    const deniedInput = { ...input, code: "tw-denied-" + randomUUID().slice(0, 12) };
+    const denied = async (action: () => Promise<unknown>, code: "FORBIDDEN" | "UNAUTHORIZED" = "FORBIDDEN") => {
+      await expect(action()).rejects.toMatchObject({ code });
+      expect(await db.select().from(teams).where(eq(teams.code, deniedInput.code))).toHaveLength(0);
+      expect(await auditCount(first.actorUserId)).toBe(1);
+      expect(await auditCount(second.actorUserId)).toBe(0);
+    };
+    await denied(() => createTeamForTenant(f.otherOrganization.id, { ...deniedInput, ...first, organizationalUnitId: foreignUnit.id }));
+    await denied(() => createTeamForTenant(f.organization.id, { ...deniedInput, ...first, organizationalUnitId: foreignUnit.id }));
+    await db.update(organizationalUnits).set({ active: false }).where(eq(organizationalUnits.id, unit.id));
+    await denied(() => createTeamForTenant(f.organization.id, { ...deniedInput, ...first }));
+    await db.update(organizationalUnits).set({ active: true }).where(eq(organizationalUnits.id, unit.id));
+    await db.update(userRoleAssignments).set({ teamId: f.team.id }).where(eq(userRoleAssignments.userId, second.actorUserId));
+    await denied(() => createTeamForTenant(f.organization.id, { ...deniedInput, ...second }));
+    await db.update(userRoleAssignments).set({ teamId: null }).where(eq(userRoleAssignments.userId, second.actorUserId));
+    await db.update(localAuthSessions).set({ revokedAt: new Date() }).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(first.session.jti)));
+    await denied(() => createTeamForTenant(f.organization.id, { ...deniedInput, ...first }), "UNAUTHORIZED");
+    await db.delete(rolePermissions).where(and(eq(rolePermissions.roleId, f.role.id), eq(rolePermissions.permissionId, f.permission.id)));
+    await denied(() => createTeamForTenant(f.organization.id, { ...deniedInput, ...second }));
+  }, 35000);
 
   it("denies team status and shift writes after tenant transfer, session revocation or grant removal", async () => {
     const f = await teamMutationFixture();

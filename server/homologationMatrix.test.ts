@@ -133,7 +133,7 @@ describe("matriz controlada de homologação", () => {
     expect(exported).toEqual([{ codigo: "HOMOLOG-41", situacao: "triagem", prioridade: "alta", tipificacao: "Teste controlado", endereco: "Endereço sintético", equipe: "EQ-H", criadoEm: "2026-08-21T00:00:00.000Z" }]);
     expect(mocks.assertPermission.mock.calls.map(([, permission]) => permission)).toEqual(expect.arrayContaining(["occurrences.view", "occurrences.create", "teams.manage", "vehicles.manage", "audit.view", "reports.export"]));
     expect(mocks.createIncident).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, session: expect.objectContaining(fixture.identity) }));
-    expect(mocks.createTeam).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901 }));
+    expect(mocks.createTeam).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, session: expect.objectContaining(fixture.identity) }));
     expect(mocks.createVehicle).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901 }));
   });
 
