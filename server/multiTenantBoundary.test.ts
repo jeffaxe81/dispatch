@@ -47,10 +47,18 @@ describe("fronteira multi-tenant do núcleo operacional", () => {
   });
 
   it("vincula ocorrências confirmadas por integração à empresa ativa", () => {
-    expect(typedTenantRouter).toContain("confirmExternalIncidentReviewForTenant");
-    expect(typedTenantRouter).toContain("requireActiveTenant");
-    expect(tenantExternalReview).toContain("incidentTenantScopes");
+    const route = routers.slice(routers.indexOf("externalReviews: router("), routers.indexOf("connections: router("));
+    const persistence = dbLegacy.slice(dbLegacy.indexOf("export async function confirmExternalIncidentReview("), dbLegacy.indexOf("export async function recordAlrtIngressTestAttempt("));
+    expect(typedTenantRouter).toContain("= runtimeTenantAwareAppRouter as unknown as");
+    expect(typedTenantRouter).not.toContain("confirmExternalIncidentReviewForTenant");
+    expect(route).toContain("requireActiveTenant(ctx.user, ctx.req)");
+    expect(route).toContain('assertOrganizationPermission(ctx.user, "occurrences.create", organizationId)');
+    expect(route).toContain("requireOperationalSessionIdentity(ctx.req, ctx.user.id)");
+    expect(persistence).toContain("db.transaction(async tx");
+    expect(persistence).toContain("scope.organizationId !== input.organizationId");
+    expect(persistence).toContain("tx.insert(incidentTenantScopes).values({ incidentId: incident.id, organizationId: input.organizationId })");
     expect(tenantExternalReview).toContain("organizationId: input.tenantId");
+    expect(tenantExternalReview).not.toContain("getDb");
   });
 
   it("faz backfill apenas quando a organização pode ser determinada", () => {

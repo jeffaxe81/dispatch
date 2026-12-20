@@ -7,6 +7,10 @@ import type { TrpcContext } from "./_core/context";
 
 const mocks = vi.hoisted(() => ({
   assertPermission: vi.fn(),
+  assertGlobalPermission: vi.fn(),
+  assertOrganizationPermission: vi.fn(),
+  requireActiveTenant: vi.fn(),
+  listProfilePhotoReconciliationCandidates: vi.fn(),
   assertSuperAdministrator: vi.fn(),
   resolveAuthorizedTeamFilter: vi.fn(),
   getDashboardData: vi.fn(),
@@ -28,8 +32,15 @@ const mocks = vi.hoisted(() => ({
 vi.mock("./accessControl", async importOriginal => ({
   ...(await importOriginal<typeof import("./accessControl")>()),
   assertPermission: mocks.assertPermission,
+  assertGlobalPermission: mocks.assertGlobalPermission,
+  assertOrganizationPermission: mocks.assertOrganizationPermission,
   assertSuperAdministrator: mocks.assertSuperAdministrator,
   resolveAuthorizedTeamFilter: mocks.resolveAuthorizedTeamFilter,
+}));
+
+vi.mock("./tenantOperational", async importOriginal => ({
+  ...(await importOriginal<typeof import("./tenantOperational")>()),
+  requireActiveTenant: mocks.requireActiveTenant,
 }));
 
 vi.mock("./db", async importOriginal => ({
@@ -48,6 +59,7 @@ vi.mock("./db", async importOriginal => ({
   updateGeneralMapSettings: mocks.updateGeneralMapSettings,
   listExternalIncidentReviews: mocks.listExternalIncidentReviews,
   confirmExternalIncidentReview: mocks.confirmExternalIncidentReview,
+  listProfilePhotoReconciliationCandidates: mocks.listProfilePhotoReconciliationCandidates,
 }));
 
 import { appRouter } from "./routers";
@@ -100,6 +112,10 @@ describe("matriz controlada de homologação", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.assertPermission.mockResolvedValue(undefined);
+    mocks.assertGlobalPermission.mockResolvedValue(undefined);
+    mocks.assertOrganizationPermission.mockResolvedValue(undefined);
+    mocks.requireActiveTenant.mockResolvedValue(11);
+    mocks.listProfilePhotoReconciliationCandidates.mockResolvedValue({ rows: [], total: 0 });
     mocks.assertSuperAdministrator.mockResolvedValue(undefined);
     mocks.resolveAuthorizedTeamFilter.mockImplementation(async (user: unknown, teamId: number | undefined, permission: string) => { await mocks.assertPermission(user, permission); return teamId; });
     mocks.getDashboardData.mockResolvedValue({ counters: {}, queue: [], teams: [], map: { incidents: [], teams: [] } });
@@ -171,14 +187,43 @@ describe("matriz controlada de homologação", () => {
     expect(mocks.updateGeneralMapSettings).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, fallbackMode: "automatic" }), expect.objectContaining({ session: expect.objectContaining(fixture.identity) }));
   });
 
-  it("exige a permissão de ocorrência para confirmar uma prévia externa", async () => {
-    const caller = appRouter.createCaller(context());
+  it("exige escopo global para listar e organização, sessão e permissão para confirmar uma prévia externa", async () => {
+    const fixture = await signedFixture();
+    const caller = appRouter.createCaller(context(true, fixture.cookie));
 
     await expect(caller.integrations.externalReviews.list()).resolves.toEqual([{ review: { id: 77, status: "pendente" }, workflowName: "ALRT" }]);
     await expect(caller.integrations.externalReviews.confirm({ reviewId: 77 })).resolves.toEqual({ reviewId: 77, incident: { id: 88, code: "HML-88" } });
 
-    expect(mocks.assertPermission.mock.calls.map(([, permission]) => permission)).toEqual(["integrations.view", "occurrences.create"]);
-    expect(mocks.confirmExternalIncidentReview).toHaveBeenCalledWith({ reviewId: 77, actorUserId: 901 });
+    expect(mocks.assertGlobalPermission).toHaveBeenCalledWith(expect.objectContaining({ id: 901 }), "integrations.view");
+    expect(mocks.assertPermission.mock.calls.map(([, permission]) => permission)).toEqual(["occurrences.create"]);
+    expect(mocks.requireActiveTenant).toHaveBeenCalledTimes(1);
+    expect(mocks.assertOrganizationPermission).toHaveBeenCalledWith(expect.objectContaining({ id: 901 }), "occurrences.create", 11);
+    expect(mocks.confirmExternalIncidentReview).toHaveBeenCalledWith({ reviewId: 77, actorUserId: 901, organizationId: 11 }, {
+      expectedActor: { role: "admin", operationalRole: "administrador", teamId: null },
+      session: fixture.identity,
+    });
+  });
+
+  it("nega prévias externas sem escopo global, organização integral ou sessão válida antes do escritor", async () => {
+    mocks.assertGlobalPermission.mockRejectedValueOnce(new TRPCError({ code: "FORBIDDEN" }));
+    const fixture = await signedFixture();
+    const caller = appRouter.createCaller(context(true, fixture.cookie));
+    await expect(caller.integrations.externalReviews.list()).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(mocks.listExternalIncidentReviews).not.toHaveBeenCalled();
+
+    mocks.assertOrganizationPermission.mockRejectedValueOnce(new TRPCError({ code: "FORBIDDEN" }));
+    await expect(caller.integrations.externalReviews.confirm({ reviewId: 77 })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(appRouter.createCaller(context()).integrations.externalReviews.confirm({ reviewId: 77 })).rejects.toThrow("Sessão de operação inválida");
+    expect(mocks.confirmExternalIncidentReview).not.toHaveBeenCalled();
+  });
+
+  it("restringe a consulta de reconciliação de fotos ao Super Administrador", async () => {
+    const caller = appRouter.createCaller(context());
+    mocks.assertSuperAdministrator.mockRejectedValueOnce(new TRPCError({ code: "FORBIDDEN" }));
+    await expect(caller.settings.profilePhotoRecovery({ page: 1, pageSize: 25 })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(mocks.listProfilePhotoReconciliationCandidates).not.toHaveBeenCalled();
+    await expect(caller.settings.profilePhotoRecovery({ page: 1, pageSize: 25 })).resolves.toEqual({ rows: [], total: 0 });
+    expect(mocks.listProfilePhotoReconciliationCandidates).toHaveBeenCalledWith({ page: 1, pageSize: 25 });
   });
 
   it("bloqueia toda procedure operacional para uma conta inativa antes de qualquer consulta", async () => {
