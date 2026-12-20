@@ -1,10 +1,10 @@
-import { and, count, desc, eq, exists, gte, inArray, isNotNull, like, lt, lte, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, exists, gte, inArray, isNotNull, like, lt, lte, or, sql, type SQL } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidents, organizations, teams, users, vehicles, type User } from "../drizzle/schema";
 import type { IncidentPriority, IncidentStatus } from "../shared/operations";
 import { ENV } from "./_core/env";
-import { getAccessSnapshot } from "./accessControl";
+import { assertTeamScope, getAccessSnapshot, getPermissionScope, type PermissionCode } from "./accessControl";
 import { managedProfileUnavailable } from "./managedProfilePolicy";
 import { isCanonicalGlobalScope } from "./accessPolicies";
 import { withIncidentStageEntry } from "./incidentStageMetrics";
@@ -150,11 +150,39 @@ export async function createIncidentForTenant(tenantId: number, input: Omit<Para
   return createIncident({ ...input, organizationId: tenantId });
 }
 
-export async function listTeamsForTenant(tenantId: number, teamId?: number) {
+/**
+ * Build a predicate from the actual permission grants, not the actor's
+ * legacy role alone. Apply the unit/team restrictions when SQL reads the
+ * rows, so a team moved after authorization cannot leak into the result.
+ * undefined means integral tenant scope; a false predicate means no scope.
+ */
+export async function resolveTenantTeamReadScope(user: CurrentUser, tenantId: number, permission: PermissionCode): Promise<SQL | undefined> {
+  const { usesDynamicRoles, grants } = await getPermissionScope(user, permission);
+  const integral = !usesDynamicRoles || grants.some(grant => isCanonicalGlobalScope(grant) ||
+    (grant.defaultScope === "organizacao" && grant.organizationId === tenantId &&
+      grant.organizationalUnitId === null && grant.teamId === null));
+  const dynamicScope = integral ? undefined : or(...grants.flatMap(grant => {
+    // getPermissionScope has already rejected invalid scope assignments.
+    if (grant.defaultScope === "global" ||
+        (grant.organizationId !== null && grant.organizationId !== tenantId)) return [];
+    const conditions: SQL[] = [];
+    if (grant.organizationalUnitId !== null) conditions.push(eq(teams.organizationalUnitId, grant.organizationalUnitId));
+    if (grant.teamId !== null) conditions.push(eq(teams.id, grant.teamId));
+    const predicate = and(...conditions);
+    return predicate ? [predicate] : [];
+  })) ?? sql`0 = 1`;
+  if (user.operationalRole === "agente") {
+    if (!user.teamId) return sql`0 = 1`;
+    await assertTeamScope(user, user.teamId, permission, tenantId);
+    return and(eq(teams.id, user.teamId), dynamicScope);
+  }
+  return dynamicScope;
+}
+
+export async function listTeamsForTenant(tenantId: number, teamScope?: number | SQL) {
   const db = await requireDb();
-  const where = teamId
-    ? and(eq(teams.active, true), eq(teams.organizationId, tenantId), eq(teams.id, teamId))
-    : and(eq(teams.active, true), eq(teams.organizationId, tenantId));
+  const scope = typeof teamScope === "number" ? eq(teams.id, teamScope) : teamScope;
+  const where = and(eq(teams.active, true), eq(teams.organizationId, tenantId), scope);
   // A historical vehicle/team association is not a tenant grant. Restrict
   // the nullable join itself so teams without a visible vehicle stay visible
   // and foreign/unscoped vehicles cannot expose metadata or multiply rows.
@@ -194,19 +222,18 @@ export async function createVehicleForTenant(tenantId: number, input: Omit<Param
   return createVehicle({ ...input, organizationId: tenantId });
 }
 
-export async function getDashboardDataForTenant(tenantId: number, teamId?: number) {
+export async function getDashboardDataForTenant(tenantId: number, teamScope?: number | SQL) {
   const db = await requireDb();
-  if (teamId) await assertTeamTenant(tenantId, teamId);
+  if (typeof teamScope === "number") await assertTeamTenant(tenantId, teamScope);
   const activeStatuses: IncidentStatus[] = ["triagem", "aguardando_despacho", "despachada", "aceita", "em_atendimento", "pausada"];
-  const incidentScope = teamId
-    ? and(eq(incidentTenantScopes.organizationId, tenantId), inArray(incidents.status, activeStatuses), eq(incidents.assignedTeamId, teamId))
-    : and(eq(incidentTenantScopes.organizationId, tenantId), inArray(incidents.status, activeStatuses));
-  const acceptedScope = teamId
-    ? and(eq(incidentTenantScopes.organizationId, tenantId), isNotNull(incidents.acceptedAt), eq(incidents.assignedTeamId, teamId))
-    : and(eq(incidentTenantScopes.organizationId, tenantId), isNotNull(incidents.acceptedAt));
-  const availabilityScope = teamId
-    ? and(eq(teams.active, true), eq(teams.status, "disponivel"), eq(teams.organizationId, tenantId), eq(teams.id, teamId))
-    : and(eq(teams.active, true), eq(teams.status, "disponivel"), eq(teams.organizationId, tenantId));
+  const availabilityTeamScope = typeof teamScope === "number" ? eq(teams.id, teamScope) : teamScope;
+  // The predicate is correlated with current team membership and tenant.
+  const incidentTeamScope = availabilityTeamScope === undefined ? undefined
+    : exists(db.select({ id: teams.id }).from(teams).where(and(
+        eq(teams.id, incidents.assignedTeamId), eq(teams.organizationId, tenantId), availabilityTeamScope)));
+  const incidentScope = and(eq(incidentTenantScopes.organizationId, tenantId), inArray(incidents.status, activeStatuses), incidentTeamScope);
+  const acceptedScope = and(eq(incidentTenantScopes.organizationId, tenantId), isNotNull(incidents.acceptedAt), incidentTeamScope);
+  const availabilityScope = and(eq(teams.active, true), eq(teams.status, "disponivel"), eq(teams.organizationId, tenantId), availabilityTeamScope);
   const scopedIncidents = db.select({ incident: incidents }).from(incidents).innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id));
   const [activeRows, availableRows, acceptedRows, queueRows] = await Promise.all([
     db.select({ total: count() }).from(incidents).innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id)).where(incidentScope),

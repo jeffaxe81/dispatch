@@ -3139,3 +3139,103 @@ describe("R004 tenant-safe team and vehicle read model", () => {
     expect(await db.select().from(vehicleTenantScopes).where(eq(vehicleTenantScopes.vehicleId, scopeless.id))).toHaveLength(0);
   }, 15_000);
 });
+
+
+describe("R004 dashboard and map permission scope", () => {
+  it("filters dashboard counters, incident queue and teams by each user's actual unit scope", async () => {
+    const { rootRouter } = await import("./rootRouter");
+    const f = await fixture();
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const [orgA, orgB] = await db.insert(organizations).values([
+      { code: "dash-a-" + suffix, name: "Synthetic A" },
+      { code: "dash-b-" + suffix, name: "Synthetic B" },
+    ]).$returningId();
+    const [unitA, unitB, emptyUnit] = await db.insert(organizationalUnits).values([
+      { organizationId: orgA.id, type: "unidade", code: "a-" + suffix, name: "Unit A" },
+      { organizationId: orgA.id, type: "unidade", code: "b-" + suffix, name: "Unit B" },
+      { organizationId: orgA.id, type: "unidade", code: "e-" + suffix, name: "Empty Unit" },
+    ]).$returningId();
+    const [teamA1, teamA2, teamB, foreign] = await db.insert(teams).values([
+      { code: "dash-a1-" + suffix, name: "A1", agency: "CI", organizationId: orgA.id, organizationalUnitId: unitA.id },
+      { code: "dash-a2-" + suffix, name: "A2", agency: "CI", organizationId: orgA.id, organizationalUnitId: unitA.id },
+      { code: "dash-b1-" + suffix, name: "B1", agency: "CI", organizationId: orgA.id, organizationalUnitId: unitB.id },
+      { code: "dash-f1-" + suffix, name: "Foreign", agency: "CI", organizationId: orgB.id },
+    ]).$returningId();
+    const [unitRole, orgRole] = await db.insert(accessRoles).values([
+      { code: "dash-unit-" + suffix, name: "Synthetic unit supervisor", defaultScope: "unidade" },
+      { code: "dash-org-" + suffix, name: "Synthetic organization supervisor", defaultScope: "organizacao" },
+    ]).$returningId();
+    for (const code of ["occurrences.view", "teams.view"]) {
+      const [existing] = await db.select({ id: accessPermissions.id }).from(accessPermissions)
+        .where(eq(accessPermissions.code, code)).limit(1);
+      const permission = existing ?? (await db.insert(accessPermissions).values({
+        code, resource: code.split(".")[0], action: "view",
+      }).$returningId())[0];
+      await db.insert(rolePermissions).values([
+        { roleId: unitRole.id, permissionId: permission.id },
+        { roleId: orgRole.id, permissionId: permission.id },
+      ]);
+    }
+    const [scoped, empty, whole] = await db.insert(users).values([
+      { openId: "dash-scoped-" + suffix, operationalRole: "supervisor", passwordHash: syntheticHash },
+      { openId: "dash-empty-" + suffix, operationalRole: "supervisor", passwordHash: syntheticHash },
+      { openId: "dash-whole-" + suffix, operationalRole: "supervisor", passwordHash: syntheticHash },
+    ]).$returningId();
+    await assignUserRole({ userId: scoped.id, roleId: unitRole.id, organizationId: orgA.id, organizationalUnitId: unitA.id, actorUserId: f.other.id });
+    await assignUserRole({ userId: empty.id, roleId: unitRole.id, organizationId: orgA.id, organizationalUnitId: emptyUnit.id, actorUserId: f.other.id });
+    await assignUserRole({ userId: whole.id, roleId: orgRole.id, organizationId: orgA.id, actorUserId: f.other.id });
+    const common = {
+      category: "Synthetic", description: "Synthetic only", address: "Synthetic address",
+      latitude: "-27.0000000", longitude: "-48.0000000", createdByUserId: f.other.id,
+    };
+    const [incidentA1, incidentA2, incidentB, unassigned, incidentForeign] = await db.insert(incidents).values([
+      { ...common, code: "dash-a1-" + suffix, assignedTeamId: teamA1.id },
+      { ...common, code: "dash-a2-" + suffix, assignedTeamId: teamA2.id },
+      { ...common, code: "dash-b1-" + suffix, assignedTeamId: teamB.id },
+      { ...common, code: "dash-none-" + suffix },
+      { ...common, code: "dash-f1-" + suffix, assignedTeamId: foreign.id },
+    ]).$returningId();
+    await db.insert(incidentTenantScopes).values([
+      ...[incidentA1, incidentA2, incidentB, unassigned].map(incident => ({ incidentId: incident.id, organizationId: orgA.id })),
+      { incidentId: incidentForeign.id, organizationId: orgB.id },
+    ]);
+    const caller = async (id: number) => {
+      const [user] = await db.select().from(users).where(eq(users.id, id));
+      return rootRouter.createCaller({
+        user,
+        req: { headers: { "x-organization-id": String(orgA.id) } } as import("./_core/context").TrpcContext["req"],
+        res: {} as import("./_core/context").TrpcContext["res"],
+      });
+    };
+    const sorted = (ids: number[]) => [...ids].sort((a,b)=>a-b);
+    const allowedCaller = await caller(scoped.id);
+    const dashboard = await allowedCaller.dashboard.summary();
+    expect(dashboard).toMatchObject({ activeIncidents: 2, availableTeams: 2 });
+    expect(sorted(dashboard.priorityQueue.map(incident => incident.id))).toEqual(sorted([incidentA1.id, incidentA2.id]));
+    expect(sorted((await allowedCaller.teams.list()).map(row => row.team.id))).toEqual(sorted([teamA1.id, teamA2.id]));
+
+    const emptyCaller = await caller(empty.id);
+    expect(await emptyCaller.dashboard.summary()).toMatchObject({ activeIncidents: 0, availableTeams: 0, priorityQueue: [] });
+    expect(await emptyCaller.teams.list()).toEqual([]);
+
+    const orgCaller = await caller(whole.id);
+    const orgDashboard = await orgCaller.dashboard.summary();
+    expect(orgDashboard).toMatchObject({ activeIncidents: 4, availableTeams: 3 });
+    expect(sorted(orgDashboard.priorityQueue.map(incident => incident.id)))
+      .toEqual(sorted([incidentA1.id, incidentA2.id, incidentB.id, unassigned.id]));
+    expect(sorted((await orgCaller.teams.list()).map(row => row.team.id))).toEqual(sorted([teamA1.id, teamA2.id, teamB.id]));
+
+    // A team moved out of the granted unit disappears from all read models.
+    await db.update(teams).set({ organizationalUnitId: unitB.id }).where(eq(teams.id, teamA2.id));
+    expect(await allowedCaller.dashboard.summary()).toMatchObject({ activeIncidents: 1, availableTeams: 1 });
+    expect((await allowedCaller.teams.list()).map(row => row.team.id)).toEqual([teamA1.id]);
+
+    // Even an organization-default role is narrowed by an explicit team ID.
+    await assignUserRole({ userId: scoped.id, roleId: orgRole.id, organizationId: orgA.id,
+      teamId: teamA2.id, actorUserId: f.other.id });
+    const teamCaller = await caller(scoped.id);
+    expect(await teamCaller.dashboard.summary()).toMatchObject({ activeIncidents: 1, availableTeams: 1 });
+    expect((await teamCaller.dashboard.summary()).priorityQueue.map(incident => incident.id)).toEqual([incidentA2.id]);
+    expect((await teamCaller.teams.list()).map(row => row.team.id)).toEqual([teamA2.id]);
+  }, 30_000);
+});

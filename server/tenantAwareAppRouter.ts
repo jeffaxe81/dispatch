@@ -44,6 +44,7 @@ import {
   listTeamsForTenant,
   listVehiclesForTenant,
   requireActiveTenant,
+  resolveTenantTeamReadScope,
 } from "./tenantOperational";
 
 const statusEnum = z.enum(INCIDENT_STATUSES);
@@ -72,10 +73,9 @@ const tenantOverrides = router({
   }),
   dashboard: router({
     summary: operationalProcedure.query(async ({ ctx }) => {
-      await assertPermission(ctx.user, "occurrences.view");
       const tenantId = await tenantFor(ctx);
-      const teamId = ctx.user.operationalRole === "agente" ? ctx.user.teamId ?? -1 : undefined;
-      return getDashboardDataForTenant(tenantId, teamId);
+      const scope = await resolveTenantTeamReadScope(ctx.user, tenantId, "occurrences.view");
+      return getDashboardDataForTenant(tenantId, scope);
     }),
   }),
   reports: router({
@@ -280,11 +280,9 @@ const tenantOverrides = router({
   }),
   teams: router({
     list: operationalProcedure.query(async ({ ctx }) => {
-      await assertPermission(ctx.user, "teams.view");
       const tenantId = await tenantFor(ctx);
-      const teamId = ctx.user.operationalRole === "agente" ? ctx.user.teamId ?? -1 : undefined;
-      if (teamId && teamId > 0) await assertTeamTenant(tenantId, teamId);
-      return listTeamsForTenant(tenantId, teamId);
+      const scope = await resolveTenantTeamReadScope(ctx.user, tenantId, "teams.view");
+      return listTeamsForTenant(tenantId, scope);
     }),
     create: operationalProcedure
       .input(z.object({ code: z.string().trim().min(2).max(32), name: z.string().trim().min(3).max(160), agency: z.string().trim().min(3).max(160), organizationId: z.number().int().positive().nullable().optional(), organizationalUnitId: z.number().int().positive().nullable().optional() }))
