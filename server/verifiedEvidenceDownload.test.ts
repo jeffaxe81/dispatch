@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const signer = vi.hoisted(()=>vi.fn());
 vi.mock("./storage",()=>({storageGetSignedUrl:signer}));
 vi.mock("./_core/env",()=>({ENV:{forgeApiUrl:"https://forge.example"}}));
-import { approvedEvidenceDownloadUrl, readVerifiedEvidence } from "./verifiedEvidenceDownload";
+import { approvedEvidenceDownloadUrl, readVerifiedEvidence, readPrivateProfilePhoto } from "./verifiedEvidenceDownload";
 const bytes=Buffer.from("%PDF-example");
 const ref={byteSize:bytes.length,contentType:"application/pdf",digest:createHash("sha256").update(bytes).digest("hex")};
 beforeEach(()=>{signer.mockReset();signer.mockResolvedValue("https://forge.example/object?synthetic=token");vi.stubEnv("BUILT_IN_FORGE_DOWNLOAD_ORIGINS","");});
@@ -40,5 +40,33 @@ describe("verified private downloads",()=>{
   it("rejects invalid lengths without requesting a signed URL",async()=>{
     await expect(readVerifiedEvidence("test",{...ref,byteSize:8*1024*1024+1})).rejects.toThrow();
     expect(signer).not.toHaveBeenCalled();
+  });
+});
+
+describe("private profile photo downloads",()=>{
+  const photo=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+  it("reads bounded image bytes inline without trusting a second GET",async()=>{
+    const get=vi.fn().mockResolvedValue(new Response(photo,{headers:{"content-type":"image/png","content-length":String(photo.length)}}));
+    vi.stubGlobal("fetch",get);
+    expect(await readPrivateProfilePhoto("test","image/png")).toEqual(photo);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledWith(expect.any(URL),expect.objectContaining({redirect:"error",cache:"no-store"}));
+  });
+  it.each([
+    {label:"wrong MIME",body:photo,headers:{"content-type":"text/html"}},
+    {label:"invalid signature",body:Buffer.from("<html>"),headers:{"content-type":"image/png"}},
+    {label:"excess streamed size",body:Buffer.alloc(2*1024*1024+1),headers:{"content-type":"image/png"}},
+    {label:"excess declared size",body:photo,headers:{"content-type":"image/png","content-length":"2097153"}},
+    {label:"wrong declared size",body:photo,headers:{"content-type":"image/png","content-length":"9"}},
+    {label:"compressed response",body:photo,headers:{"content-type":"image/png","content-encoding":"gzip"}},
+  ])("rejects $label",async({body,headers})=>{
+    vi.stubGlobal("fetch",vi.fn().mockResolvedValue(new Response(body,{headers:headers as Record<string,string>})));
+    await expect(readPrivateProfilePhoto("test","image/png")).rejects.toThrow();
+  });
+  it("rejects an unapproved photo URL before fetch",async()=>{
+    signer.mockResolvedValue("https://unapproved.example/object");
+    const get=vi.fn();vi.stubGlobal("fetch",get);
+    await expect(readPrivateProfilePhoto("test","image/png")).rejects.toThrow();
+    expect(get).not.toHaveBeenCalled();
   });
 });

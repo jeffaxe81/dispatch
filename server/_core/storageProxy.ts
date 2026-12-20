@@ -2,8 +2,8 @@ import type { Express } from "express";
 import { assertCanReadIncident } from "../authorization";
 import { assertOrganizationPermission, assertPermission, assertTeamScope } from "../accessControl";
 import { parseTenantHeader, requireActiveTenant } from "../tenantOperational";
-import { getStoredObjectAuthorization, getIncidentEvidenceDownloadDigest, revalidateIncidentEvidenceDownload } from "../db";
-import { readVerifiedEvidence } from "../verifiedEvidenceDownload";
+import { getStoredObjectAuthorization, getIncidentEvidenceDownloadDigest, revalidateIncidentEvidenceDownload, revalidateProfilePhotoDownload } from "../db";
+import { readVerifiedEvidence, readPrivateProfilePhoto, isPrivateProfilePhotoContentType } from "../verifiedEvidenceDownload";
 import { storageGetSignedUrl } from "../storage";
 import { authenticateLocalRequest, requireOperationalSessionIdentity } from "../localAuth";
 import { TRPCError } from "@trpc/server";
@@ -40,6 +40,29 @@ export function registerStorageProxy(app: Express) {
             res.status(403).send("Storage object unavailable");
             return;
           }
+          if (!isPrivateProfilePhotoContentType(owner.contentType)) {
+            res.status(409).send("Profile photo metadata unavailable");
+            return;
+          }
+          const session = await requireOperationalSessionIdentity(req,user.id);
+          let bytes:Buffer;
+          try {
+            bytes = await readPrivateProfilePhoto(key,owner.contentType);
+          } catch {
+            console.warn("[StorageProxy] profile photo download verification failed");
+            res.status(502).send("Profile photo download could not be verified");
+            return;
+          }
+          await revalidateProfilePhotoDownload({storageKey:key,session,
+            profile:{ownerUserId:owner.ownerUserId,contentType:owner.contentType,updatedAt:owner.updatedAt}});
+          // Inline for existing <img> clients; never issue a private redirect
+          // or disclose headers/bytes before the final authorization.
+          res.set("X-Content-Type-Options","nosniff");
+          res.set("Content-Security-Policy","sandbox");
+          res.type(owner.contentType);
+          res.set("Content-Length",String(bytes.length));
+          res.status(200).end(req.method==="HEAD"?undefined:bytes);
+          return;
         } else {
           // Downloads opened as browser links may not carry a tenant header.
           // Resolve the owning tenant from the committed incident, validate

@@ -1265,9 +1265,13 @@ export type EvidenceDownloadReference = {
   id: number; incidentId: number; fileName: string; contentType: string; byteSize: number;
 };
 
+export type ProfilePhotoDownloadReference = {
+  ownerUserId: number; contentType: string | null; updatedAt: Date | null;
+};
+
 export type StoredObjectAuthorization =
   | { kind: "incident_evidence"; organizationId: number; incident: typeof incidents.$inferSelect; evidence: EvidenceDownloadReference }
-  | { kind: "profile_photo"; ownerUserId: number };
+  | ({ kind: "profile_photo" } & ProfilePhotoDownloadReference);
 
 /**
  * Resolve a private storage key back to the resource that owns it. Signed URLs
@@ -1292,13 +1296,53 @@ export async function getStoredObjectAuthorization(storageKey: string): Promise<
     return { kind: "incident_evidence", organizationId, ...reference };
   }
 
-  const profile = (await db
-    .select({ ownerUserId: userProfiles.userId })
+  const profiles = await db
+    .select({ ownerUserId: userProfiles.userId, storageKey: userProfiles.avatarStorageKey,
+      contentType: userProfiles.avatarContentType, updatedAt: userProfiles.avatarUpdatedAt })
     .from(userProfiles)
     .where(eq(userProfiles.avatarStorageKey, storageKey))
-    .limit(1))[0];
-  if (profile) return { kind: "profile_photo", ownerUserId: profile.ownerUserId };
-  return null;
+    .limit(2);
+  // Storage names are case-sensitive even when a MySQL collation is not.
+  // Ambiguous/aliased references must never authorize an arbitrary first row.
+  const profile = profiles[0];
+  if (profiles.length !== 1 || !profile || profile.storageKey !== storageKey) return null;
+  return { kind: "profile_photo", ownerUserId: profile.ownerUserId,
+    contentType: profile.contentType, updatedAt: profile.updatedAt };
+}
+
+/** Own-profile reads remain independent of tenant/grants, but the live
+ * account, session and exact photo reference must still authorize release
+ * after provider I/O. Never lock database rows across the network GET. */
+export async function revalidateProfilePhotoDownload(input: {
+  storageKey: string; session: LocalSessionIdentity; profile: ProfilePhotoDownloadReference;
+}): Promise<void> {
+  const db = await requireDb();
+  const deny = () => new TRPCError({code:"FORBIDDEN",message:"Storage object unavailable"});
+  await db.transaction(async tx => {
+    await assertOperationalSessionAtWriteBoundary({
+      identity: input.session,
+      actorUserId: input.profile.ownerUserId,
+      lockUser: async () => (await tx.select({id:users.id,active:users.active}).from(users)
+        .where(eq(users.id,input.profile.ownerUserId)).limit(1).for("share"))[0],
+      lockSession: async () => (await tx.select({
+        userId:localAuthSessions.userId,expiresAt:localAuthSessions.expiresAt,revokedAt:localAuthSessions.revokedAt,
+      }).from(localAuthSessions).where(eq(localAuthSessions.sessionHash,hashLocalSessionId(input.session.jti)))
+        .limit(1).for("share"))[0],
+    });
+    // The same key must not have become incident evidence during the GET.
+    const evidence = await tx.select({id:incidentEvidence.id}).from(incidentEvidence)
+      .where(eq(incidentEvidence.storageKey,input.storageKey)).limit(1).for("share");
+    if (evidence.length) throw deny();
+    const refs = await tx.select({ownerUserId:userProfiles.userId,storageKey:userProfiles.avatarStorageKey,
+      contentType:userProfiles.avatarContentType,updatedAt:userProfiles.avatarUpdatedAt})
+      .from(userProfiles).where(eq(userProfiles.avatarStorageKey,input.storageKey)).limit(2).for("share");
+    const ref = refs[0];
+    if (refs.length !== 1 || !ref || ref.storageKey !== input.storageKey ||
+        ref.ownerUserId !== input.profile.ownerUserId || ref.contentType !== input.profile.contentType ||
+        ref.updatedAt?.getTime() !== input.profile.updatedAt?.getTime()) throw deny();
+    if (input.session.expiresAt.getTime() <= Date.now())
+      throw new TRPCError({code:"UNAUTHORIZED",message:"Sessão expirada."});
+  });
 }
 
 /** Require a matching immutable upload event and audit record. Never derive

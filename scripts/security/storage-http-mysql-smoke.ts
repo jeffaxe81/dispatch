@@ -141,7 +141,8 @@ async function main() {
           res.writeHead(401); res.end(); return;
         }
         const key = url.searchParams.get("path");
-        if (!key || !isReservedIncidentEvidenceKey(key)) {
+        if (!key || (!isReservedIncidentEvidenceKey(key) &&
+          !/^profile-photos\/\d+\/[0-9a-f-]{36}\.png$/.test(key))) {
           res.writeHead(400); res.end(); return;
         }
         // The presign endpoint may return a URL even when the object is absent.
@@ -760,6 +761,99 @@ async function main() {
       await conn.execute("UPDATE user_role_assignments SET organization_id=? WHERE user_id=? AND role_id=?", [organizationId,userId,uploadRoleId]);
     }
     console.log("PASS: evidence upload revalidates managed grant, team scope, expiration, active organization and original tenant before reservation and publication; denied uploads retain only reconciliation state, no evidence/event/audit.");
+
+    // Photo fixture only in disposable MySQL and loopback storage. No private
+    // signed URL should be returned to the browser, even for the owner.
+    mode="success";
+    const photoKey=`profile-photos/${userId}/${randomUUID()}.png`;
+    const replacementKey=`profile-photos/${userId}/${randomUUID()}.png`;
+    const photoBytes=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+    objects.set(photoKey,{bytes:photoBytes,contentType:"image/png"});
+    objects.set(replacementKey,{bytes:photoBytes,contentType:"image/png"});
+    await conn.execute("INSERT INTO user_profiles (user_id,avatar_storage_key,avatar_content_type,avatar_updated_at) VALUES (?,?,'image/png',NOW()) ON DUPLICATE KEY UPDATE avatar_storage_key=VALUES(avatar_storage_key),avatar_content_type=VALUES(avatar_content_type),avatar_updated_at=VALUES(avatar_updated_at)",[userId,photoKey]);
+    const outsiderPhotoToken=await createLocalSessionToken(unrelatedUserId,passwordHash);
+    const ownerPhotoCookie=`${COOKIE_NAME}=${freshToken}`;
+    const requestPhoto=(key=photoKey, cookie=ownerPhotoCookie, method="GET")=>fetch(proxyPath(key),{
+      headers:cookie?{cookie}:{},method,redirect:"manual",
+    });
+    const signPhotoBefore=readPresignRequests;
+    assert.equal((await requestPhoto(photoKey,"")).status,401);
+    assert.equal((await requestPhoto(photoKey,`${COOKIE_NAME}=${outsiderPhotoToken}`)).status,403);
+    assert.equal((await requestPhoto(photoKey.toUpperCase())).status,404);
+    assert.equal(readPresignRequests,signPhotoBefore);
+    const assertPhoto=(response:Response)=> {
+      assert.equal(response.status,200);
+      assert.equal(response.headers.get("location"),null);
+      assert.equal(response.headers.get("content-type"),"image/png");
+      assert.equal(response.headers.get("cache-control"),"no-store");
+      assert.equal(response.headers.get("x-content-type-options"),"nosniff");
+    };
+    const goodPhoto=await requestPhoto();
+    assertPhoto(goodPhoto);
+    assert.deepEqual(Buffer.from(await goodPhoto.arrayBuffer()),photoBytes);
+    const headPhoto=await requestPhoto(photoKey,ownerPhotoCookie,"HEAD");
+    assertPhoto(headPhoto);
+    assert.equal((await headPhoto.arrayBuffer()).byteLength,0);
+    const photoReadsBefore=readPresignRequests;
+    await conn.execute("INSERT INTO user_profiles (user_id,avatar_storage_key,avatar_content_type,avatar_updated_at) VALUES (?,?,'image/png',NOW()) ON DUPLICATE KEY UPDATE avatar_storage_key=VALUES(avatar_storage_key),avatar_content_type=VALUES(avatar_content_type),avatar_updated_at=VALUES(avatar_updated_at)",[unrelatedUserId,photoKey]);
+    try {
+      assert.equal((await requestPhoto()).status,404);
+      assert.equal(readPresignRequests,photoReadsBefore,"ambiguous owner must be denied before provider I/O");
+    } finally { await conn.execute("UPDATE user_profiles SET avatar_storage_key=NULL WHERE user_id=?",[unrelatedUserId]); }
+
+    const rejectDuringPhoto=async(change:()=>Promise<unknown>,restore:()=>Promise<unknown>,status:number,method="GET")=>{
+      const before=[readPresignRequests,readObjectRequests];
+      let fired=false;
+      duringGet=async()=>{fired=true;await change();};
+      try {
+        const response=await requestPhoto(photoKey,ownerPhotoCookie,method);
+        assert.ok(fired,"mutation must occur inside actual photo GET");
+        assert.deepEqual([readPresignRequests,readObjectRequests],[before[0]+1,before[1]+1]);
+        assert.equal(response.status,status);
+        assert.equal(response.headers.get("location"),null);
+        assert.equal(response.headers.get("cache-control"),"no-store");
+        assert.notEqual(response.headers.get("content-type"),"image/png");
+        assert.ok(!Buffer.from(await response.arrayBuffer()).equals(photoBytes));
+      } finally {duringGet=undefined;await restore();}
+    };
+    await rejectDuringPhoto(
+      ()=>conn.execute("UPDATE user_profiles SET avatar_storage_key=? WHERE user_id=?",[replacementKey,userId]),
+      ()=>conn.execute("UPDATE user_profiles SET avatar_storage_key=? WHERE user_id=?",[photoKey,userId]),403);
+    await rejectDuringPhoto(
+      ()=>conn.execute("UPDATE user_profiles SET avatar_storage_key=? WHERE user_id=?",[photoKey,unrelatedUserId]),
+      ()=>conn.execute("UPDATE user_profiles SET avatar_storage_key=NULL WHERE user_id=?",[unrelatedUserId]),403);
+    await rejectDuringPhoto(
+      ()=>conn.execute("UPDATE user_profiles SET avatar_storage_key=NULL WHERE user_id=?",[userId]),
+      ()=>conn.execute("UPDATE user_profiles SET avatar_storage_key=? WHERE user_id=?",[photoKey,userId]),403,"HEAD");
+    await rejectDuringPhoto(
+      ()=>conn.execute("UPDATE user_profiles SET avatar_content_type='image/jpeg' WHERE user_id=?",[userId]),
+      ()=>conn.execute("UPDATE user_profiles SET avatar_content_type='image/png' WHERE user_id=?",[userId]),403);
+    const [oldPhotoStamp]=await conn.execute<RowDataPacket[]>("SELECT avatar_updated_at FROM user_profiles WHERE user_id=?",[userId]);
+    await rejectDuringPhoto(
+      ()=>conn.execute("UPDATE user_profiles SET avatar_updated_at=avatar_updated_at+INTERVAL 1 SECOND WHERE user_id=?",[userId]),
+      ()=>conn.execute("UPDATE user_profiles SET avatar_updated_at=? WHERE user_id=?",[oldPhotoStamp[0]?.avatar_updated_at,userId]),403);
+    await rejectDuringPhoto(
+      ()=>conn.execute("UPDATE users SET active=FALSE WHERE id=?",[userId]),
+      ()=>conn.execute("UPDATE users SET active=TRUE WHERE id=?",[userId]),403);
+    assert.equal(await isLocalAuthSessionActive(freshIdentity),true);
+    // Wrong provider bytes and MIME must not reach the browser as an image.
+    for(const bad of [{bytes:photoBytes,contentType:"text/html"},{bytes:Buffer.from("<html>"),contentType:"image/png"}]){
+      objects.set(photoKey,bad);
+      const badPhoto=await requestPhoto();
+      assert.equal(badPhoto.status,502);
+      assert.equal(badPhoto.headers.get("location"),null);
+    }
+    objects.set(photoKey,{bytes:photoBytes,contentType:"image/png"});
+    const restoredPhoto=await requestPhoto();
+    assertPhoto(restoredPhoto);
+    assert.deepEqual(Buffer.from(await restoredPhoto.arrayBuffer()),photoBytes);
+    await rejectDuringPhoto(()=>revokeAllLocalAuthSessions(userId!),async()=>{},401);
+    assert.equal(await isLocalAuthSessionActive(freshIdentity),false);
+    const beforeRevokedPhoto=readPresignRequests;
+    assert.equal((await requestPhoto()).status,401);
+    assert.equal(readPresignRequests,beforeRevokedPhoto);
+    console.log("PASS: own-profile photo HTTP GET/HEAD remains inline and private; anonymous, foreign and duplicate owners denied before I/O; current session, active account, exact reference and MIME revalidated after I/O; invalid provider bytes/MIME denied.");
+
   } finally {
     if (proxyServer) await new Promise<void>(resolve => proxyServer!.close(() => resolve()));
     if (serverStarted) await new Promise<void>(resolve => server.close(() => resolve()));

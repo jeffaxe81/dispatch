@@ -2,10 +2,13 @@ import express from "express";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TRPCError } from "@trpc/server";
 
-const mocks = vi.hoisted(() => ({ authenticate: vi.fn(), session: vi.fn(), resolve: vi.fn(), digest: vi.fn(), read: vi.fn(), revalidate: vi.fn(), sign: vi.fn(), assertPermission: vi.fn(), assertTeamScope: vi.fn(), assertOrganizationPermission: vi.fn(), assertCanRead: vi.fn(), parseTenant: vi.fn(), requireTenant: vi.fn() }));
+const mocks = vi.hoisted(() => ({ authenticate: vi.fn(), session: vi.fn(), resolve: vi.fn(), digest: vi.fn(), read: vi.fn(), revalidate: vi.fn(), readPhoto: vi.fn(), revalidatePhoto: vi.fn(), sign: vi.fn(), assertPermission: vi.fn(), assertTeamScope: vi.fn(), assertOrganizationPermission: vi.fn(), assertCanRead: vi.fn(), parseTenant: vi.fn(), requireTenant: vi.fn() }));
 vi.mock("./localAuth", () => ({ authenticateLocalRequest: mocks.authenticate, requireOperationalSessionIdentity: mocks.session }));
-vi.mock("./db", () => ({ getStoredObjectAuthorization: mocks.resolve, getIncidentEvidenceDownloadDigest: mocks.digest, revalidateIncidentEvidenceDownload: mocks.revalidate }));
-vi.mock("./verifiedEvidenceDownload", () => ({ readVerifiedEvidence: mocks.read }));
+vi.mock("./db", () => ({ getStoredObjectAuthorization: mocks.resolve, getIncidentEvidenceDownloadDigest: mocks.digest, revalidateIncidentEvidenceDownload: mocks.revalidate, revalidateProfilePhotoDownload: mocks.revalidatePhoto }));
+vi.mock("./verifiedEvidenceDownload", async importOriginal => ({
+  ...await importOriginal<typeof import("./verifiedEvidenceDownload")>(),
+  readVerifiedEvidence:mocks.read, readPrivateProfilePhoto:mocks.readPhoto,
+}));
 vi.mock("./storage", () => ({ storageGetSignedUrl: mocks.sign }));
 vi.mock("./accessControl", () => ({ assertPermission: mocks.assertPermission, assertTeamScope: mocks.assertTeamScope, assertOrganizationPermission: mocks.assertOrganizationPermission }));
 vi.mock("./tenantOperational", () => ({ parseTenantHeader: mocks.parseTenant, requireActiveTenant: mocks.requireTenant }));
@@ -44,14 +47,65 @@ describe("proxy de armazenamento privado", () => {
     });
   });
 
-  it("assina somente a foto pertencente ao usuário autenticado", async () => {
-    mocks.authenticate.mockResolvedValueOnce({ id: 7 });
-    mocks.resolve.mockResolvedValueOnce({ kind: "profile_photo", ownerUserId: 7 });
-    mocks.sign.mockResolvedValueOnce("https://storage.example/signed");
+  const photo = {ownerUserId:7,contentType:"image/png",updatedAt:new Date(1_800_000_000_000)};
+  const photoPath="/manus-storage/profile-photos/7/avatar.png";
+  const photoBytes=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+  const authorizePhoto=()=>{
+    mocks.authenticate.mockResolvedValue({id:7});
+    mocks.resolve.mockResolvedValue({kind:"profile_photo",...photo});
+    mocks.readPhoto.mockResolvedValue(photoBytes);
+    mocks.revalidatePhoto.mockResolvedValue(undefined);
+  };
+  it("entrega a própria foto pelo proxy somente após revalidação, sem URL assinada", async () => {
+    authorizePhoto();
     await withServer(async origin => {
-      const response = await fetch(`${origin}/manus-storage/profile-photos/7/avatar.png`, { redirect: "manual" });
+      const response = await fetch(origin+photoPath,{redirect:"manual"});
+      expect(response.status).toBe(200);
+      expect(response.headers.get("location")).toBeNull();
+      expect(response.headers.get("content-type")).toBe("image/png");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(photoBytes);
+      expect(mocks.revalidatePhoto).toHaveBeenCalledWith({storageKey:"profile-photos/7/avatar.png",session,profile:photo});
+      expect(mocks.readPhoto.mock.invocationCallOrder[0]).toBeLessThan(mocks.revalidatePhoto.mock.invocationCallOrder[0]);
+      expect(mocks.sign).not.toHaveBeenCalled();
+    });
+  });
+  it("nega foto de outro usuário antes de consultar o provider",async()=>{
+    authorizePhoto();
+    mocks.authenticate.mockResolvedValue({id:8});
+    await withServer(async origin=>{
+      expect((await fetch(origin+photoPath)).status).toBe(403);
+      expect(mocks.readPhoto).not.toHaveBeenCalled();
+      expect(mocks.sign).not.toHaveBeenCalled();
+    });
+  });
+  it.each(["UNAUTHORIZED","FORBIDDEN"] as const)("nega foto quando a revalidação retorna %s",async code=>{
+    authorizePhoto();
+    mocks.revalidatePhoto.mockRejectedValue(new TRPCError({code}));
+    await withServer(async origin=>{
+      const response=await fetch(origin+photoPath,{redirect:"manual"});
+      expect(response.status).toBe(code==="UNAUTHORIZED"?401:403);
+      expect(response.headers.get("location")).toBeNull();
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("content-type")).not.toBe("image/png");
+      expect(Buffer.from(await response.arrayBuffer())).not.toEqual(photoBytes);
+    });
+  });
+  it("nega foto sem MIME válido sem consultar armazenamento",async()=>{
+    authorizePhoto();mocks.resolve.mockResolvedValue({kind:"profile_photo",...photo,contentType:"text/html"});
+    await withServer(async origin=>{
+      expect((await fetch(origin+photoPath)).status).toBe(409);
+      expect(mocks.readPhoto).not.toHaveBeenCalled();
+    });
+  });
+  it("preserva o redirecionamento exclusivo do logo público",async()=>{
+    mocks.sign.mockResolvedValue("https://storage.example/logo");
+    await withServer(async origin=>{
+      const response=await fetch(origin+"/manus-storage/axe-sistemas-viking-mark_2bb3ebce.png",{redirect:"manual"});
       expect(response.status).toBe(307);
-      expect(response.headers.get("location")).toBe("https://storage.example/signed");
+      expect(response.headers.get("location")).toBe("https://storage.example/logo");
+      expect(mocks.authenticate).not.toHaveBeenCalled();
     });
   });
   const evidence = { id: 12, incidentId: 1, fileName:"arquivo.pdf", contentType:"application/pdf", byteSize:5 };
