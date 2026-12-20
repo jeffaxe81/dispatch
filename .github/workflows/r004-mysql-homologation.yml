@@ -84,6 +84,8 @@ jobs:
       NODE_ENV: test
       AXE_RUNTIME_ENV: homologation
       AXE_R004_MYSQL_TESTS: 'true'
+      # One reviewed Mobile SHA for checkout, build guard and final PWA evidence.
+      EXPECTED_MOBILE_SHA: 4bb59db32c5cd1746b4412184dd2f2d8e4ff1756
       JWT_SECRET: r004-ci-disposable-session-secret-only
       LOCAL_AUTH_BOOTSTRAP_USERNAME: r004_ci_not_used
       LOCAL_AUTH_BOOTSTRAP_PASSWORD: r004-ci-disposable-bootstrap-only
@@ -104,7 +106,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: jeffaxe81/axe-despacho-mobile
-          ref: 826f679c70c83905ce4672fbc614c00f679591a1
+          ref: ${{ env.EXPECTED_MOBILE_SHA }}
           path: .r004-mobile
           persist-credentials: false
       - name: Build pinned Mobile and prepare Chrome driver
@@ -113,7 +115,9 @@ jobs:
           NODE_ENV: development
         run: |
           set -euo pipefail
-          test "$(git -C .r004-mobile rev-parse HEAD)" = "826f679c70c83905ce4672fbc614c00f679591a1"
+          [[ "${EXPECTED_MOBILE_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C .r004-mobile rev-parse HEAD)" = "$EXPECTED_MOBILE_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           cd .r004-mobile
           npm ci --ignore-scripts --no-audit --no-fund
           npm run build
@@ -137,4 +141,8 @@ jobs:
             grep -Fxq 'AXD_CLOSURE_FORM_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_FIELD_UI_CYCLE_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_LOST_ACK_NO_REPLAY_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+            # Bind the real browser/MySQL proof to the exact checked-out pair.
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            test "$(git -C .r004-mobile rev-parse HEAD)" = "$EXPECTED_MOBILE_SHA"
+            printf 'AXD_PWA_CANDIDATE_PAIR_PASS central=%s mobile=%s\n' "$GITHUB_SHA" "$EXPECTED_MOBILE_SHA"
           fi
