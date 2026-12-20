@@ -1,0 +1,9 @@
+# F08 — Homologação do isolamento de download privado
+
+Branch `integration/master-30-frentes`. [Relatório inicial](2026-12-20_191014_UTC_F08_PRIVATE_EVIDENCE_TENANT.md). Causa da primeira falha: a coluna SQL de enum de escopo de papel é role_scope, comprovada no schema físico drizzle/schema.ts. Corrigido apenas o fixture; nenhum teste foi removido ou flexibilizado.
+
+
+### F08 — armazenamento privado: evidências verificadas 2026-12-20_191236_UTC
+Código funcional `010e2df2b720667454578675d23068406ac311da`: [R004 50667659798/job 156344330850](https://github.com/jeffaxe81/dispatch/actions/runs/50667659798/job/156344330850) PASS 36/36 MySQL 8.4.13, pin PWA Mobile fonte 4bb59db32c5cd1746b4412184dd2f2d8e4ff1756 e marcador do par confirmados. [Sessões/Storage 50667659796/job 156344331020](https://github.com/jeffaxe81/dispatch/actions/runs/50667659796/job/156344331020) FAIL no fixture SQL (Unknown column 'default_scope'); schema físico usa role_scope. Commit `f04d2f77a0bccdcb2de01bc0cce53aa1ae1652ca` corrige apenas as duas referências do script de teste, sem alteração do runtime. [Sessões/Storage corretivo 50667843620/job 156344889701](https://github.com/jeffaxe81/dispatch/actions/runs/50667843620/job/156344889701) PASS integral no MySQL 8.4.13: propriedade, seletor incompatível, equipe movida, tenant inativo, referência sem escopo e grants de equipe/organização verificados antes do storage; sessões, revogação e armazenamento HTTP/PUT/GET e integridade PASS. [Qualidade 50667843642](https://github.com/jeffaxe81/dispatch/actions/runs/50667843642) PENDING (typecheck concluído; testes em execução na coleta). Não repetir R004 aprovado para fixture-only; aguardar qualidade. Mobile e produção preservados, NO-GO externo.
+
+Registro documental sem repetir CI do candidato funcional. Gates externos não substituídos por homologação de laboratório.
