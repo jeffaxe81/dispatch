@@ -47,14 +47,14 @@ export function registerStorageProxy(app: Express) {
           const session = await requireOperationalSessionIdentity(req,user.id);
           let bytes:Buffer;
           try {
-            bytes = await readPrivateProfilePhoto(key,owner.contentType);
+            bytes = await readPrivateProfilePhoto(key,owner.contentType,owner.integrity.expected);
           } catch {
             console.warn("[StorageProxy] profile photo download verification failed");
             res.status(502).send("Profile photo download could not be verified");
             return;
           }
           await revalidateProfilePhotoDownload({storageKey:key,session,
-            profile:{ownerUserId:owner.ownerUserId,contentType:owner.contentType,updatedAt:owner.updatedAt}});
+            profile:{ownerUserId:owner.ownerUserId,contentType:owner.contentType,updatedAt:owner.updatedAt,integrity:owner.integrity}});
           // Inline for existing <img> clients; never issue a private redirect
           // or disclose headers/bytes before the final authorization.
           res.set("X-Content-Type-Options","nosniff");

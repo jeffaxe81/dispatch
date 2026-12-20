@@ -6,6 +6,9 @@ export const profilePhotoUploadAttempts = mysqlTable("profile_photo_upload_attem
   storageKey: varchar("storage_key", { length: 512 }).notNull(),
   userId: int("user_id").notNull(),
   actorUserId: int("actor_user_id").notNull(),
+  // Null only for reservations created before the integrity migration.
+  contentSha256: varchar("content_sha256", { length: 64 }),
+  byteSize: int("byte_size"),
   state: mysqlEnum("state", ["reserved", "committed", "cleanup_required"]).notNull().default("reserved"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),

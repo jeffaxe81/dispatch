@@ -47,7 +47,7 @@ describe("proxy de armazenamento privado", () => {
     });
   });
 
-  const photo = {ownerUserId:7,contentType:"image/png",updatedAt:new Date(1_800_000_000_000)};
+  const photo = {ownerUserId:7,contentType:"image/png",updatedAt:new Date(1_800_000_000_000),integrity:{attemptId:null,expected:null}};
   const photoPath="/manus-storage/profile-photos/7/avatar.png";
   const photoBytes=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
   const authorizePhoto=()=>{
@@ -69,6 +69,16 @@ describe("proxy de armazenamento privado", () => {
       expect(mocks.revalidatePhoto).toHaveBeenCalledWith({storageKey:"profile-photos/7/avatar.png",session,profile:photo});
       expect(mocks.readPhoto.mock.invocationCallOrder[0]).toBeLessThan(mocks.revalidatePhoto.mock.invocationCallOrder[0]);
       expect(mocks.sign).not.toHaveBeenCalled();
+    });
+  });
+  it("uses the reservation digest and rechecks its exact snapshot after I/O",async()=>{
+    authorizePhoto();
+    const verified = {...photo,integrity:{attemptId:"synthetic-attempt",expected:{digest:"a".repeat(64),byteSize:8}}};
+    mocks.resolve.mockResolvedValue({kind:"profile_photo",...verified});
+    await withServer(async origin=>{
+      expect((await fetch(origin+photoPath)).status).toBe(200);
+      expect(mocks.readPhoto).toHaveBeenCalledWith("profile-photos/7/avatar.png","image/png",verified.integrity.expected);
+      expect(mocks.revalidatePhoto).toHaveBeenCalledWith({storageKey:"profile-photos/7/avatar.png",session,profile:verified});
     });
   });
   it("nega foto de outro usuário antes de consultar o provider",async()=>{

@@ -1176,6 +1176,8 @@ export async function getOwnProfilePhoto(userId: number) {
 
 export async function uploadUserProfilePhoto(input: { userId: number; actorUserId: number; fileName: string; contentType: string; dataBase64: string }, authorization: GlobalUserAdministrationAuthorization) {
   const { bytes, extension } = decodeProfilePhotoBase64(input);
+  const contentSha256 = createHash("sha256").update(bytes).digest("hex");
+  const byteSize = bytes.length;
   const db = await requireDb();
   const attemptId = randomUUID();
   const storageKey = `profile-photos/${input.userId}/${attemptId}.${extension}`;
@@ -1189,7 +1191,9 @@ export async function uploadUserProfilePhoto(input: { userId: number; actorUserI
   // A committed reservation exists before I/O, so crashes do not lose the key.
   await db.transaction(async tx => {
     await validate(tx);
-    await tx.insert(profilePhotoUploadAttempts).values({ attemptId, storageKey, userId: input.userId, actorUserId: input.actorUserId });
+    await tx.insert(profilePhotoUploadAttempts).values({
+      attemptId, storageKey, userId: input.userId, actorUserId: input.actorUserId, contentSha256, byteSize,
+    });
   });
   try {
     return await db.transaction(async tx => {
@@ -1197,7 +1201,8 @@ export async function uploadUserProfilePhoto(input: { userId: number; actorUserI
       const [reservation] = await tx.select().from(profilePhotoUploadAttempts)
         .where(eq(profilePhotoUploadAttempts.attemptId, attemptId)).limit(1).for("update");
       if (!reservation || reservation.state !== "reserved" || reservation.storageKey !== storageKey ||
-          reservation.userId !== input.userId || reservation.actorUserId !== input.actorUserId)
+          reservation.userId !== input.userId || reservation.actorUserId !== input.actorUserId ||
+          reservation.contentSha256 !== contentSha256 || reservation.byteSize !== byteSize)
         throw new Error("Reserva de foto inválida.");
       const before = (await tx.select({ storageKey: userProfiles.avatarStorageKey, contentType: userProfiles.avatarContentType, updatedAt: userProfiles.avatarUpdatedAt }).from(userProfiles).where(eq(userProfiles.userId, input.userId)).limit(1).for("update"))[0];
       await check();
@@ -1265,9 +1270,39 @@ export type EvidenceDownloadReference = {
   id: number; incidentId: number; fileName: string; contentType: string; byteSize: number;
 };
 
+type ProfilePhotoIntegrity = {
+  attemptId: string | null;
+  expected: { digest: string; byteSize: number } | null;
+};
+
 export type ProfilePhotoDownloadReference = {
   ownerUserId: number; contentType: string | null; updatedAt: Date | null;
+  integrity: ProfilePhotoIntegrity;
 };
+
+/** The durable reservation binds expected bytes to the exact, immutable
+ * upload key. Missing metadata on historical photos stays legacy; an
+ * ambiguous, incomplete or uncommitted reservation never authorizes a read. */
+async function inspectProfilePhotoIntegrity(
+  db: Pick<Awaited<ReturnType<typeof requireDb>>, "select">,
+  storageKey: string, ownerUserId: number, lock = false,
+): Promise<ProfilePhotoIntegrity | null> {
+  const query = db.select({
+    attemptId: profilePhotoUploadAttempts.attemptId, storageKey: profilePhotoUploadAttempts.storageKey,
+    userId: profilePhotoUploadAttempts.userId, state: profilePhotoUploadAttempts.state,
+    digest: profilePhotoUploadAttempts.contentSha256, byteSize: profilePhotoUploadAttempts.byteSize,
+  }).from(profilePhotoUploadAttempts).where(eq(profilePhotoUploadAttempts.storageKey, storageKey)).limit(2);
+  const rows = await (lock ? query.for("share") : query);
+  if (rows.length === 0) return { attemptId: null, expected: null };
+  const row = rows[0];
+  if (rows.length !== 1 || !row || row.storageKey !== storageKey ||
+      row.userId !== ownerUserId || row.state !== "committed") return null;
+  if (row.digest === null && row.byteSize === null) return { attemptId: row.attemptId, expected: null };
+  if (row.digest === null || !/^[a-f0-9]{64}$/.test(row.digest) ||
+      row.byteSize === null || !Number.isSafeInteger(row.byteSize) ||
+      row.byteSize <= 0 || row.byteSize > MAX_PROFILE_PHOTO_BYTES) return null;
+  return { attemptId: row.attemptId, expected: { digest: row.digest, byteSize: row.byteSize } };
+}
 
 export type StoredObjectAuthorization =
   | { kind: "incident_evidence"; organizationId: number; incident: typeof incidents.$inferSelect; evidence: EvidenceDownloadReference }
@@ -1306,8 +1341,10 @@ export async function getStoredObjectAuthorization(storageKey: string): Promise<
   // Ambiguous/aliased references must never authorize an arbitrary first row.
   const profile = profiles[0];
   if (profiles.length !== 1 || !profile || profile.storageKey !== storageKey) return null;
+  const integrity = await inspectProfilePhotoIntegrity(db, storageKey, profile.ownerUserId);
+  if (!integrity) return null;
   return { kind: "profile_photo", ownerUserId: profile.ownerUserId,
-    contentType: profile.contentType, updatedAt: profile.updatedAt };
+    contentType: profile.contentType, updatedAt: profile.updatedAt, integrity };
 }
 
 /** Own-profile reads remain independent of tenant/grants, but the live
@@ -1340,6 +1377,10 @@ export async function revalidateProfilePhotoDownload(input: {
     if (refs.length !== 1 || !ref || ref.storageKey !== input.storageKey ||
         ref.ownerUserId !== input.profile.ownerUserId || ref.contentType !== input.profile.contentType ||
         ref.updatedAt?.getTime() !== input.profile.updatedAt?.getTime()) throw deny();
+    const integrity = await inspectProfilePhotoIntegrity(tx, input.storageKey, input.profile.ownerUserId, true);
+    if (!integrity || integrity.attemptId !== input.profile.integrity.attemptId ||
+        integrity.expected?.digest !== input.profile.integrity.expected?.digest ||
+        integrity.expected?.byteSize !== input.profile.integrity.expected?.byteSize) throw deny();
     if (input.session.expiresAt.getTime() <= Date.now())
       throw new TRPCError({code:"UNAUTHORIZED",message:"Sessão expirada."});
   });

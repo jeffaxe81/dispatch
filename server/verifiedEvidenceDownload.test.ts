@@ -63,6 +63,28 @@ describe("private profile photo downloads",()=>{
     vi.stubGlobal("fetch",vi.fn().mockResolvedValue(new Response(body,{headers:headers as Record<string,string>})));
     await expect(readPrivateProfilePhoto("test","image/png")).rejects.toThrow();
   });
+  it("accepts original bytes when the reservation digest and length match",async()=>{
+    const original=Buffer.concat([photo,Buffer.from("original")]);
+    const integrity={digest:createHash("sha256").update(original).digest("hex"),byteSize:original.length};
+    vi.stubGlobal("fetch",vi.fn().mockResolvedValue(new Response(original,{headers:{"content-type":"image/png"}})));
+    expect(await readPrivateProfilePhoto("test","image/png",integrity)).toEqual(original);
+  });
+  it("rejects same-size, valid-signature replaced image bytes",async()=>{
+    const original=Buffer.concat([photo,Buffer.from("original")]);
+    const replacement=Buffer.concat([photo,Buffer.from("replaced")]);
+    const integrity={digest:createHash("sha256").update(original).digest("hex"),byteSize:original.length};
+    vi.stubGlobal("fetch",vi.fn().mockResolvedValue(new Response(replacement,{headers:{"content-type":"image/png"}})));
+    await expect(readPrivateProfilePhoto("test","image/png",integrity)).rejects.toThrow(/integrity mismatch/);
+  });
+  it("rejects streamed byte lengths different from the committed reservation",async()=>{
+    const integrity={digest:createHash("sha256").update(photo).digest("hex"),byteSize:photo.length+1};
+    vi.stubGlobal("fetch",vi.fn().mockResolvedValue(new Response(photo,{headers:{"content-type":"image/png"}})));
+    await expect(readPrivateProfilePhoto("test","image/png",integrity)).rejects.toThrow(/Invalid photo bytes/);
+  });
+  it("rejects invalid reservation metadata before presign",async()=>{
+    await expect(readPrivateProfilePhoto("test","image/png",{digest:"invalid",byteSize:8})).rejects.toThrow(/Invalid photo metadata/);
+    expect(signer).not.toHaveBeenCalled();
+  });
   it("rejects an unapproved photo URL before fetch",async()=>{
     signer.mockResolvedValue("https://unapproved.example/object");
     const get=vi.fn();vi.stubGlobal("fetch",get);

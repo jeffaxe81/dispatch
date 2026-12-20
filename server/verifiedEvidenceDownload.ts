@@ -62,11 +62,18 @@ function matchesPhotoSignature(type:PrivatePhotoType,bytes:Buffer):boolean {
   return bytes.length>=12 && bytes.subarray(0,4).equals(Buffer.from("RIFF")) && bytes.subarray(8,12).equals(Buffer.from("WEBP"));
 }
 
-/** Profile rows have no immutable content digest/length. Validate the
- * stored MIME, size and signature rather than claiming cryptographic
- * integrity. Provider credentials never reach the browser. */
-export async function readPrivateProfilePhoto(key:string, contentType:PrivatePhotoType):Promise<Buffer> {
-  if (!isPrivateProfilePhotoContentType(contentType)) throw new Error("Invalid photo metadata");
+/** New uploads have an expected digest and length from their durable
+ * reservation. Historical photos without either value keep MIME/signature/
+ * size checks; never derive a trusted digest from the provider.
+ */
+export async function readPrivateProfilePhoto(
+  key: string, contentType: PrivatePhotoType,
+  integrity: { digest: string; byteSize: number } | null = null,
+): Promise<Buffer> {
+  if (!isPrivateProfilePhotoContentType(contentType) ||
+      (integrity !== null && (!/^[a-f0-9]{64}$/.test(integrity.digest) ||
+        !Number.isSafeInteger(integrity.byteSize) || integrity.byteSize <= 0 ||
+        integrity.byteSize > MAX_PHOTO_BYTES))) throw new Error("Invalid photo metadata");
   const signal=AbortSignal.timeout(15_000);
   const url=approvedEvidenceDownloadUrl(await storageGetSignedUrl(key,signal));
   const response=await fetch(url,{method:"GET",redirect:"error",signal,
@@ -75,11 +82,12 @@ export async function readPrivateProfilePhoto(key:string, contentType:PrivatePho
   if (!reader) throw new Error("Storage response missing");
   try {
     const length=response.headers.get("content-length");
-    const expected=length===null?null:Number(length);
+    const declared=length===null?null:Number(length);
+    const expected=integrity?.byteSize??declared;
     const type=response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
     if (response.status!==200 || type!==contentType ||
-        (length!==null && (!/^[1-9][0-9]*$/.test(length) || !Number.isSafeInteger(expected) ||
-          expected===null || expected>MAX_PHOTO_BYTES)) ||
+        (length!==null && (!/^[1-9][0-9]*$/.test(length) || !Number.isSafeInteger(declared) ||
+          declared===null || declared>MAX_PHOTO_BYTES || (integrity!==null && declared!==integrity.byteSize))) ||
         (response.headers.get("content-encoding")??"identity").toLowerCase()!=="identity")
       throw new Error("Unexpected photo response");
     const buffer=Buffer.alloc(expected??MAX_PHOTO_BYTES);
@@ -94,6 +102,8 @@ export async function readPrivateProfilePhoto(key:string, contentType:PrivatePho
     const bytes=buffer.subarray(0,size);
     if ((expected!==null && size!==expected) || !matchesPhotoSignature(contentType,bytes))
       throw new Error("Invalid photo bytes");
+    if (integrity !== null && createHash("sha256").update(bytes).digest("hex") !== integrity.digest)
+      throw new Error("Photo integrity mismatch");
     return bytes;
   } finally {
     void reader.cancel().catch(()=>{});

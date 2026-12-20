@@ -225,6 +225,13 @@
       "when": 1794002400000,
       "tag": "0031_profile_photo_upload_reservations",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "5",
+      "when": 1794006000000,
+      "tag": "0032_profile_photo_integrity",
+      "breakpoints": true
     }
   ]
 }

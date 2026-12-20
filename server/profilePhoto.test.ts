@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { auditLogs, userProfiles, users } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
@@ -90,14 +91,15 @@ describe("foto de perfil", () => {
   it("armazena a referência, sem bytes no banco, e registra a alteração em auditoria", async () => {
     const harness = createProfilePhotoHarness();
     setDbForTesting(harness.db as never);
+    const digest = createHash("sha256").update(Buffer.from(validPngBase64(), "base64")).digest("hex");
 
     mocks.storagePutReservedProfilePhoto.mockImplementationOnce(async (key: string) => {
-      expect(harness.reservations).toEqual([expect.objectContaining({ storageKey: key, state: "reserved", userId: 7 })]);
+      expect(harness.reservations).toEqual([expect.objectContaining({ storageKey: key, state: "reserved", userId: 7, contentSha256: digest, byteSize: 8 })]);
       return { key, url: "/manus-storage/" + key };
     });
     const result = await uploadUserProfilePhoto(photo, authorization);
     const key = String(harness.reservations[0].storageKey);
-    expect(harness.reservations[0]).toMatchObject({ state: "committed" });
+    expect(harness.reservations[0]).toMatchObject({ state: "committed", contentSha256: digest, byteSize: 8 });
 
     expect(mocks.storagePutReservedProfilePhoto).toHaveBeenCalledWith(expect.stringMatching(/^profile-photos\/7\//), expect.any(Buffer), "image/png", expect.any(AbortSignal));
     expect(result).toMatchObject({ contentType: "image/png", byteSize: 8, url: "/manus-storage/" + key });

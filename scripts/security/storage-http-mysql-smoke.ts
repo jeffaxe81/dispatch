@@ -40,7 +40,7 @@ async function main() {
   // Module dependencies read the Forge URL when imported; it is a CI-only
   // localhost endpoint. No environment switches after import are supported.
   const [{ hashLocalPassword, createLocalSessionToken, verifyLocalSessionToken },
-    { revokeAllLocalAuthSessions, isLocalAuthSessionActive }, { addIncidentEvidence, listEvidenceReconciliationCandidates, listEvidenceIntegrityReview }] = await Promise.all([
+    { revokeAllLocalAuthSessions, isLocalAuthSessionActive }, { addIncidentEvidence, listEvidenceReconciliationCandidates, listEvidenceIntegrityReview, uploadUserProfilePhoto }] = await Promise.all([
     import("../../server/localAuth"),
     import("../../server/localAuthSessions"),
     import("../../server/db"),
@@ -51,6 +51,7 @@ async function main() {
   let proxyOrigin = "";
   let userId: number | null = null;
   let unrelatedUserId: number | null = null;
+  let photoAdminId: number | null = null;
   let teamId: number | null = null;
   let unrelatedTeamId: number | null = null;
   let organizationId: number | null = null;
@@ -69,6 +70,7 @@ async function main() {
   const objects = new Map<string, { bytes: Buffer; contentType: string }>();
   const signedGetTokens = new Map<string, { key: string; expiresAt: number }>();
 
+  const isReservedProfilePhotoKey = (key: string) => /^profile-photos\/\d+\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.png$/.test(key);
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
       const url = new URL(req.url ?? "/", STORE_ORIGIN);
@@ -77,7 +79,7 @@ async function main() {
         if (req.headers.authorization !== `Bearer ${CI_KEY}`)
           { res.writeHead(401); res.end(); return; }
         const key = url.searchParams.get("path");
-        if (!key || !isReservedIncidentEvidenceKey(key))
+        if (!key || (!isReservedIncidentEvidenceKey(key) && !isReservedProfilePhotoKey(key)))
           { res.writeHead(400); res.end(); return; }
         if (mode === "presign_503")
           { res.writeHead(503); res.end("synthetic storage presign unavailable"); return; }
@@ -88,8 +90,8 @@ async function main() {
       if (req.method === "PUT" && url.pathname.startsWith("/ci-blob/")) {
         putRequests++;
         const key = decodeURIComponent(url.pathname.slice("/ci-blob/".length));
-        if (!isReservedIncidentEvidenceKey(key) ||
-            req.headers["content-type"] !== "application/pdf") {
+        const contentType = isReservedIncidentEvidenceKey(key) ? "application/pdf" : isReservedProfilePhotoKey(key) ? "image/png" : null;
+        if (!contentType || req.headers["content-type"] !== contentType) {
           res.writeHead(400); res.end(); return;
         }
         const chunks: Buffer[] = [];
@@ -100,7 +102,7 @@ async function main() {
           if (size > 1024 * 1024) throw new Error("Synthetic object over 1 MiB.");
           chunks.push(part);
         }
-        objects.set(key, { bytes: Buffer.concat(chunks), contentType: "application/pdf" });
+        objects.set(key, { bytes: Buffer.concat(chunks), contentType });
         if (mode === "deactivate_team_during_put") {
           if (!teamId) throw new Error("Missing disposable team.");
           await conn.execute("UPDATE teams SET active=FALSE WHERE id=?", [teamId]);
@@ -847,6 +849,70 @@ async function main() {
     const restoredPhoto=await requestPhoto();
     assertPhoto(restoredPhoto);
     assert.deepEqual(Buffer.from(await restoredPhoto.arrayBuffer()),photoBytes);
+    // Historical reservations are intentionally nullable; do not invent an
+    // expected digest by trusting the same provider that serves the bytes.
+    const historicalAttempt = randomUUID();
+    await conn.execute("INSERT INTO profile_photo_upload_attempts (attempt_id,storage_key,user_id,actor_user_id,state) VALUES (?,?,?,?,'committed')",
+      [historicalAttempt,photoKey,userId,userId]);
+    const historicalPhoto = await requestPhoto();
+    assertPhoto(historicalPhoto);
+    assert.deepEqual(Buffer.from(await historicalPhoto.arrayBuffer()),photoBytes);
+
+    // Use the actual authenticated backend writer against real MySQL/HTTP.
+    const adminName = "photo_ci_" + randomUUID().replaceAll("-", "").slice(0,16);
+    const [photoAdmin] = await conn.execute<ResultSetHeader>(
+      "INSERT INTO users (openId,username,password_hash,loginMethod,role,operational_role) VALUES (?,?,?,'local_password','admin','administrador')",
+      ["local:"+adminName,adminName,passwordHash],
+    );
+    photoAdminId=photoAdmin.insertId;
+    const adminToken=await createLocalSessionToken(photoAdminId,passwordHash);
+    const adminIdentity=await verifyLocalSessionToken(adminToken);
+    assert.ok(adminIdentity);
+    const original=Buffer.concat([photoBytes,Buffer.from("original")]);
+    const replacement=Buffer.concat([photoBytes,Buffer.from("replaced")]);
+    const expectedDigest=createHash("sha256").update(original).digest("hex");
+    const uploaded=await uploadUserProfilePhoto({userId,actorUserId:photoAdminId,fileName:"ci.png",
+      contentType:"image/png",dataBase64:original.toString("base64")},
+      {session:adminIdentity,expectedActor:{role:"admin",operationalRole:"administrador",teamId:null}});
+    const newPhotoKey=uploaded.url.slice("/manus-storage/".length);
+    assert.ok(isReservedProfilePhotoKey(newPhotoKey));
+    const [newReservation]=await conn.execute<RowDataPacket[]>(
+      "SELECT attempt_id,state,content_sha256,byte_size FROM profile_photo_upload_attempts WHERE storage_key=?",
+      [newPhotoKey]);
+    assert.equal(newReservation[0]?.state,"committed");
+    assert.equal(newReservation[0]?.content_sha256,expectedDigest);
+    assert.equal(Number(newReservation[0]?.byte_size),original.length);
+    const verifiedPhoto=await requestPhoto(newPhotoKey);
+    assertPhoto(verifiedPhoto);
+    assert.deepEqual(Buffer.from(await verifiedPhoto.arrayBuffer()),original);
+    objects.set(newPhotoKey,{bytes:replacement,contentType:"image/png"});
+    try {
+      const altered=await requestPhoto(newPhotoKey);
+      assert.equal(altered.status,502);
+      assert.notEqual(altered.headers.get("content-type"),"image/png");
+      assert.notDeepEqual(Buffer.from(await altered.arrayBuffer()),replacement);
+    } finally {objects.set(newPhotoKey,{bytes:original,contentType:"image/png"});}
+    const beforeInvalid=readPresignRequests;
+    await conn.execute("UPDATE profile_photo_upload_attempts SET content_sha256=NULL WHERE storage_key=?",[newPhotoKey]);
+    try {
+      assert.equal((await requestPhoto(newPhotoKey)).status,404);
+      assert.equal(readPresignRequests,beforeInvalid,"incomplete integrity metadata must stop before provider I/O");
+    } finally {await conn.execute("UPDATE profile_photo_upload_attempts SET content_sha256=? WHERE storage_key=?",[expectedDigest,newPhotoKey]);}
+    const beforeChanged=[readPresignRequests,readObjectRequests];
+    duringGet=()=>conn.execute("UPDATE profile_photo_upload_attempts SET content_sha256=? WHERE storage_key=?",["f".repeat(64),newPhotoKey]);
+    try {
+      const changed=await requestPhoto(newPhotoKey);
+      assert.equal(changed.status,403);
+      assert.notEqual(changed.headers.get("content-type"),"image/png");
+      assert.deepEqual([readPresignRequests,readObjectRequests],[beforeChanged[0]+1,beforeChanged[1]+1]);
+    } finally {
+      duringGet=undefined;
+      await conn.execute("UPDATE profile_photo_upload_attempts SET content_sha256=? WHERE storage_key=?",[expectedDigest,newPhotoKey]);
+    }
+    assertPhoto(await requestPhoto(newPhotoKey));
+    // Restore the legacy fixture for the existing session-revocation case.
+    await conn.execute("UPDATE user_profiles SET avatar_storage_key=? WHERE user_id=?",[photoKey,userId]);
+    console.log("PASS: actual profile upload persists SHA-256 and length; exact new bytes accepted; same-size valid-signature replacement, incomplete metadata and digest changes during provider GET denied; historical no-digest photo remains compatible.");
     await rejectDuringPhoto(()=>revokeAllLocalAuthSessions(userId!),async()=>{},401);
     assert.equal(await isLocalAuthSessionActive(freshIdentity),false);
     const beforeRevokedPhoto=readPresignRequests;
@@ -857,6 +923,11 @@ async function main() {
   } finally {
     if (proxyServer) await new Promise<void>(resolve => proxyServer!.close(() => resolve()));
     if (serverStarted) await new Promise<void>(resolve => server.close(() => resolve()));
+    if (userId) await conn.execute("DELETE FROM profile_photo_upload_attempts WHERE user_id = ?", [userId]).catch(() => {});
+    if (photoAdminId) {
+      await conn.execute("DELETE FROM local_auth_sessions WHERE user_id = ?", [photoAdminId]).catch(() => {});
+      await conn.execute("DELETE FROM users WHERE id = ?", [photoAdminId]).catch(() => {});
+    }
     if (userId) await conn.execute("DELETE FROM incident_evidence_upload_attempts WHERE actor_user_id = ?", [userId]).catch(() => {});
     if (incidentId) await conn.execute("DELETE FROM incidents WHERE id = ?", [incidentId]).catch(() => {});
     if (unrelatedUserId) await conn.execute("DELETE FROM local_auth_sessions WHERE user_id = ?", [unrelatedUserId]).catch(() => {});
