@@ -1266,7 +1266,7 @@ export type EvidenceDownloadReference = {
 };
 
 export type StoredObjectAuthorization =
-  | { kind: "incident_evidence"; incident: typeof incidents.$inferSelect; evidence: EvidenceDownloadReference }
+  | { kind: "incident_evidence"; organizationId: number; incident: typeof incidents.$inferSelect; evidence: EvidenceDownloadReference }
   | { kind: "profile_photo"; ownerUserId: number };
 
 /**
@@ -1276,14 +1276,21 @@ export type StoredObjectAuthorization =
 export async function getStoredObjectAuthorization(storageKey: string): Promise<StoredObjectAuthorization | null> {
   const db = await requireDb();
   const evidence = await db
-    .select({ incident: incidents, evidence: { id: incidentEvidence.id, incidentId: incidentEvidence.incidentId,
+    .select({ incident: incidents, organizationId: incidentTenantScopes.organizationId, evidence: { id: incidentEvidence.id, incidentId: incidentEvidence.incidentId,
       fileName: incidentEvidence.fileName, contentType: incidentEvidence.contentType, byteSize: incidentEvidence.byteSize } })
     .from(incidentEvidence)
     .innerJoin(incidents, eq(incidentEvidence.incidentId, incidents.id))
+    .leftJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
     .where(eq(incidentEvidence.storageKey, storageKey))
     .limit(2);
   if (evidence.length > 1) return null;
-  if (evidence[0]) return { kind: "incident_evidence", ...evidence[0] };
+  if (evidence[0]) {
+    // Do not infer ownership from a mutable team or fall back to a photo
+    // when historical evidence exists without an explicit tenant mapping.
+    const { organizationId, ...reference } = evidence[0];
+    if (organizationId === null || !Number.isSafeInteger(organizationId) || organizationId <= 0) return null;
+    return { kind: "incident_evidence", organizationId, ...reference };
+  }
 
   const profile = (await db
     .select({ ownerUserId: userProfiles.userId })

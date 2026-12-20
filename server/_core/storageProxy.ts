@@ -1,6 +1,7 @@
 import type { Express } from "express";
 import { assertCanReadIncident } from "../authorization";
-import { assertPermission, assertTeamScope } from "../accessControl";
+import { assertOrganizationPermission, assertPermission, assertTeamScope } from "../accessControl";
+import { parseTenantHeader, requireActiveTenant } from "../tenantOperational";
 import { getStoredObjectAuthorization, getIncidentEvidenceDownloadDigest } from "../db";
 import { readVerifiedEvidence } from "../verifiedEvidenceDownload";
 import { storageGetSignedUrl } from "../storage";
@@ -38,9 +39,20 @@ export function registerStorageProxy(app: Express) {
             return;
           }
         } else {
+          // Downloads opened as browser links may not carry a tenant header.
+          // Resolve the owning tenant from the committed incident, validate
+          // membership/active status, and reject a contradictory selector.
+          const selectedTenant = parseTenantHeader(req);
+          if (selectedTenant !== null && selectedTenant !== owner.organizationId) {
+            res.status(403).send("Storage object unavailable");
+            return;
+          }
+          const tenantId = await requireActiveTenant(user, { headers: { "x-organization-id": String(owner.organizationId) } });
           await assertPermission(user, "occurrences.view");
           if (owner.incident.assignedTeamId) {
-            await assertTeamScope(user, owner.incident.assignedTeamId, "occurrences.view");
+            await assertTeamScope(user, owner.incident.assignedTeamId, "occurrences.view", tenantId);
+          } else {
+            await assertOrganizationPermission(user, "occurrences.view", tenantId);
           }
           assertCanReadIncident(user, owner.incident);
           // The client receives only the exact bytes we have hashed, never

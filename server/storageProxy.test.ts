@@ -1,12 +1,13 @@
 import express from "express";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ authenticate: vi.fn(), resolve: vi.fn(), digest: vi.fn(), read: vi.fn(), sign: vi.fn(), assertPermission: vi.fn(), assertTeamScope: vi.fn(), assertCanRead: vi.fn() }));
+const mocks = vi.hoisted(() => ({ authenticate: vi.fn(), resolve: vi.fn(), digest: vi.fn(), read: vi.fn(), sign: vi.fn(), assertPermission: vi.fn(), assertTeamScope: vi.fn(), assertOrganizationPermission: vi.fn(), assertCanRead: vi.fn(), parseTenant: vi.fn(), requireTenant: vi.fn() }));
 vi.mock("./localAuth", () => ({ authenticateLocalRequest: mocks.authenticate }));
 vi.mock("./db", () => ({ getStoredObjectAuthorization: mocks.resolve, getIncidentEvidenceDownloadDigest: mocks.digest }));
 vi.mock("./verifiedEvidenceDownload", () => ({ readVerifiedEvidence: mocks.read }));
 vi.mock("./storage", () => ({ storageGetSignedUrl: mocks.sign }));
-vi.mock("./accessControl", () => ({ assertPermission: mocks.assertPermission, assertTeamScope: mocks.assertTeamScope }));
+vi.mock("./accessControl", () => ({ assertPermission: mocks.assertPermission, assertTeamScope: mocks.assertTeamScope, assertOrganizationPermission: mocks.assertOrganizationPermission }));
+vi.mock("./tenantOperational", () => ({ parseTenantHeader: mocks.parseTenant, requireActiveTenant: mocks.requireTenant }));
 vi.mock("./authorization", () => ({ assertCanReadIncident: mocks.assertCanRead }));
 
 import { registerStorageProxy } from "./_core/storageProxy";
@@ -25,7 +26,7 @@ async function withServer(run: (origin: string) => Promise<void>) {
 }
 
 describe("proxy de armazenamento privado", () => {
-  beforeEach(() => { vi.resetAllMocks(); });
+  beforeEach(() => { vi.resetAllMocks(); mocks.parseTenant.mockReturnValue(null); mocks.requireTenant.mockResolvedValue(10); });
   it("nega evidência a uma requisição anônima", async () => {
     mocks.authenticate.mockRejectedValueOnce(new Error("sem sessão"));
     await withServer(async origin => {
@@ -48,7 +49,7 @@ describe("proxy de armazenamento privado", () => {
   const evidence = { id: 12, incidentId: 1, fileName:"arquivo.pdf", contentType:"application/pdf", byteSize:5 };
   const authorize = () => {
     mocks.authenticate.mockResolvedValue({id:7});
-    mocks.resolve.mockResolvedValue({kind:"incident_evidence",incident:{id:1,assignedTeamId:3},evidence});
+    mocks.resolve.mockResolvedValue({kind:"incident_evidence",organizationId:10,incident:{id:1,assignedTeamId:3},evidence});
   };
   it("returns only the verified bytes, not the provider redirect", async () => {
     authorize();
@@ -62,6 +63,36 @@ describe("proxy de armazenamento privado", () => {
       expect(await response.text()).toBe("%PDF-");
       expect(mocks.read).toHaveBeenCalledWith("incident-evidence/1/arquivo.pdf",{...evidence,digest:"a".repeat(64)});
       expect(mocks.sign).not.toHaveBeenCalled();
+      expect(mocks.requireTenant).toHaveBeenCalledWith({id:7}, {headers:{"x-organization-id":"10"}});
+      expect(mocks.assertTeamScope).toHaveBeenCalledWith({id:7},3,"occurrences.view",10);
+    });
+  });
+  it("rejects a conflicting active tenant without contacting the provider", async () => {
+    authorize(); mocks.parseTenant.mockReturnValue(99);
+    await withServer(async origin => {
+      const response = await fetch(origin+"/manus-storage/incident-evidence/1/arquivo.pdf");
+      expect(response.status).toBe(403);
+      expect(mocks.digest).not.toHaveBeenCalled();
+      expect(mocks.read).not.toHaveBeenCalled();
+    });
+  });
+  it("rejects a tenant not currently authorized before any storage I/O", async () => {
+    authorize(); mocks.requireTenant.mockRejectedValue(new Error("denied"));
+    await withServer(async origin => {
+      expect((await fetch(origin+"/manus-storage/incident-evidence/1/arquivo.pdf")).status).toBe(403);
+      expect(mocks.digest).not.toHaveBeenCalled();
+      expect(mocks.read).not.toHaveBeenCalled();
+    });
+  });
+  it("requires organization-wide permission for unassigned incident evidence", async () => {
+    authorize();
+    mocks.resolve.mockResolvedValue({kind:"incident_evidence",organizationId:10,incident:{id:1,assignedTeamId:null},evidence});
+    mocks.assertOrganizationPermission.mockRejectedValue(new Error("denied"));
+    await withServer(async origin => {
+      expect((await fetch(origin+"/manus-storage/incident-evidence/1/arquivo.pdf")).status).toBe(403);
+      expect(mocks.assertOrganizationPermission).toHaveBeenCalledWith({id:7},"occurrences.view",10);
+      expect(mocks.digest).not.toHaveBeenCalled();
+      expect(mocks.read).not.toHaveBeenCalled();
     });
   });
   it("does not contact storage when historical digest is unavailable",async()=>{

@@ -52,6 +52,9 @@ async function main() {
   let unrelatedUserId: number | null = null;
   let teamId: number | null = null;
   let unrelatedTeamId: number | null = null;
+  let organizationId: number | null = null;
+  let otherOrganizationId: number | null = null;
+  let scopedRoleId: number | null = null;
   let incidentId: number | null = null;
   let mode: Mode = "success";
   let presignRequests = 0;
@@ -169,9 +172,19 @@ async function main() {
       ["local:" + username, username, passwordHash],
     );
     userId = user.insertId;
-    const [team] = await conn.execute<ResultSetHeader>(
-      "INSERT INTO teams (code, name, agency) VALUES (?, 'Disposable storage team', 'CI')",
+    const [org] = await conn.execute<ResultSetHeader>(
+      "INSERT INTO organizations (code, name) VALUES (?, 'Disposable storage organization')",
       ["ST" + randomUUID().replaceAll("-", "").slice(0, 20)],
+    );
+    organizationId = org.insertId;
+    const [otherOrg] = await conn.execute<ResultSetHeader>(
+      "INSERT INTO organizations (code, name) VALUES (?, 'Other storage organization')",
+      ["ST" + randomUUID().replaceAll("-", "").slice(0, 20)],
+    );
+    otherOrganizationId = otherOrg.insertId;
+    const [team] = await conn.execute<ResultSetHeader>(
+      "INSERT INTO teams (code, name, agency, organization_id) VALUES (?, 'Disposable storage team', 'CI', ?)",
+      ["ST" + randomUUID().replaceAll("-", "").slice(0, 20), organizationId],
     );
     teamId = team.insertId;
     await conn.execute(
@@ -183,6 +196,7 @@ async function main() {
       ["ST" + randomUUID().replaceAll("-", "").slice(0, 20), teamId, userId],
     );
     incidentId = incident.insertId;
+    await conn.execute("INSERT INTO incident_tenant_scopes (incident_id, organization_id) VALUES (?, ?)", [incidentId, organizationId]);
     const token = await createLocalSessionToken(userId, passwordHash);
     const identity = await verifyLocalSessionToken(token);
     assert.ok(identity);
@@ -199,8 +213,8 @@ async function main() {
     const sessionCookie = `${COOKIE_NAME}=${token}`;
     // A second, valid session in a different team must not read the object.
     const [unrelatedTeam] = await conn.execute<ResultSetHeader>(
-      "INSERT INTO teams (code, name, agency) VALUES (?, 'Unrelated CI team', 'CI')",
-      ["ST" + randomUUID().replaceAll("-", "").slice(0, 20)],
+      "INSERT INTO teams (code, name, agency, organization_id) VALUES (?, 'Unrelated CI team', 'CI', ?)",
+      ["ST" + randomUUID().replaceAll("-", "").slice(0, 20), otherOrganizationId],
     );
     unrelatedTeamId = unrelatedTeam.insertId;
     const outsiderLogin = "store_ci_" + randomUUID().replaceAll("-", "").slice(0, 16);
@@ -218,7 +232,7 @@ async function main() {
       incidentId, actorUserId: userId, teamId,
       contentType: "application/pdf",
       dataBase64: Buffer.from("%PDF-1.4\n%%EOF\n").toString("base64"),
-      session: identity,
+      session: identity, expectedTenantId: organizationId,
     };
     async function rows() {
       const [result] = await conn.execute<RowDataPacket[]>(
@@ -354,6 +368,51 @@ async function main() {
       "a live session from another team must be denied by the real proxy");
     assert.equal(readPresignRequests, signBeforeWrongTeam,
       "out-of-scope access must be denied before generating a signed URL");
+
+    // A foreign selector is denied even for the owning agent; browser links
+    // without a selector must continue to work for the real owner.
+    const wrongSelector = await fetch(proxyPath(referenceKey), { headers: { cookie: sessionCookie, "x-organization-id": String(otherOrganizationId) }, redirect: "manual" });
+    assert.equal(wrongSelector.status, 403);
+    // Mutating a team association cannot transfer ownership of evidence.
+    await conn.execute("UPDATE teams SET organization_id=? WHERE id=?", [otherOrganizationId, teamId]);
+    try { assert.equal((await download()).status, 403); }
+    finally { await conn.execute("UPDATE teams SET organization_id=? WHERE id=?", [organizationId, teamId]); }
+    await conn.execute("UPDATE organizations SET active=FALSE WHERE id=?", [organizationId]);
+    try { assert.equal((await download()).status, 403); }
+    finally { await conn.execute("UPDATE organizations SET active=TRUE WHERE id=?", [organizationId]); }
+    await conn.execute("DELETE FROM incident_tenant_scopes WHERE incident_id=?", [incidentId]);
+    try { assert.equal((await download()).status, 404); }
+    finally { await conn.execute("INSERT INTO incident_tenant_scopes (incident_id, organization_id) VALUES (?, ?)", [incidentId, organizationId]); }
+    // Give the unrelated actor a supervisor role scoped to the evidence team,
+    // not the whole organization. A historical unassigned incident is not
+    // authorized by that team grant, even though occurrences.view is present.
+    await conn.execute("UPDATE users SET operational_role='supervisor' WHERE id=?", [unrelatedUserId]);
+    const [role] = await conn.execute<ResultSetHeader>("INSERT INTO access_roles (code, name, default_scope) VALUES (?, 'Disposable storage scope', 'equipe')", ["storage_scope_" + randomUUID().replaceAll("-", "")]);
+    scopedRoleId = role.insertId;
+    await conn.execute("INSERT IGNORE INTO access_permissions (code, resource, action) VALUES ('occurrences.view', 'occurrences', 'view')");
+    await conn.execute("INSERT INTO role_permissions (role_id, permission_id) SELECT ?, id FROM access_permissions WHERE code='occurrences.view'", [scopedRoleId]);
+    await conn.execute("INSERT INTO user_role_assignments (user_id, role_id, organization_id, team_id, active_user_id) VALUES (?, ?, ?, ?, ?)", [unrelatedUserId, scopedRoleId, organizationId, teamId, unrelatedUserId]);
+    const scopedDownload = () => fetch(proxyPath(referenceKey), { headers: { cookie: unrelatedCookie }, redirect: "manual" });
+    // The exact scoped team is allowed before the association is removed.
+    const scopeAccepted = await scopedDownload();
+    assert.equal(scopeAccepted.status, 200);
+    await scopeAccepted.arrayBuffer();
+    const beforeUnassigned = readPresignRequests;
+    await conn.execute("UPDATE incidents SET assigned_team_id=NULL WHERE id=?", [incidentId]);
+    try {
+      assert.equal((await scopedDownload()).status, 403);
+      assert.equal(readPresignRequests, beforeUnassigned);
+      // A genuine organization-wide grant still permits this read.
+      await conn.execute("UPDATE access_roles SET default_scope='organizacao' WHERE id=?", [scopedRoleId]);
+      await conn.execute("UPDATE user_role_assignments SET team_id=NULL WHERE user_id=? AND role_id=?", [unrelatedUserId, scopedRoleId]);
+      const whole = await scopedDownload();
+      assert.equal(whole.status, 200);
+      assert.deepEqual(Buffer.from(await whole.arrayBuffer()), saved.bytes);
+    } finally {
+      await conn.execute("UPDATE incidents SET assigned_team_id=? WHERE id=?", [teamId, incidentId]);
+    }
+    assert.equal(beforeUnassigned, signBeforeWrongTeam + 1, "only the authorized scoped read may contact the provider before unassigned denial");
+    console.log("PASS: evidence ownership, tenant mismatch, moved team, inactive tenant, unmapped reference and team-vs-organization grants enforced before storage.");
 
     // Test signature expiration behavior of the CI fake provider without
     // waiting for the TTL; this does not assert Forge's real expiration.
@@ -533,10 +592,13 @@ async function main() {
     if (incidentId) await conn.execute("DELETE FROM incidents WHERE id = ?", [incidentId]).catch(() => {});
     if (unrelatedUserId) await conn.execute("DELETE FROM local_auth_sessions WHERE user_id = ?", [unrelatedUserId]).catch(() => {});
     if (unrelatedUserId) await conn.execute("DELETE FROM users WHERE id = ?", [unrelatedUserId]).catch(() => {});
+    if (scopedRoleId) await conn.execute("DELETE FROM access_roles WHERE id = ?", [scopedRoleId]).catch(() => {});
     if (unrelatedTeamId) await conn.execute("DELETE FROM teams WHERE id = ?", [unrelatedTeamId]).catch(() => {});
     if (teamId) await conn.execute("DELETE FROM teams WHERE id = ?", [teamId]).catch(() => {});
     if (userId) await conn.execute("DELETE FROM local_auth_sessions WHERE user_id = ?", [userId]).catch(() => {});
     if (userId) await conn.execute("DELETE FROM users WHERE id = ?", [userId]).catch(() => {});
+    if (organizationId) await conn.execute("DELETE FROM organizations WHERE id=?", [organizationId]).catch(() => {});
+    if (otherOrganizationId) await conn.execute("DELETE FROM organizations WHERE id=?", [otherOrganizationId]).catch(() => {});
     await conn.end();
     objects.clear();
     signedGetTokens.clear();
