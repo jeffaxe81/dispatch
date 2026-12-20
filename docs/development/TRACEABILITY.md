@@ -88,3 +88,11 @@ AXD-TEST-000007 · Mobile 6c3906a8b7735363ee5b1057cf05413a03ca9c81 · [GPS Andro
 
 ### Adendo de homologação · 2026-12-20T12:35:02.027Z
 [Qualidade 50625354515](https://github.com/jeffaxe81/dispatch/actions/runs/50625354515), job [156211974449](https://github.com/jeffaxe81/dispatch/actions/runs/50625354515/job/156211974449): **PASS integral** no commit funcional `13e0113cb7816cd282650706136995d46cc3d2a5`, 4.843/4.843 testes locais, 434/434 suítes (profilePhoto.test.ts: 4/4), segurança, TypeScript, recuperação, build e Docker PASS. R004 31/31 e sessões PASS previamente comprovadas. Nenhum workflow reexecutado manualmente. Próximo: pré-aprovação ALRT, leitores de catálogo, demais escritores administrativos; produção NO-GO.
+
+
+## 2026-12-20 · F08/F09 — correção ALRT e CI
+| Requisito | Correção | Evidência | Estado |
+|---|---|---|---|
+| AXD-REQ-000004 | Encaminhamento de autorização e tenant para transação; eliminação do override inseguro | `6b7c9bea6ffebb6dbb53d6b16e193ada5ea6f598`, `b2197c28b418572662d2f0ddee8c271e5633953a`; [R004 50633478933](https://github.com/jeffaxe81/dispatch/actions/runs/50633478933) 33/33 e [Qualidade 50633932031](https://github.com/jeffaxe81/dispatch/actions/runs/50633932031) | PASS TypeScript/R004; regressão pós-fix PENDING |
+| AXD-REQ-000005 | 126 procedimentos inventariados; testes negativos e locks no harness | `5e203d4be8763f818a5e1c7601787d5e950581f4`; [Relatório](runs/2026-12-20_1356_UTC_F08_ALRT_COMPILE_RECOVERY.md) | PENDING CI final |
+| AXD-REQ-000002 | Maven 429; retry APK aprovado. Reinício force_stop API34 não confirmado | [50631640979](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/50631640979) | APK/API35 PASS; API34 FAIL, API36 PENDING |

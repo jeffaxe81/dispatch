@@ -200,7 +200,7 @@ describe("matriz controlada de homologação", () => {
     expect(mocks.assertOrganizationPermission).toHaveBeenCalledWith(expect.objectContaining({ id: 901 }), "occurrences.create", 11);
     expect(mocks.confirmExternalIncidentReview).toHaveBeenCalledWith({ reviewId: 77, actorUserId: 901, organizationId: 11 }, {
       expectedActor: { role: "admin", operationalRole: "administrador", teamId: null },
-      session: fixture.identity,
+      session: { ...fixture.identity, kind: "local" },
     });
   });
 
