@@ -7,7 +7,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { INCIDENT_PRIORITIES, INCIDENT_STATUSES, INCIDENT_TRANSITIONS } from "../shared/operations";
 import { assertCanAddIncidentEvidence, assertCanEditIncident, assertCanReadIncident, assertCanTransitionIncident, assertOwnTeam } from "./authorization";
-import { assertPermission, assertSuperAdministrator, assertTeamScope, resolveAuthorizedTeamFilter } from "./accessControl";
+import { assertOrganizationPermission, assertPermission, assertSuperAdministrator, assertTeamScope, resolveAuthorizedTeamFilter } from "./accessControl";
 import { protectedProcedure, router } from "./_core/trpc";
 import {
   addIncidentEvidence,
@@ -140,6 +140,7 @@ const tenantOverrides = router({
       const incident = requireIncident(result);
       await assertPermission(ctx.user, "occurrences.view");
       if (incident.assignedTeamId) await assertTeamScope(ctx.user, incident.assignedTeamId, "occurrences.view", tenantId);
+      else await assertOrganizationPermission(ctx.user, "occurrences.view", tenantId);
       assertCanReadIncident(ctx.user, incident);
       return result;
     }),
@@ -232,6 +233,7 @@ const tenantOverrides = router({
         const incident = requireIncident(await getIncidentForTenant(tenantId, input.incidentId));
         await assertPermission(ctx.user, "occurrences.view");
         if (incident.assignedTeamId) await assertTeamScope(ctx.user, incident.assignedTeamId, "occurrences.view", tenantId);
+        else await assertOrganizationPermission(ctx.user, "occurrences.view", tenantId);
         assertCanReadIncident(ctx.user, incident);
         return listIncidentEvidence(input.incidentId);
       }),
@@ -251,6 +253,7 @@ const tenantOverrides = router({
       const incident = requireIncident(await getIncidentForTenant(tenantId, input.incidentId));
       await assertPermission(ctx.user, "occurrences.view");
       if (incident.assignedTeamId) await assertTeamScope(ctx.user, incident.assignedTeamId, "occurrences.view", tenantId);
+      else await assertOrganizationPermission(ctx.user, "occurrences.view", tenantId);
       assertCanReadIncident(ctx.user, incident);
       return getIncidentTimeline(input.incidentId);
     }),
@@ -321,8 +324,9 @@ const tenantOverrides = router({
   }),
   vehicles: router({
     list: operationalProcedure.query(async ({ ctx }) => {
-      await assertPermission(ctx.user, "vehicles.view");
-      return listVehiclesForTenant(await tenantFor(ctx));
+      const tenantId = await tenantFor(ctx);
+      const scope = await resolveTenantTeamReadScope(ctx.user, tenantId, "vehicles.view");
+      return listVehiclesForTenant(tenantId, scope);
     }),
     create: operationalProcedure.input(z.object({ prefix: z.string().trim().min(2).max(32), licensePlate: z.string().trim().min(5).max(16), model: z.string().trim().max(120).optional(), type: z.string().trim().min(2).max(80), teamId: z.number().int().positive().optional() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "vehicles.manage");

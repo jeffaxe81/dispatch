@@ -201,7 +201,7 @@ export async function createTeamForTenant(tenantId: number, input: Omit<Paramete
   return createTeam({ ...input, organizationId: tenantId });
 }
 
-export async function listVehiclesForTenant(tenantId: number) {
+export async function listVehiclesForTenant(tenantId: number, teamScope?: SQL) {
   const db = await requireDb();
   // Retain the owned vehicle, but hide any historical foreign team
   // reference (including its ID) rather than exposing it through the DTO.
@@ -209,7 +209,10 @@ export async function listVehiclesForTenant(tenantId: number) {
     .from(vehicles)
     .innerJoin(vehicleTenantScopes, eq(vehicleTenantScopes.vehicleId, vehicles.id))
     .leftJoin(teams, and(eq(vehicles.teamId, teams.id), eq(teams.organizationId, tenantId)))
-    .where(eq(vehicleTenantScopes.organizationId, tenantId))
+    // Restricted grants require a currently visible team; unassigned and
+    // historical foreign links are visible only to integral tenant grants.
+    .where(and(eq(vehicleTenantScopes.organizationId, tenantId),
+      teamScope === undefined ? undefined : and(isNotNull(teams.id), teamScope)))
     .orderBy(vehicles.prefix);
   return rows.map(({ visibleTeamId, vehicle, ...rest }) => ({
     ...rest, vehicle: { ...vehicle, teamId: visibleTeamId ?? null },

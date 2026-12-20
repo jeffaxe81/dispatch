@@ -3165,7 +3165,7 @@ describe("R004 dashboard and map permission scope", () => {
       { code: "dash-unit-" + suffix, name: "Synthetic unit supervisor", defaultScope: "unidade" },
       { code: "dash-org-" + suffix, name: "Synthetic organization supervisor", defaultScope: "organizacao" },
     ]).$returningId();
-    for (const code of ["occurrences.view", "teams.view"]) {
+    for (const code of ["occurrences.view", "teams.view", "vehicles.view"]) {
       const [existing] = await db.select({ id: accessPermissions.id }).from(accessPermissions)
         .where(eq(accessPermissions.code, code)).limit(1);
       const permission = existing ?? (await db.insert(accessPermissions).values({
@@ -3199,6 +3199,17 @@ describe("R004 dashboard and map permission scope", () => {
       ...[incidentA1, incidentA2, incidentB, unassigned].map(incident => ({ incidentId: incident.id, organizationId: orgA.id })),
       { incidentId: incidentForeign.id, organizationId: orgB.id },
     ]);
+    const [vehicleA1, vehicleA2, vehicleB, vehicleUnassigned, vehicleForeign] = await db.insert(vehicles).values([
+      { prefix: "scope-a1-" + suffix, licensePlate: "a1" + suffix, type: "CI", teamId: teamA1.id },
+      { prefix: "scope-a2-" + suffix, licensePlate: "a2" + suffix, type: "CI", teamId: teamA2.id },
+      { prefix: "scope-b-" + suffix, licensePlate: "b1" + suffix, type: "CI", teamId: teamB.id },
+      { prefix: "scope-na-" + suffix, licensePlate: "na" + suffix, type: "CI" },
+      { prefix: "scope-f-" + suffix, licensePlate: "f1" + suffix, type: "CI", teamId: foreign.id },
+    ]).$returningId();
+    await db.insert(vehicleTenantScopes).values([
+      ...[vehicleA1, vehicleA2, vehicleB, vehicleUnassigned].map(vehicle => ({ vehicleId: vehicle.id, organizationId: orgA.id })),
+      { vehicleId: vehicleForeign.id, organizationId: orgB.id },
+    ]);
     const caller = async (id: number) => {
       const [user] = await db.select().from(users).where(eq(users.id, id));
       return rootRouter.createCaller({
@@ -3213,10 +3224,21 @@ describe("R004 dashboard and map permission scope", () => {
     expect(dashboard).toMatchObject({ activeIncidents: 2, availableTeams: 2 });
     expect(sorted(dashboard.priorityQueue.map(incident => incident.id))).toEqual(sorted([incidentA1.id, incidentA2.id]));
     expect(sorted((await allowedCaller.teams.list()).map(row => row.team.id))).toEqual(sorted([teamA1.id, teamA2.id]));
+    expect(sorted((await allowedCaller.vehicles.list()).map(row => row.vehicle.id))).toEqual(sorted([vehicleA1.id, vehicleA2.id]));
+    expect(await allowedCaller.incidents.get({ incidentId: incidentA1.id })).toMatchObject({ incident: { id: incidentA1.id } });
+    await expect(allowedCaller.incidents.evidence.list({ incidentId: incidentA1.id })).resolves.toBeDefined();
+    await expect(allowedCaller.incidents.timeline({ incidentId: incidentA1.id })).resolves.toBeDefined();
+    for (const incidentId of [unassigned.id, incidentB.id]) {
+      await expect(allowedCaller.incidents.get({ incidentId })).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(allowedCaller.incidents.evidence.list({ incidentId })).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(allowedCaller.incidents.timeline({ incidentId })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    }
 
     const emptyCaller = await caller(empty.id);
     expect(await emptyCaller.dashboard.summary()).toMatchObject({ activeIncidents: 0, availableTeams: 0, priorityQueue: [] });
     expect(await emptyCaller.teams.list()).toEqual([]);
+    expect(await emptyCaller.vehicles.list()).toEqual([]);
+    await expect(emptyCaller.incidents.get({ incidentId: unassigned.id })).rejects.toMatchObject({ code: "FORBIDDEN" });
 
     const orgCaller = await caller(whole.id);
     const orgDashboard = await orgCaller.dashboard.summary();
@@ -3224,11 +3246,16 @@ describe("R004 dashboard and map permission scope", () => {
     expect(sorted(orgDashboard.priorityQueue.map(incident => incident.id)))
       .toEqual(sorted([incidentA1.id, incidentA2.id, incidentB.id, unassigned.id]));
     expect(sorted((await orgCaller.teams.list()).map(row => row.team.id))).toEqual(sorted([teamA1.id, teamA2.id, teamB.id]));
+    expect(sorted((await orgCaller.vehicles.list()).map(row => row.vehicle.id))).toEqual(sorted([vehicleA1.id, vehicleA2.id, vehicleB.id, vehicleUnassigned.id]));
+    expect(await orgCaller.incidents.get({ incidentId: unassigned.id })).toMatchObject({ incident: { id: unassigned.id } });
+    await expect(orgCaller.incidents.evidence.list({ incidentId: unassigned.id })).resolves.toBeDefined();
+    await expect(orgCaller.incidents.timeline({ incidentId: unassigned.id })).resolves.toBeDefined();
 
     // A team moved out of the granted unit disappears from all read models.
     await db.update(teams).set({ organizationalUnitId: unitB.id }).where(eq(teams.id, teamA2.id));
     expect(await allowedCaller.dashboard.summary()).toMatchObject({ activeIncidents: 1, availableTeams: 1 });
     expect((await allowedCaller.teams.list()).map(row => row.team.id)).toEqual([teamA1.id]);
+    expect((await allowedCaller.vehicles.list()).map(row => row.vehicle.id)).toEqual([vehicleA1.id]);
 
     // Even an organization-default role is narrowed by an explicit team ID.
     await assignUserRole({ userId: scoped.id, roleId: orgRole.id, organizationId: orgA.id,
@@ -3237,5 +3264,6 @@ describe("R004 dashboard and map permission scope", () => {
     expect(await teamCaller.dashboard.summary()).toMatchObject({ activeIncidents: 1, availableTeams: 1 });
     expect((await teamCaller.dashboard.summary()).priorityQueue.map(incident => incident.id)).toEqual([incidentA2.id]);
     expect((await teamCaller.teams.list()).map(row => row.team.id)).toEqual([teamA2.id]);
+    expect((await teamCaller.vehicles.list()).map(row => row.vehicle.id)).toEqual([vehicleA2.id]);
   }, 30_000);
 });
