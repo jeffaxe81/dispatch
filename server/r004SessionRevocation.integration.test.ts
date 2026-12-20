@@ -7,7 +7,7 @@ import { COOKIE_NAME } from "../shared/const";
 import { createLocalSessionToken, hashLocalPassword } from "./localAuth";
 import superjson from "superjson";
 import { SignJWT } from "jose";
-import { createConnection, type Connection } from "mysql2/promise";
+import { createConnection, createPool, type Connection } from "mysql2/promise";
 import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
@@ -27,7 +27,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant } from "./tenantOperational";
-import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
+import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, consumeAlrtDistributedRateLimit, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -3025,5 +3025,49 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     expect(await isLocalAuthSessionActive(f.secondSession)).toBe(true);
     expect(await isLocalAuthSessionActive(f.otherSession)).toBe(true);
     expect(await auditCount(f.other.id)).toBe(beforeAudit);
+  }, 15_000);
+});
+
+// Session affinity regression: pooled GET_LOCK is reentrant on the same
+// server session, so calling it before reserving a connection is unsafe.
+describe("R004 ALRT distributed capacity reservation", () => {
+  it("serializes callers sharing a pool and callers from independent pools, then releases the named lock", async () => {
+    const poolA = createPool({ ...settings(), connectionLimit: 1 });
+    const poolB = createPool({ ...settings(), connectionLimit: 1 });
+    const databaseA = drizzle({ client: poolA });
+    const databaseB = drizzle({ client: poolB });
+    const now = Math.floor(Date.now() / 60_000) * 60_000 + 10_000;
+    const source = "alrt.ingress.rate";
+    try {
+      await connection!.query("DELETE FROM integration_logs WHERE source = ?", [source]);
+      setDbForTesting(databaseA);
+      const first = Array.from({ length: 4 }, () => consumeAlrtDistributedRateLimit("global", 1, now));
+      // Each invocation captures its database before its first await.
+      setDbForTesting(databaseB);
+      const second = Array.from({ length: 4 }, () => consumeAlrtDistributedRateLimit("global", 1, now));
+      const results = await Promise.all([...first, ...second]);
+      expect(results.filter(result => result.allowed)).toHaveLength(1);
+      expect(results.filter(result => !result.allowed)).toEqual(
+        Array.from({ length: 7 }, () => ({ allowed: false, retryAfterSeconds: 50 })),
+      );
+      const [rows] = await connection!.query<RowDataPacket[]>(
+        "SELECT COUNT(*) AS total FROM integration_logs WHERE source = ?", [source],
+      );
+      expect(Number(rows[0].total)).toBe(1);
+      const [locks] = await connection!.query<RowDataPacket[]>(
+        "SELECT IS_FREE_LOCK(?) AS free", ["axe:alrt:ingress:rate"],
+      );
+      expect(Number(locks[0].free)).toBe(1);
+      expect(await consumeAlrtDistributedRateLimit("global", 1, now + 60_000))
+        .toEqual({ allowed: true, retryAfterSeconds: 0 });
+      const [after] = await connection!.query<RowDataPacket[]>(
+        "SELECT IS_FREE_LOCK(?) AS free", ["axe:alrt:ingress:rate"],
+      );
+      expect(Number(after[0].free)).toBe(1);
+    } finally {
+      setDbForTesting(db);
+      await Promise.all([poolA.end(), poolB.end()]);
+      await connection!.query("DELETE FROM integration_logs WHERE source = ?", [source]);
+    }
   }, 15_000);
 });

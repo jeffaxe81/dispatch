@@ -1,5 +1,6 @@
 import { and, count, desc, eq, gte, inArray, isNotNull, isNull, like, lt, lte, ne, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
+import type { Pool } from "mysql2/promise";
 import { nanoid } from "nanoid";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -2075,13 +2076,27 @@ export async function consumeAlrtDistributedRateLimit(_key: string, limit: numbe
   const windowStart = new Date(windowStartMs);
   const retryAfterSeconds = Math.max(1, Math.ceil((windowStartMs + 60_000 - now) / 1000));
   const lockName = "axe:alrt:ingress:rate";
-  const lockResult = await db.execute(sql`SELECT GET_LOCK(${lockName}, 2) AS acquired`);
-  const lockRows = lockResult[0] as unknown as Array<{ acquired?: number | string }>;
-  if (Number(lockRows?.[0]?.acquired) !== 1) throw new Error("Não foi possível reservar o limitador ALRT.");
+  // MySQL named locks belong to physical sessions, not the pool. Reserve one
+  // connection for acquisition, every autocommitted reservation, and release.
+  const client = db.$client as unknown as { promise?: () => Pool };
+  const pool = typeof client.promise === "function" ? client.promise() : client as unknown as Pool;
+  if (typeof pool.getConnection !== "function") throw new Error("ALRT requires a MySQL connection pool.");
+  const connection = await pool.getConnection();
+  let acquired = false;
+  let reusable = false;
   try {
-    const current = await db.select({ total: count() }).from(integrationLogs).where(and(eq(integrationLogs.source, ALRT_RATE_RESERVATION_SOURCE), gte(integrationLogs.createdAt, windowStart)));
+    const lockedDb = drizzle({ client: connection });
+    const lockResult = await lockedDb.execute(sql`SELECT GET_LOCK(${lockName}, 2) AS acquired`);
+    const lockRows = lockResult[0] as unknown as Array<{ acquired?: number | string | null }>;
+    const result = lockRows?.[0]?.acquired;
+    acquired = result === 1 || result === "1";
+    // A definite timeout did not acquire the lock; unknown results must not
+    // return a potentially locked session to the pool.
+    reusable = result === 0 || result === "0";
+    if (!acquired) throw new Error("Não foi possível reservar o limitador ALRT.");
+    const current = await lockedDb.select({ total: count() }).from(integrationLogs).where(and(eq(integrationLogs.source, ALRT_RATE_RESERVATION_SOURCE), gte(integrationLogs.createdAt, windowStart), lt(integrationLogs.createdAt, new Date(windowStartMs + 60_000))));
     if (Number(current[0]?.total ?? 0) >= safeLimit) return { allowed: false, retryAfterSeconds };
-    await db.insert(integrationLogs).values({
+    await lockedDb.insert(integrationLogs).values({
       level: "info",
       source: ALRT_RATE_RESERVATION_SOURCE,
       message: "Reserva de capacidade do receptor ALRT.",
@@ -2089,12 +2104,27 @@ export async function consumeAlrtDistributedRateLimit(_key: string, limit: numbe
       requestData: { windowStart: windowStart.toISOString() },
       responseData: { reserved: true },
       retryAttempt: 0,
+      createdAt: new Date(now),
     });
     // Retain only a small diagnostic horizon for internal reservation rows.
-    await db.delete(integrationLogs).where(and(eq(integrationLogs.source, ALRT_RATE_RESERVATION_SOURCE), lt(integrationLogs.createdAt, new Date(now - 10 * 60_000))));
+    await lockedDb.delete(integrationLogs).where(and(eq(integrationLogs.source, ALRT_RATE_RESERVATION_SOURCE), lt(integrationLogs.createdAt, new Date(now - 10 * 60_000))));
     return { allowed: true, retryAfterSeconds: 0 };
   } finally {
-    await db.execute(sql`SELECT RELEASE_LOCK(${lockName})`).catch(() => undefined);
+    try {
+      if (acquired) {
+        const lockedDb = drizzle({ client: connection });
+        const releaseResult = await lockedDb.execute(sql`SELECT RELEASE_LOCK(${lockName}) AS released`);
+        const releaseRows = releaseResult[0] as unknown as Array<{ released?: number | string | null }>;
+        const released = releaseRows?.[0]?.released;
+        reusable = released === 1 || released === "1";
+      }
+    } catch {
+      reusable = false;
+    } finally {
+      // Closing the session releases named locks even if RELEASE_LOCK failed.
+      if (reusable) connection.release();
+      else connection.destroy();
+    }
   }
 }
 
