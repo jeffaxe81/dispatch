@@ -1428,12 +1428,50 @@ export async function listTeams(teamId?: number) {
   return db.select({ team: teams, vehiclePrefix: vehicles.prefix, vehicleType: vehicles.type, vehicleStatus: vehicles.status }).from(teams).leftJoin(vehicles, eq(vehicles.teamId, teams.id)).where(where).orderBy(teams.code);
 }
 
-export async function updateTeamStatus(input: { teamId: number; status: typeof teams.$inferInsert.status; actorUserId: number }) {
+type TeamWriteAuthorization = {
+  teamId: number;
+  actorUserId: number;
+  session: LocalSessionIdentity;
+  expectedActor: IncidentWriteActorSnapshot;
+  expectedTenantId?: number;
+};
+
+// Acquire locks in the same order as GPS/incident/vehicle writes. The router
+// authorization is only a snapshot; a logout, role replacement or tenant
+// transfer can finish before the transaction obtains the team row.
+async function lockAuthorizedTeamWrite(tx: MutationTx, input: TeamWriteAuthorization) {
+  if (input.expectedTenantId !== undefined &&
+      (!Number.isSafeInteger(input.expectedTenantId) || input.expectedTenantId <= 0))
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Empresa operacional inválida." });
+  const [actor] = await tx.select({
+    id: users.id, active: users.active, openId: users.openId, role: users.role,
+    operationalRole: users.operationalRole, teamId: users.teamId,
+  }).from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update");
+  await assertOperationalSessionAtWriteBoundary({
+    identity: input.session, actorUserId: input.actorUserId,
+    lockUser: async () => actor,
+    lockSession: async () => (await tx.select({
+      userId: localAuthSessions.userId, expiresAt: localAuthSessions.expiresAt,
+      revokedAt: localAuthSessions.revokedAt,
+    }).from(localAuthSessions)
+      .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
+      .limit(1).for("update"))[0],
+  });
+  const liveActor = assertIncidentWriteActor(actor, input.expectedActor);
+  if (liveActor.operationalRole === "agente") assertOwnTeam(liveActor, input.teamId);
+  const { getLockedMutationPermission } = await import("./accessControl");
+  const scope = await getLockedMutationPermission(tx, liveActor, "teams.manage");
+  // The same locked row is used for authorization, state transition and audit.
+  const [before] = await tx.select().from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update");
+  if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Equipe não encontrada." });
+  await assertMutationTarget(tx, scope, before, input.expectedTenantId, input.session);
+  return before;
+}
+
+export async function updateTeamStatus(input: TeamWriteAuthorization & { status: typeof teams.$inferInsert.status }) {
   const db = await requireDb();
   await db.transaction(async tx => {
-    // Serialize the predecessor and its audit with other writers.
-    const before = (await tx.select().from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update"))[0];
-    if (!before) throw new Error("Equipe não encontrada.");
+    const before = await lockAuthorizedTeamWrite(tx, input);
     await tx.update(teams).set({ status: input.status }).where(eq(teams.id, input.teamId));
     await tx.insert(auditLogs).values({ resourceType: "team", resourceId: input.teamId, action: "status_updated", actorUserId: input.actorUserId, beforeData: { status: before.status }, afterData: { status: input.status } });
   });
@@ -1669,12 +1707,10 @@ export function resolveTeamShiftAction(input: { startedAt: Date | null; pausedAt
   return { shiftEndsAt: now, shiftPausedAt: null, shiftPausedTotalSeconds: pausedTotalSeconds };
 }
 
-export async function updateTeamShift(input: { teamId: number; action: TeamShiftAction; actorUserId: number }) {
+export async function updateTeamShift(input: TeamWriteAuthorization & { action: TeamShiftAction }) {
   const db = await requireDb();
   await db.transaction(async tx => {
-    // Serialize the predecessor and its audit with other writers.
-    const before = (await tx.select().from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update"))[0];
-    if (!before) throw new Error("Equipe não encontrada.");
+    const before = await lockAuthorizedTeamWrite(tx, input);
     const now = new Date();
     const patch = resolveTeamShiftAction({ startedAt: before.shiftStartedAt, pausedAt: before.shiftPausedAt, endedAt: before.shiftEndsAt, pausedTotalSeconds: before.shiftPausedTotalSeconds }, input.action, now);
     await tx.update(teams).set(patch).where(eq(teams.id, input.teamId));

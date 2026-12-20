@@ -1693,16 +1693,71 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     }
   }, 35000);
 
-  it("serializes concurrent team status and shift changes, auditing the committed predecessor only", async () => {
+  async function teamMutationFixture() {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
-    const [actor] = await db.insert(users).values({ openId: "r004-team-shift-" + suffix }).$returningId();
+    const [organization] = await db.insert(organizations).values({ code: "tw-" + suffix, name: "Synthetic team-write organization" }).$returningId();
+    const [otherOrganization] = await db.insert(organizations).values({ code: "tw-other-" + suffix, name: "Synthetic different organization" }).$returningId();
     const [team] = await db.insert(teams).values({
-      code: "shift-" + suffix, name: "Synthetic concurrent team", agency: "CI", status: "disponivel",
+      code: "tw-" + suffix, name: "Synthetic team write", agency: "CI", status: "disponivel", organizationId: organization.id,
     }).$returningId();
+    const [role] = await db.insert(accessRoles).values({
+      code: "tw-role-" + suffix, name: "Synthetic teams manager", defaultScope: "organizacao",
+    }).$returningId();
+    const [existing] = await db.select({ id: accessPermissions.id }).from(accessPermissions).where(eq(accessPermissions.code, "teams.manage")).limit(1);
+    const permission = existing ?? (await db.insert(accessPermissions).values({ code: "teams.manage", resource: "teams", action: "manage" }).$returningId())[0];
+    await db.insert(rolePermissions).values({ roleId: role.id, permissionId: permission.id });
+    const expectedActor = { role: "user", operationalRole: "operador", teamId: null } as const;
+    const actors = [];
+    for (const label of ["first", "second"]) {
+      const [actor] = await db.insert(users).values({
+        openId: "tw-" + label + "-" + suffix, passwordHash: syntheticHash, ...expectedActor,
+      }).$returningId();
+      await db.insert(userRoleAssignments).values({ userId: actor.id, roleId: role.id, organizationId: organization.id, activeUserId: actor.id });
+      const session = identity(actor.id);
+      await registerLocalAuthSession(session, syntheticHash);
+      actors.push({ teamId: team.id, actorUserId: actor.id, expectedActor, expectedTenantId: organization.id, session });
+    }
+    return { organization, otherOrganization, team, role, permission, actors };
+  }
+
+  it("denies team status and shift writes after tenant transfer, session revocation or grant removal", async () => {
+    const f = await teamMutationFixture();
+    const mutation = f.actors[0];
+    await updateTeamStatus({ ...mutation, status: "pausada" });
+    await updateTeamShift({ ...mutation, action: "start" });
+    const before = (await db.select().from(teams).where(eq(teams.id, f.team.id)))[0];
+    const audits = () => db.select().from(auditLogs).where(and(eq(auditLogs.resourceType, "team"), eq(auditLogs.resourceId, f.team.id)));
+    const unchanged = async () => {
+      const [row] = await db.select().from(teams).where(eq(teams.id, f.team.id));
+      expect(row.status).toBe(before.status);
+      expect(row.shiftStartedAt).toEqual(before.shiftStartedAt);
+      expect(row.shiftEndsAt).toEqual(before.shiftEndsAt);
+      expect(await audits()).toHaveLength(2);
+    };
+    const denied = async (candidate: typeof mutation, code: "UNAUTHORIZED" | "FORBIDDEN") => {
+      await expect(updateTeamStatus({ ...candidate, status: "indisponivel" })).rejects.toMatchObject({ code });
+      await expect(updateTeamShift({ ...candidate, action: "end" })).rejects.toMatchObject({ code });
+      await unchanged();
+    };
+    // Simulate a change committed after the router captured its authorization.
+    await db.update(teams).set({ organizationId: f.otherOrganization.id }).where(eq(teams.id, f.team.id));
+    await denied(mutation, "FORBIDDEN");
+    await db.update(teams).set({ organizationId: f.organization.id }).where(eq(teams.id, f.team.id));
+    await db.update(localAuthSessions).set({ revokedAt: new Date() }).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(mutation.session.jti)));
+    await denied(mutation, "UNAUTHORIZED");
+    // An unrevoked session must still fail when its current RBAC grant is lost.
+    await db.delete(rolePermissions).where(and(eq(rolePermissions.roleId, f.role.id), eq(rolePermissions.permissionId, f.permission.id)));
+    await denied(f.actors[1], "FORBIDDEN");
+  }, 35000);
+
+  it("serializes concurrent team status and shift changes, auditing the committed predecessor only", async () => {
+    const f = await teamMutationFixture();
+    const {team} = f;
     const clients: Connection[] = [];
     const isTeamRead = (query: string) => query.toLowerCase().includes("from `teams`");
     const isTeamLock = (query: string) => isTeamRead(query) && query.toLowerCase().includes("for update");
-    const mutation = { teamId: team.id, actorUserId: actor.id };
+    // Separate actors prevent the user lock from hiding the team-lock race.
+    const [firstMutation, secondMutation] = f.actors;
     let gate: ReturnType<typeof pauseAtUserLock> | undefined;
     let first: Promise<PromiseSettledResult<unknown>[]> | undefined;
     let second: Promise<PromiseSettledResult<unknown>[]> | undefined;
@@ -1723,13 +1778,13 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
         gate = pauseAtUserLock(clients[0], isTeamRead);
         setDbForTesting(gate.database);
         first = Promise.allSettled([kind === "status"
-          ? updateTeamStatus({ ...mutation, status: "pausada" })
-          : updateTeamShift({ ...mutation, action: "start" })]);
+          ? updateTeamStatus({ ...firstMutation, status: "pausada" })
+          : updateTeamShift({ ...firstMutation, action: "start" })]);
         await deadline(gate.locked.promise, "team predecessor read");
         setDbForTesting(drizzle({ client: clients[1] }));
         second = Promise.allSettled([kind === "status"
-          ? updateTeamStatus({ ...mutation, status: "indisponivel" })
-          : updateTeamShift({ ...mutation, action: "start" })]);
+          ? updateTeamStatus({ ...secondMutation, status: "indisponivel" })
+          : updateTeamShift({ ...secondMutation, action: "start" })]);
         await observeWaitingUserLock(contenderId, isTeamLock);
         gate.release.resolve();
         const [firstResult] = await first;
@@ -1759,8 +1814,11 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
       setDbForTesting(db);
       for (const client of clients) await client.end();
       await db.delete(auditLogs).where(and(eq(auditLogs.resourceType, "team"), eq(auditLogs.resourceId, team.id)));
+      for (const actor of f.actors) await db.delete(users).where(eq(users.id, actor.actorUserId));
+      await db.delete(accessRoles).where(eq(accessRoles.id, f.role.id));
       await db.delete(teams).where(eq(teams.id, team.id));
-      await db.delete(users).where(eq(users.id, actor.id));
+      await db.delete(organizations).where(eq(organizations.id, f.organization.id));
+      await db.delete(organizations).where(eq(organizations.id, f.otherOrganization.id));
     }
   }, 35000);
 

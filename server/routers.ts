@@ -659,7 +659,7 @@ export const appRouter = router({
       .mutation(async ({ ctx, input }) => {
         await assertTeamScope(ctx.user, input.teamId, "teams.manage");
         if (ctx.user.operationalRole === "agente") assertOwnTeam(ctx.user, input.teamId);
-        await updateTeamStatus({ ...input, actorUserId: ctx.user.id });
+        await updateTeamStatus({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     updateShift: operationalProcedure
@@ -667,7 +667,7 @@ export const appRouter = router({
       .mutation(async ({ ctx, input }) => {
         await assertTeamScope(ctx.user, input.teamId, "teams.manage");
         if (ctx.user.operationalRole === "agente") assertOwnTeam(ctx.user, input.teamId);
-        await updateTeamShift({ ...input, actorUserId: ctx.user.id });
+        await updateTeamShift({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     recordLocation: operationalProcedure

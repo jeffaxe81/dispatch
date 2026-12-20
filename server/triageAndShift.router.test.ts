@@ -118,8 +118,16 @@ describe("triagem e jornada operacional após a migração", () => {
     }
 
     expect(mocks.updateTeamShift).toHaveBeenCalledTimes(4);
-    expect(mocks.updateTeamShift).toHaveBeenNthCalledWith(1, { teamId: 3, action: "start", actorUserId: 7 });
-    expect(mocks.updateTeamShift).toHaveBeenNthCalledWith(4, { teamId: 3, action: "end", actorUserId: 7 });
+    expect(mocks.updateTeamShift).toHaveBeenNthCalledWith(1, {
+      teamId: 3, action: "start", actorUserId: 7,
+      expectedActor: { role: "user", operationalRole: "agente", teamId: 3 },
+      session: { userId: 7, jti: "d".repeat(64), expiresAt: new Date("2030-01-01T00:00:00.000Z") },
+    });
+    expect(mocks.updateTeamShift).toHaveBeenNthCalledWith(4, {
+      teamId: 3, action: "end", actorUserId: 7,
+      expectedActor: { role: "user", operationalRole: "agente", teamId: 3 },
+      session: { userId: 7, jti: "d".repeat(64), expiresAt: new Date("2030-01-01T00:00:00.000Z") },
+    });
 
     await expect(caller.teams.updateShift({ teamId: 4, action: "start" })).rejects.toBeInstanceOf(TRPCError);
     expect(mocks.updateTeamShift).toHaveBeenCalledTimes(4);
