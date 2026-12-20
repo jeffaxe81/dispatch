@@ -2,6 +2,7 @@
 // Uploads use presigned URLs, while downloads remain behind the authorized
 // /manus-storage/* proxy registered by server/_core/storageProxy.ts.
 import { ENV } from "./_core/env";
+import { approvedStorageUrl, validatedForgeBaseUrl } from "./storageOriginPolicy";
 
 function getForgeConfig() {
   const forgeUrl = ENV.forgeApiUrl;
@@ -11,7 +12,7 @@ function getForgeConfig() {
       "Storage config missing: set BUILT_IN_FORGE_API_URL and BUILT_IN_FORGE_API_KEY",
     );
   }
-  return { forgeUrl: forgeUrl.replace(/\/+$/, ""), forgeKey };
+  return { forgeUrl: validatedForgeBaseUrl().href.replace(/\/+$/, ""), forgeKey };
 }
 
 function normalizeKey(relKey: string): string {
@@ -83,19 +84,16 @@ async function putAtKnownKey(
   presignUrl.searchParams.set("path", key);
   const presignResp = await fetch(presignUrl, {
     headers: { Authorization: `Bearer ${forgeKey}` },
+    redirect: "error",
+    cache: "no-store",
     ...(signal ? { signal } : {}),
   });
   if (!presignResp.ok) {
-    const message = await presignResp
-      .text()
-      .catch(() => presignResp.statusText);
-    throw new Error(
-      `Storage presign failed (${presignResp.status}): ${message}`,
-    );
+    throw new Error(`Storage presign failed (${presignResp.status})`);
   }
 
-  const { url: uploadUrl } = (await presignResp.json()) as { url: string };
-  if (!uploadUrl) throw new Error("Forge returned empty presign URL");
+  const payload = (await presignResp.json()) as { url?: unknown } | null;
+  const uploadUrl = approvedStorageUrl(payload?.url, "upload").href;
 
   const body =
     typeof data === "string"
@@ -103,6 +101,8 @@ async function putAtKnownKey(
       : new Blob([data as BlobPart], { type: contentType });
   const uploadResp = await fetch(uploadUrl, {
     method: "PUT",
+    redirect: "error",
+    cache: "no-store",
     headers: { "Content-Type": contentType },
     body,
     ...(signal ? { signal } : {}),
@@ -128,15 +128,11 @@ export async function storageGetSignedUrl(relKey: string, signal?: AbortSignal):
   getUrl.searchParams.set("path", key);
   const response = await fetch(getUrl, {
     headers: { Authorization: `Bearer ${forgeKey}` },
-    signal, redirect: "error",
+    signal, redirect: "error", cache: "no-store",
   });
   if (!response.ok) {
-    const message = await response.text().catch(() => response.statusText);
-    throw new Error(
-      `Storage signed URL failed (${response.status}): ${message}`,
-    );
+    throw new Error(`Storage signed URL failed (${response.status})`);
   }
-  const { url } = (await response.json()) as { url: string };
-  if (!url) throw new Error("Forge returned empty signed URL");
-  return url;
+  const payload = (await response.json()) as { url?: unknown } | null;
+  return approvedStorageUrl(payload?.url, "download").href;
 }

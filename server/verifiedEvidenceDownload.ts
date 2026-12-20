@@ -1,30 +1,12 @@
 import { createHash } from "node:crypto";
-import { ENV } from "./_core/env";
+import { approvedStorageUrl } from "./storageOriginPolicy";
 import { storageGetSignedUrl } from "./storage";
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const types = new Set(["image/jpeg", "image/png", "image/webp", "application/pdf"]);
 
 export function approvedEvidenceDownloadUrl(raw: string): URL {
-  const target = new URL(raw);
-  const forge = new URL(ENV.forgeApiUrl);
-  // The provider can return a different object-store origin. Operators must
-  // explicitly allow that exact HTTPS origin; no wildcards or redirects.
-  const allowed = new Set([forge.origin]);
-  for (const entry of (process.env.BUILT_IN_FORGE_DOWNLOAD_ORIGINS ?? "").split(",").map(x => x.trim()).filter(Boolean)) {
-    const candidate = new URL(entry);
-    if (candidate.protocol !== "https:" || candidate.username || candidate.password ||
-      candidate.pathname !== "/" || candidate.search || candidate.hash)
-      throw new Error("Invalid storage download origin");
-    allowed.add(candidate.origin);
-  }
-  const isolatedLoopback = process.env.NODE_ENV === "test" &&
-    process.env.SESSION_AUTH_MYSQL_SMOKE === "1" &&
-    forge.origin === "http://127.0.0.1:8765" && target.origin === forge.origin;
-  if (target.username || target.password || target.hash ||
-    (!isolatedLoopback && target.protocol !== "https:") || !allowed.has(target.origin))
-    throw new Error("Unapproved storage download origin");
-  return target;
+  return approvedStorageUrl(raw, "download");
 }
 
 export async function readVerifiedEvidence(key: string, ref: { byteSize: number; contentType: string; digest: string }): Promise<Buffer> {
