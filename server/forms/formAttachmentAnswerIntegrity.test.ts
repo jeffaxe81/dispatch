@@ -9,7 +9,7 @@ const definition = {
   ],
 };
 
-function makePorts(attachments: Array<{ fieldKey: string; fileName: string; kind: string }> = []): FormServicePorts {
+function makePorts(attachments: Array<{ id: number; fieldKey: string; fileName: string; kind: string }> = []): FormServicePorts {
   const repository: any = {
     getTemplate: vi.fn(async () => null),
     listTemplates: vi.fn(async () => []),
@@ -63,13 +63,13 @@ describe("D-008 attachment answer integrity", () => {
   });
 
   it("materializa a resposta de anexo a partir do metadado persistido, ignorando nome enviado pelo cliente", async () => {
-    const p = makePorts([{ fieldKey: "foto", fileName: "real.png", kind: "image" }]);
+    const p = makePorts([{ id: 17, fieldKey: "foto", fileName: "real.png", kind: "image" }]);
     await createFormService(7, p).submitForm(submitBase);
-    expect(p.repository.finalizeSubmission).toHaveBeenCalledWith(expect.objectContaining({ answers: { foto: "real.png" } }));
+    expect(p.repository.finalizeSubmission).toHaveBeenCalledWith(expect.objectContaining({ answers: { foto: "real.png" }, expectedAttachmentIds: [17] }));
   });
 
   it("preserva anexo persistido durante correção e ignora tentativa de trocar referência via JSON", async () => {
-    const p = makePorts([{ fieldKey: "foto", fileName: "real.png", kind: "image" }]);
+    const p = makePorts([{ id: 17, fieldKey: "foto", fileName: "real.png", kind: "image" }]);
     p.repository.getSubmission = vi.fn(async (id: number) => ({
       id,
       tenantId: 7,
@@ -78,7 +78,7 @@ describe("D-008 attachment answer integrity", () => {
       revision: 1,
       status: "submitted",
       answers: { foto: "real.png" },
-      attachments: [{ fieldKey: "foto", fileName: "real.png", kind: "image" }],
+      attachments: [{ id: 17, fieldKey: "foto", fileName: "real.png", kind: "image" }],
     }));
     await createFormService(7, p).correctSubmission({ submissionId: 21, answers: { foto: "fake.png" }, reason: "ajuste", actorUserId: 9, now: new Date() });
     expect(p.repository.appendRevision).toHaveBeenCalledWith(expect.objectContaining({ answers: { foto: "real.png" } }));
