@@ -387,7 +387,7 @@ async function main() {
     // not the whole organization. A historical unassigned incident is not
     // authorized by that team grant, even though occurrences.view is present.
     await conn.execute("UPDATE users SET operational_role='supervisor' WHERE id=?", [unrelatedUserId]);
-    const [role] = await conn.execute<ResultSetHeader>("INSERT INTO access_roles (code, name, default_scope) VALUES (?, 'Disposable storage scope', 'equipe')", ["storage_scope_" + randomUUID().replaceAll("-", "")]);
+    const [role] = await conn.execute<ResultSetHeader>("INSERT INTO access_roles (code, name, role_scope) VALUES (?, 'Disposable storage scope', 'equipe')", ["storage_scope_" + randomUUID().replaceAll("-", "")]);
     scopedRoleId = role.insertId;
     await conn.execute("INSERT IGNORE INTO access_permissions (code, resource, action) VALUES ('occurrences.view', 'occurrences', 'view')");
     await conn.execute("INSERT INTO role_permissions (role_id, permission_id) SELECT ?, id FROM access_permissions WHERE code='occurrences.view'", [scopedRoleId]);
@@ -403,7 +403,7 @@ async function main() {
       assert.equal((await scopedDownload()).status, 403);
       assert.equal(readPresignRequests, beforeUnassigned);
       // A genuine organization-wide grant still permits this read.
-      await conn.execute("UPDATE access_roles SET default_scope='organizacao' WHERE id=?", [scopedRoleId]);
+      await conn.execute("UPDATE access_roles SET role_scope='organizacao' WHERE id=?", [scopedRoleId]);
       await conn.execute("UPDATE user_role_assignments SET team_id=NULL WHERE user_id=? AND role_id=?", [unrelatedUserId, scopedRoleId]);
       const whole = await scopedDownload();
       assert.equal(whole.status, 200);
