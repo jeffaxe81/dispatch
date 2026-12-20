@@ -29,8 +29,9 @@ export async function storagePut(
   relKey: string,
   data: Buffer | Uint8Array | string,
   contentType = "application/octet-stream",
+  signal?: AbortSignal,
 ): Promise<{ key: string; url: string }> {
-  return putAtKnownKey(appendHashSuffix(normalizeKey(relKey)), data, contentType);
+  return putAtKnownKey(appendHashSuffix(normalizeKey(relKey)), data, contentType, signal);
 }
 
 /**
@@ -64,12 +65,14 @@ async function putAtKnownKey(
   key: string,
   data: Buffer | Uint8Array | string,
   contentType: string,
+  signal?: AbortSignal,
 ): Promise<{ key: string; url: string }> {
   const { forgeUrl, forgeKey } = getForgeConfig();
   const presignUrl = new URL("v1/storage/presign/put", forgeUrl + "/");
   presignUrl.searchParams.set("path", key);
   const presignResp = await fetch(presignUrl, {
     headers: { Authorization: `Bearer ${forgeKey}` },
+    ...(signal ? { signal } : {}),
   });
   if (!presignResp.ok) {
     const message = await presignResp
@@ -91,6 +94,7 @@ async function putAtKnownKey(
     method: "PUT",
     headers: { "Content-Type": contentType },
     body,
+    ...(signal ? { signal } : {}),
   });
   if (!uploadResp.ok) {
     throw new Error(`Storage upload failed (${uploadResp.status})`);

@@ -1171,15 +1171,20 @@ export async function getOwnProfilePhoto(userId: number) {
   return { contentType: profile.contentType, updatedAt: profile.updatedAt, url: (await storageGet(profile.storageKey)).url };
 }
 
-export async function uploadUserProfilePhoto(input: { userId: number; actorUserId: number; fileName: string; contentType: string; dataBase64: string }) {
+export async function uploadUserProfilePhoto(input: { userId: number; actorUserId: number; fileName: string; contentType: string; dataBase64: string }, authorization: GlobalUserAdministrationAuthorization) {
   const { bytes, extension } = decodeProfilePhotoBase64(input);
   const db = await requireDb();
   const safeName = evidenceFilename(input.fileName, extension).replace(/^evidencia\./, "perfil.");
-  const stored = await storagePut(`profile-photos/${input.userId}/${Date.now()}-${safeName}`, bytes, input.contentType);
   return db.transaction(async tx => {
-    const user = (await tx.select({ id: users.id }).from(users).where(eq(users.id, input.userId)).limit(1))[0];
-    if (!user) throw new Error("Usuário não encontrado.");
-    const before = (await tx.select({ storageKey: userProfiles.avatarStorageKey, contentType: userProfiles.avatarContentType, updatedAt: userProfiles.avatarUpdatedAt }).from(userProfiles).where(eq(userProfiles.userId, input.userId)).limit(1))[0];
+    // Authorize and lock both users BEFORE any external write. Bounded storage
+    // I/O keeps logout and privilege changes from being blocked indefinitely.
+    const check = await lockGlobalUserAdministration(tx, input.actorUserId, authorization, ["users.edit"], input.userId);
+    const user = (await tx.select({ id: users.id }).from(users).where(eq(users.id, input.userId)).limit(1).for("update"))[0];
+    if (!user) throw new TRPCError({ code: "NOT_FOUND", message: "Usuário não encontrado." });
+    const before = (await tx.select({ storageKey: userProfiles.avatarStorageKey, contentType: userProfiles.avatarContentType, updatedAt: userProfiles.avatarUpdatedAt }).from(userProfiles).where(eq(userProfiles.userId, input.userId)).limit(1).for("update"))[0];
+    await check();
+    const stored = await storagePut(`profile-photos/${input.userId}/${Date.now()}-${safeName}`, bytes, input.contentType, AbortSignal.timeout(15_000));
+    await check();
     const photoPatch = { userId: input.userId, avatarStorageKey: stored.key, avatarContentType: input.contentType, avatarUpdatedAt: new Date() };
     await tx.insert(userProfiles).values(photoPatch).onDuplicateKeyUpdate({ set: photoPatch });
     await tx.insert(auditLogs).values({
@@ -2499,7 +2504,7 @@ export function requiresTeamForOperationalRole(role: OperationalRole) {
 /** system.configure may be granted at organization scope. Require a
  * current organization-wide grant for hierarchy writes, and a global grant
  * for creating a new organization, rather than widening a unit/team grant. */
-async function lockOrganizationConfiguration(tx: MutationTx, actorUserId: number, authorization: GlobalUserAdministrationAuthorization) {
+async function lockConfigurationPermission(tx: MutationTx, actorUserId: number, authorization: GlobalUserAdministrationAuthorization, permission = "system.configure") {
   const [actor] = await tx.select({
     id: users.id, active: users.active, openId: users.openId, role: users.role,
     operationalRole: users.operationalRole, teamId: users.teamId,
@@ -2515,7 +2520,7 @@ async function lockOrganizationConfiguration(tx: MutationTx, actorUserId: number
   });
   const liveActor = assertIncidentWriteActor(actor, expectedActor);
   const { getLockedMutationPermission } = await import("./accessControl");
-  const scope = await getLockedMutationPermission(tx, liveActor, "system.configure");
+  const scope = await getLockedMutationPermission(tx, liveActor, permission);
   return (organizationId?: number) => assertMutationTarget(tx, scope, undefined, organizationId, session);
 }
 
@@ -2524,7 +2529,7 @@ export async function createOrganization(input: { code: string; name: string; ac
   return db.transaction(async tx => {
     const check = input.initializeOnly
       ? await lockGlobalUserAdministration(tx, input.actorUserId, authorization, [])
-      : await lockOrganizationConfiguration(tx, input.actorUserId, authorization);
+      : await lockConfigurationPermission(tx, input.actorUserId, authorization);
     await check();
     if (input.initializeOnly) {
       // The bootstrap emptiness check belongs to the insertion transaction.
@@ -2554,7 +2559,7 @@ async function lockOrganizationHierarchy(tx: MutationTx, organizationId: number)
 export async function createOrganizationalUnit(input: { organizationId: number; parentId?: number | null; type: typeof organizationalUnits.$inferInsert.type; code: string; name: string; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const check = await lockOrganizationConfiguration(tx, input.actorUserId, authorization);
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization);
     const units = await lockOrganizationHierarchy(tx, input.organizationId);
     await check(input.organizationId);
     const parentIssue = getOrganizationalUnitParentIssue({ unitId: 0, organizationId: input.organizationId, parentId: input.parentId, units });
@@ -2588,7 +2593,7 @@ export function getOrganizationalUnitParentIssue(input: { unitId: number; organi
 export async function updateOrganization(input: { organizationId: number; code: string; name: string; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const check = await lockOrganizationConfiguration(tx, input.actorUserId, authorization);
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization);
     const before = (await tx.select().from(organizations).where(eq(organizations.id, input.organizationId)).limit(1).for("update"))[0];
     if (!before) throw new Error("Organização não encontrada.");
     await check(input.organizationId);
@@ -2604,7 +2609,7 @@ export async function updateOrganization(input: { organizationId: number; code: 
 export async function updateOrganizationalUnit(input: { unitId: number; parentId?: number | null; type: typeof organizationalUnits.$inferInsert.type; code: string; name: string; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const check = await lockOrganizationConfiguration(tx, input.actorUserId, authorization);
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization);
     // A nonlocking lookup only identifies the organization lock; all actual
     // hierarchy decisions use the current rows read after that lock.
     const [hint] = await tx.select({ organizationId: organizationalUnits.organizationId }).from(organizationalUnits)
@@ -3620,12 +3625,14 @@ export async function listSimulatedIntegrationConnections() {
   return db.select().from(integrationConnections).where(eq(integrationConnections.simulationOnly, true)).orderBy(desc(integrationConnections.updatedAt));
 }
 
-export async function createSimulatedIntegrationConnection(input: { code: string; name: string; description?: string | null; connectionType: string; baseUrl?: string | null; actorUserId: number }) {
+export async function createSimulatedIntegrationConnection(input: { code: string; name: string; description?: string | null; connectionType: string; baseUrl?: string | null; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   const code = normalizeIntegrationCode(input.code);
   if (code.length < 3) throw new Error("O código da conexão deve ter ao menos 3 caracteres válidos.");
   const baseUrl = validateSimulatedEndpoint(input.baseUrl);
   return db.transaction(async tx => {
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "integrations.manage");
+    await check();
     const [created] = await tx.insert(integrationConnections).values({ code, name: input.name.trim(), description: input.description?.trim() || null, connectionType: input.connectionType.trim(), environment: "simulacao", baseUrl, active: false, simulationOnly: true, configuration: { mode: "SIMULAÇÃO / MOCK", delivery: "desativada", ssrfValidation: true }, createdByUserId: input.actorUserId, updatedByUserId: input.actorUserId }).$returningId();
     await tx.insert(auditLogs).values(integrationAudit({ resourceType: "integration_connection", resourceId: created.id, actorUserId: input.actorUserId, action: "create_simulation", beforeData: null, afterData: { code, name: input.name.trim(), connectionType: input.connectionType.trim(), baseUrl, active: false, simulationOnly: true } }));
     return { id: created.id };
@@ -3644,11 +3651,14 @@ export function getAlrtHomologationConnectionDefaults() {
   } as const;
 }
 
-export async function activateAlrtHomologationConnection(input: { actorUserId: number }) {
+export async function activateAlrtHomologationConnection(input: { actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   const defaults = getAlrtHomologationConnectionDefaults();
   return db.transaction(async tx => {
-    const before = (await tx.select().from(integrationConnections).where(eq(integrationConnections.code, defaults.code)).limit(1))[0];
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "integrations.manage");
+    await check();
+    const before = (await tx.select().from(integrationConnections).where(eq(integrationConnections.code, defaults.code)).limit(1).for("update"))[0];
+    await check();
     if (before && !before.simulationOnly) throw new Error("A conexão ALRT existente não é de homologação simulada e não pode ser alterada por esta ação.");
     let connectionId: number;
     if (before) {
@@ -3696,23 +3706,29 @@ export async function isAlrtIngressAdministrativelyApproved() {
   return readiness?.approvedByAdministrator === true && readiness.activationAllowed === false;
 }
 
-export async function updateSimulatedIntegrationConnection(input: { connectionId: number; code: string; name: string; description?: string | null; connectionType: string; baseUrl?: string | null; actorUserId: number }) {
+export async function updateSimulatedIntegrationConnection(input: { connectionId: number; code: string; name: string; description?: string | null; connectionType: string; baseUrl?: string | null; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   const code = normalizeIntegrationCode(input.code);
   if (code.length < 3) throw new Error("O código da conexão deve ter ao menos 3 caracteres válidos.");
   const baseUrl = validateSimulatedEndpoint(input.baseUrl);
   return db.transaction(async tx => {
-    const before = (await tx.select().from(integrationConnections).where(eq(integrationConnections.id, input.connectionId)).limit(1))[0];
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "integrations.manage");
+    await check();
+    const before = (await tx.select().from(integrationConnections).where(eq(integrationConnections.id, input.connectionId)).limit(1).for("update"))[0];
+    await check();
     if (!before?.simulationOnly) throw new Error("Conexão simulada não encontrada.");
     await tx.update(integrationConnections).set({ code, name: input.name.trim(), description: input.description?.trim() || null, connectionType: input.connectionType.trim(), baseUrl, active: false, updatedByUserId: input.actorUserId }).where(eq(integrationConnections.id, input.connectionId));
     await tx.insert(auditLogs).values(integrationAudit({ resourceType: "integration_connection", resourceId: input.connectionId, actorUserId: input.actorUserId, action: "update_simulation", beforeData: { code: before.code, name: before.name, baseUrl: before.baseUrl, active: before.active }, afterData: { code, name: input.name.trim(), baseUrl, active: false, simulationOnly: true } }));
   });
 }
 
-export async function deleteSimulatedIntegrationConnection(input: { connectionId: number; actorUserId: number }) {
+export async function deleteSimulatedIntegrationConnection(input: { connectionId: number; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const before = (await tx.select().from(integrationConnections).where(eq(integrationConnections.id, input.connectionId)).limit(1))[0];
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "integrations.manage");
+    await check();
+    const before = (await tx.select().from(integrationConnections).where(eq(integrationConnections.id, input.connectionId)).limit(1).for("update"))[0];
+    await check();
     if (!before?.simulationOnly) throw new Error("Conexão simulada não encontrada.");
     await tx.delete(integrationConnections).where(eq(integrationConnections.id, input.connectionId));
     await tx.insert(auditLogs).values(integrationAudit({ resourceType: "integration_connection", resourceId: input.connectionId, actorUserId: input.actorUserId, action: "delete_simulation", beforeData: { code: before.code, name: before.name, baseUrl: before.baseUrl, simulationOnly: true }, afterData: null }));
@@ -3724,21 +3740,26 @@ export async function listSimulatedIntegrationWebhooks() {
   return db.select({ webhook: integrationWebhooks, workflowName: workflows.name }).from(integrationWebhooks).leftJoin(workflows, eq(workflows.id, integrationWebhooks.workflowId)).where(eq(integrationWebhooks.simulationOnly, true)).orderBy(desc(integrationWebhooks.updatedAt));
 }
 
-export async function createSimulatedIntegrationWebhook(input: { name: string; method: string; path: string; workflowId?: number | null; allowedIps?: string[] | null; actorUserId: number }) {
+export async function createSimulatedIntegrationWebhook(input: { name: string; method: string; path: string; workflowId?: number | null; allowedIps?: string[] | null; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   const path = input.path.trim();
   if (!/^\/[a-z0-9/_-]*$/i.test(path)) throw new Error("O caminho do webhook deve começar com / e conter somente letras, números, _ ou -.");
   return db.transaction(async tx => {
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "webhook.manage");
+    await check();
     const [created] = await tx.insert(integrationWebhooks).values({ name: input.name.trim(), method: input.method.toUpperCase(), path, workflowId: input.workflowId ?? null, allowedIps: input.allowedIps?.filter(Boolean) ?? null, active: false, simulationOnly: true, timeoutMs: 15000, createdByUserId: input.actorUserId, updatedByUserId: input.actorUserId }).$returningId();
     await tx.insert(auditLogs).values(integrationAudit({ resourceType: "integration_webhook", resourceId: created.id, actorUserId: input.actorUserId, action: "create_simulation", beforeData: null, afterData: { name: input.name.trim(), method: input.method.toUpperCase(), path, workflowId: input.workflowId ?? null, active: false, simulationOnly: true } }));
     return { id: created.id };
   });
 }
 
-export async function deleteSimulatedIntegrationWebhook(input: { webhookId: number; actorUserId: number }) {
+export async function deleteSimulatedIntegrationWebhook(input: { webhookId: number; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const before = (await tx.select().from(integrationWebhooks).where(eq(integrationWebhooks.id, input.webhookId)).limit(1))[0];
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "webhook.manage");
+    await check();
+    const before = (await tx.select().from(integrationWebhooks).where(eq(integrationWebhooks.id, input.webhookId)).limit(1).for("update"))[0];
+    await check();
     if (!before?.simulationOnly) throw new Error("Webhook simulado não encontrado.");
     await tx.delete(integrationWebhooks).where(eq(integrationWebhooks.id, input.webhookId));
     await tx.insert(auditLogs).values(integrationAudit({ resourceType: "integration_webhook", resourceId: input.webhookId, actorUserId: input.actorUserId, action: "delete_simulation", beforeData: { name: before.name, path: before.path, method: before.method, simulationOnly: true }, afterData: null }));
@@ -3750,19 +3771,24 @@ export async function listSimulatedIntegrationCredentials() {
   return db.select({ id: integrationCredentials.id, name: integrationCredentials.name, credentialType: integrationCredentials.credentialType, environment: integrationCredentials.environment, description: integrationCredentials.description, maskedSummary: integrationCredentials.maskedSummary, keyVersion: integrationCredentials.keyVersion, expiresAt: integrationCredentials.expiresAt, active: integrationCredentials.active, simulationOnly: integrationCredentials.simulationOnly, createdAt: integrationCredentials.createdAt, updatedAt: integrationCredentials.updatedAt }).from(integrationCredentials).where(eq(integrationCredentials.simulationOnly, true)).orderBy(desc(integrationCredentials.updatedAt));
 }
 
-export async function createSimulatedIntegrationCredential(input: { name: string; credentialType: string; description?: string | null; actorUserId: number }) {
+export async function createSimulatedIntegrationCredential(input: { name: string; credentialType: string; description?: string | null; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "credentials.manage");
+    await check();
     const [created] = await tx.insert(integrationCredentials).values({ name: input.name.trim(), credentialType: input.credentialType.trim(), environment: "simulacao", description: input.description?.trim() || null, maskedSummary: "SIMULAÇÃO / MOCK — nenhum segredo fornecido", encryptedPayload: null, keyVersion: "placeholder-v1", active: false, simulationOnly: true, createdByUserId: input.actorUserId, updatedByUserId: input.actorUserId }).$returningId();
     await tx.insert(auditLogs).values(integrationAudit({ resourceType: "integration_credential", resourceId: created.id, actorUserId: input.actorUserId, action: "create_placeholder", beforeData: null, afterData: { name: input.name.trim(), credentialType: input.credentialType.trim(), maskedSummary: "SIMULAÇÃO / MOCK", encryptedPayloadStored: false, simulationOnly: true } }));
     return { id: created.id };
   });
 }
 
-export async function deleteSimulatedIntegrationCredential(input: { credentialId: number; actorUserId: number }) {
+export async function deleteSimulatedIntegrationCredential(input: { credentialId: number; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const before = (await tx.select().from(integrationCredentials).where(eq(integrationCredentials.id, input.credentialId)).limit(1))[0];
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "credentials.manage");
+    await check();
+    const before = (await tx.select().from(integrationCredentials).where(eq(integrationCredentials.id, input.credentialId)).limit(1).for("update"))[0];
+    await check();
     if (!before?.simulationOnly) throw new Error("Credencial simulada não encontrada.");
     await tx.delete(integrationCredentials).where(eq(integrationCredentials.id, input.credentialId));
     await tx.insert(auditLogs).values(integrationAudit({ resourceType: "integration_credential", resourceId: input.credentialId, actorUserId: input.actorUserId, action: "delete_placeholder", beforeData: { name: before.name, credentialType: before.credentialType, maskedSummary: before.maskedSummary, encryptedPayloadStored: Boolean(before.encryptedPayload) }, afterData: null }));
@@ -3791,10 +3817,12 @@ export async function getImportedOpenapiSpec(specId: number) {
   return { ...spec, operations };
 }
 
-export async function importSimulatedOpenapiSpec(input: { document: string; format: "auto" | "json" | "yaml"; actorUserId: number }) {
+export async function importSimulatedOpenapiSpec(input: { document: string; format: "auto" | "json" | "yaml"; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const parsed = parseOpenapiDocument(input.document, input.format);
   const db = await requireDb();
   return db.transaction(async tx => {
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "apidocs.test");
+    await check();
     const [created] = await tx.insert(integrationOpenapiSpecs).values({ name: parsed.name, apiVersion: parsed.apiVersion, openapiVersion: parsed.openapiVersion, description: parsed.description, sourceType: "importado", importFormat: parsed.importFormat, document: parsed.document, operationCount: parsed.operations.length, simulationOnly: true, createdByUserId: input.actorUserId }).$returningId();
     await tx.insert(integrationOpenapiOperations).values(parsed.operations.map(operation => ({ specId: created.id, operationKey: operation.operationKey, method: operation.method, path: operation.path, summary: operation.summary, description: operation.description, tags: operation.tags, parameters: operation.parameters, requestBody: operation.requestBody, responses: operation.responses, security: operation.security, simulationOnly: true })));
     await tx.insert(auditLogs).values(integrationAudit({ resourceType: "openapi_spec", resourceId: created.id, actorUserId: input.actorUserId, action: "import_simulation", beforeData: null, afterData: { name: parsed.name, apiVersion: parsed.apiVersion, openapiVersion: parsed.openapiVersion, importFormat: parsed.importFormat, operationCount: parsed.operations.length, simulationOnly: true, externalRequests: 0 } }));
@@ -3802,13 +3830,18 @@ export async function importSimulatedOpenapiSpec(input: { document: string; form
   });
 }
 
-export async function generateSimulatedConnectorFromOpenapiOperation(input: { operationId: number; actorUserId: number }) {
+export async function generateSimulatedConnectorFromOpenapiOperation(input: { operationId: number; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const operation = (await tx.select().from(integrationOpenapiOperations).where(eq(integrationOpenapiOperations.id, input.operationId)).limit(1))[0];
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "apidocs.test");
+    const checkAdditional = await lockConfigurationPermission(tx, input.actorUserId, authorization, "integrations.manage");
+    await check(); await checkAdditional();
+    const operation = (await tx.select().from(integrationOpenapiOperations).where(eq(integrationOpenapiOperations.id, input.operationId)).limit(1).for("update"))[0];
+    await check(); await checkAdditional();
     if (!operation?.simulationOnly) throw new Error("Operação OpenAPI simulada não encontrada.");
     if (operation.generatedConnectionId) return { connectionId: operation.generatedConnectionId, created: false };
-    const spec = (await tx.select().from(integrationOpenapiSpecs).where(eq(integrationOpenapiSpecs.id, operation.specId)).limit(1))[0];
+    const spec = (await tx.select().from(integrationOpenapiSpecs).where(eq(integrationOpenapiSpecs.id, operation.specId)).limit(1).for("share"))[0];
+    await check(); await checkAdditional();
     if (!spec?.simulationOnly) throw new Error("Especificação OpenAPI simulada não encontrada.");
     const code = normalizeIntegrationCode(`openapi-${operation.specId}-${operation.operationKey}`).slice(0, 100);
     const [connection] = await tx.insert(integrationConnections).values({ code, name: `${spec.name} — ${operation.summary || operation.operationKey}`.slice(0, 180), description: `Conector gerado da operação ${operation.method} ${operation.path} em SIMULAÇÃO / MOCK.`, connectionType: "openapi_simulado", environment: "simulacao", baseUrl: null, active: false, simulationOnly: true, configuration: { mode: "SIMULAÇÃO / MOCK", delivery: "desativada", source: "openapi_import", specId: spec.id, operationId: operation.id, operationKey: operation.operationKey, method: operation.method, path: operation.path, parameters: operation.parameters, requestBody: operation.requestBody, responses: operation.responses, externalRequests: 0 }, createdByUserId: input.actorUserId, updatedByUserId: input.actorUserId }).$returningId();
@@ -3821,10 +3854,13 @@ export async function generateSimulatedConnectorFromOpenapiOperation(input: { op
   });
 }
 
-export async function simulateOpenapiOperationTest(input: { operationId: number; actorUserId: number }) {
+export async function simulateOpenapiOperationTest(input: { operationId: number; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const operation = (await tx.select().from(integrationOpenapiOperations).where(eq(integrationOpenapiOperations.id, input.operationId)).limit(1))[0];
+    const check = await lockConfigurationPermission(tx, input.actorUserId, authorization, "apidocs.test");
+    await check();
+    const operation = (await tx.select().from(integrationOpenapiOperations).where(eq(integrationOpenapiOperations.id, input.operationId)).limit(1).for("update"))[0];
+    await check();
     if (!operation?.simulationOnly) throw new Error("Operação OpenAPI simulada não encontrada.");
     const response = { mode: "SIMULAÇÃO / MOCK", delivered: false, externalRequests: 0, message: "Teste de contrato concluído sem enviar requisição externa." };
     await tx.insert(integrationLogs).values({ level: "info", source: "openapi.docs.simulacao", message: `Teste simulado de contrato ${operation.method} ${operation.path} concluído sem chamada externa.`, endpoint: `${operation.method} ${operation.path}`, requestData: { operationId: operation.id, simulationOnly: true, externalRequests: 0 }, responseData: response, httpStatus: 202, durationMs: 0, retryAttempt: 0 });

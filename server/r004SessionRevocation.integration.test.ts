@@ -12,7 +12,7 @@ import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { and, eq } from "drizzle-orm";
-import { accessPermissions, accessRoles, auditLogs, generalSettings, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
+import { accessPermissions, accessRoles, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
@@ -21,7 +21,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant } from "./tenantOperational";
-import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
+import { uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -1730,6 +1730,115 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     }
     return { organization, otherOrganization, team, role, permission, actors };
   }
+
+  it("guards global integration catalog writes against scoped grants and revoked sessions", async () => {
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const adminSnapshot = { role: "admin", operationalRole: "administrador", teamId: null } as const;
+    const scopedSnapshot = { role: "user", operationalRole: "operador", teamId: null } as const;
+    const [admin] = await db.insert(users).values({ openId: "int-admin-" + suffix, passwordHash: syntheticHash, ...adminSnapshot }).$returningId();
+    const [scoped] = await db.insert(users).values({ openId: "int-scoped-" + suffix, passwordHash: syntheticHash, ...scopedSnapshot }).$returningId();
+    const [org] = await db.insert(organizations).values({ code: "int-org-" + suffix, name: "Synthetic integration scope" }).$returningId();
+    const [role] = await db.insert(accessRoles).values({ code: "int-role-" + suffix, name: "Synthetic scoped integration grants", defaultScope: "organizacao" }).$returningId();
+    for (const code of ["integrations.manage", "webhook.manage", "credentials.manage", "apidocs.test", "users.edit"]) {
+      const [existing] = await db.select({ id: accessPermissions.id }).from(accessPermissions).where(eq(accessPermissions.code, code)).limit(1);
+      const permission = existing ?? (await db.insert(accessPermissions).values({ code, resource: code.split(".")[0], action: code.split(".")[1] }).$returningId())[0];
+      await db.insert(rolePermissions).values({ roleId: role.id, permissionId: permission.id });
+    }
+    await db.insert(userRoleAssignments).values({ userId: scoped.id, roleId: role.id, organizationId: org.id, activeUserId: scoped.id });
+    const adminSession = identity(admin.id), scopedSession = identity(scoped.id);
+    await registerLocalAuthSession(adminSession, syntheticHash); await registerLocalAuthSession(scopedSession, syntheticHash);
+    const adminAuth = { session: adminSession, expectedActor: adminSnapshot };
+    const scopedAuth = { session: scopedSession, expectedActor: scopedSnapshot };
+    const command = { code: "int-" + suffix, name: "Synthetic connection", connectionType: "http", baseUrl: "https://example.invalid" };
+    const webhook = { name: "Synthetic webhook", method: "POST", path: "/ci-" + suffix };
+    const credential = { name: "Synthetic credential", credentialType: "placeholder" };
+    const document = JSON.stringify({ openapi: "3.0.3", info: { title: "Synthetic integration API", version: "1.0" }, paths: { "/ping": { get: { operationId: "ping", responses: { "200": { description: "OK" } } } } } });
+    const connection = await createSimulatedIntegrationConnection({ ...command, actorUserId: admin.id }, adminAuth);
+    const hook = await createSimulatedIntegrationWebhook({ ...webhook, actorUserId: admin.id }, adminAuth);
+    const cred = await createSimulatedIntegrationCredential({ ...credential, actorUserId: admin.id }, adminAuth);
+    const spec = await importSimulatedOpenapiSpec({ document, format: "json", actorUserId: admin.id }, adminAuth);
+    const [operation] = await db.select().from(integrationOpenapiOperations).where(eq(integrationOpenapiOperations.specId, spec.specId));
+    expect(operation).toBeDefined();
+    // Two independent actors/connections contend on the same operation row.
+    const [secondAdmin] = await db.insert(users).values({ openId: "int-admin-2-" + suffix, passwordHash: syntheticHash, ...adminSnapshot }).$returningId();
+    const secondSession = identity(secondAdmin.id); await registerLocalAuthSession(secondSession, syntheticHash);
+    const clients: Connection[] = [];
+    let gate: ReturnType<typeof pauseAtUserLock> | undefined;
+    let first: Promise<PromiseSettledResult<unknown>[]> | undefined, second: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    const operationLock = (query: string) => query.toLowerCase().includes("from `integration_openapi_operations`") && query.toLowerCase().includes("for update");
+    try {
+      for (let i = 0; i < 2; i++) {
+        const client = await createConnection(settings()); clients.push(client);
+        await client.query("SET SESSION innodb_lock_wait_timeout = 12");
+      }
+      const [rows] = await clients[1].query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      gate = pauseAtUserLock(clients[0], operationLock);
+      setDbForTesting(gate.database);
+      first = Promise.allSettled([generateSimulatedConnectorFromOpenapiOperation({ operationId: operation.id, actorUserId: admin.id }, adminAuth)]);
+      await deadline(gate.locked.promise, "OpenAPI connector operation lock");
+      setDbForTesting(drizzle({ client: clients[1] }));
+      second = Promise.allSettled([generateSimulatedConnectorFromOpenapiOperation({ operationId: operation.id, actorUserId: secondAdmin.id }, { session: secondSession, expectedActor: adminSnapshot })]);
+      await observeWaitingUserLock(Number(rows[0].id), operationLock);
+      gate.release.resolve();
+      const [firstResult] = await first, [secondResult] = await second;
+      expect(firstResult.status).toBe("fulfilled");
+      expect(secondResult.status).toBe("fulfilled");
+      if (firstResult.status === "fulfilled" && secondResult.status === "fulfilled") {
+        expect(firstResult.value).toMatchObject({ created: true });
+        expect(secondResult.value).toEqual({ connectionId: (firstResult.value as { connectionId: number }).connectionId, created: false });
+      }
+    } finally {
+      gate?.release.resolve(); await first; await second; setDbForTesting(db);
+      for (const client of clients) await client.end();
+    }
+    const [generatedOperation] = await db.select().from(integrationOpenapiOperations).where(eq(integrationOpenapiOperations.id, operation.id));
+    expect(generatedOperation.generatedConnectionId).not.toBeNull();
+    expect(await generateSimulatedConnectorFromOpenapiOperation({ operationId: operation.id, actorUserId: admin.id }, adminAuth)).toEqual({ connectionId: generatedOperation.generatedConnectionId, created: false });
+    expect(await simulateOpenapiOperationTest({ operationId: operation.id, actorUserId: admin.id }, adminAuth)).toMatchObject({ status: 202, response: { externalRequests: 0 } });
+    const snapshot = async () => ({
+      connections: await db.select().from(integrationConnections).where(eq(integrationConnections.createdByUserId, admin.id)),
+      hooks: await db.select().from(integrationWebhooks).where(eq(integrationWebhooks.createdByUserId, admin.id)),
+      credentials: await db.select().from(integrationCredentials).where(eq(integrationCredentials.createdByUserId, admin.id)),
+      specs: await db.select().from(integrationOpenapiSpecs).where(eq(integrationOpenapiSpecs.createdByUserId, admin.id)),
+      operation: await db.select().from(integrationOpenapiOperations).where(eq(integrationOpenapiOperations.id, operation.id)),
+      audits: await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, admin.id)),
+      scopedAudits: await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, scoped.id)),
+    });
+    const before = await snapshot();
+    const denied = async (actorUserId: number, auth: typeof adminAuth | typeof scopedAuth, code: string) => {
+      const requests = [
+        () => createSimulatedIntegrationConnection({ ...command, code: "denied-" + suffix, actorUserId }, auth),
+        () => updateSimulatedIntegrationConnection({ ...command, connectionId: connection.id, name: "Denied", actorUserId }, auth),
+        () => deleteSimulatedIntegrationConnection({ connectionId: connection.id, actorUserId }, auth),
+        () => activateAlrtHomologationConnection({ actorUserId }, auth),
+        () => createSimulatedIntegrationWebhook({ ...webhook, path: "/denied-" + suffix, actorUserId }, auth),
+        () => deleteSimulatedIntegrationWebhook({ webhookId: hook.id, actorUserId }, auth),
+        () => createSimulatedIntegrationCredential({ ...credential, actorUserId }, auth),
+        () => deleteSimulatedIntegrationCredential({ credentialId: cred.id, actorUserId }, auth),
+        () => importSimulatedOpenapiSpec({ document, format: "json", actorUserId }, auth),
+        () => generateSimulatedConnectorFromOpenapiOperation({ operationId: operation.id, actorUserId }, auth),
+        () => simulateOpenapiOperationTest({ operationId: operation.id, actorUserId }, auth),
+      ];
+      for (const request of requests) await expect(request()).rejects.toMatchObject({ code });
+    };
+    await denied(scoped.id, scopedAuth, "FORBIDDEN");
+    const photo = { userId: admin.id, actorUserId: scoped.id, fileName: "synthetic.png", contentType: "image/png", dataBase64: Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]).toString("base64") };
+    // No storage credentials or external upload: denied at the DB boundary.
+    await expect(uploadUserProfilePhoto(photo, scopedAuth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(uploadUserProfilePhoto({ ...photo, actorUserId: admin.id, userId: 2147483647 }, adminAuth)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await db.update(localAuthSessions).set({ revokedAt: new Date() }).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(adminSession.jti)));
+    await denied(admin.id, adminAuth, "UNAUTHORIZED");
+    await expect(uploadUserProfilePhoto({ ...photo, actorUserId: admin.id }, adminAuth)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(await snapshot()).toEqual(before);
+    expect(await db.select().from(userProfiles).where(eq(userProfiles.userId, admin.id))).toHaveLength(0);
+    const fresh = identity(admin.id); await registerLocalAuthSession(fresh, syntheticHash);
+    const freshAuth = { ...adminAuth, session: fresh };
+    await updateSimulatedIntegrationConnection({ ...command, connectionId: connection.id, name: "Allowed rename", actorUserId: admin.id }, freshAuth);
+    await deleteSimulatedIntegrationWebhook({ webhookId: hook.id, actorUserId: admin.id }, freshAuth);
+    await deleteSimulatedIntegrationCredential({ credentialId: cred.id, actorUserId: admin.id }, freshAuth);
+    await deleteSimulatedIntegrationConnection({ connectionId: connection.id, actorUserId: admin.id }, freshAuth);
+    expect(await db.select().from(integrationConnections).where(eq(integrationConnections.id, connection.id))).toHaveLength(0);
+  }, 35000);
 
   it("enforces organization configuration scope, valid hierarchy and global settings authorization", async () => {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 12);

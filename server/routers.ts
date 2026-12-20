@@ -361,11 +361,11 @@ export const appRouter = router({
       }),
       create: operationalProcedure.input(z.object({ code: z.string().trim().min(3).max(100), name: z.string().trim().min(3).max(180), description: z.string().trim().max(5000).nullable().optional(), connectionType: z.string().trim().min(2).max(80), baseUrl: z.string().trim().max(2048).nullable().optional() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "integrations.manage");
-        return createSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id });
+        return createSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       activateAlrtHomologation: operationalProcedure.mutation(async ({ ctx }) => {
         await assertPermission(ctx.user, "integrations.manage");
-        return activateAlrtHomologationConnection({ actorUserId: ctx.user.id });
+        return activateAlrtHomologationConnection({ actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       approveAlrtProductionReadiness: operationalProcedure.mutation(async ({ ctx }) => {
         await assertIntegrationApprovalAdministrator(ctx.user);
@@ -373,12 +373,12 @@ export const appRouter = router({
       }),
       update: operationalProcedure.input(z.object({ connectionId: z.number().int().positive(), code: z.string().trim().min(3).max(100), name: z.string().trim().min(3).max(180), description: z.string().trim().max(5000).nullable().optional(), connectionType: z.string().trim().min(2).max(80), baseUrl: z.string().trim().max(2048).nullable().optional() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "integrations.manage");
-        await updateSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id });
+        await updateSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
       delete: operationalProcedure.input(z.object({ connectionId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "integrations.manage");
-        await deleteSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id });
+        await deleteSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     }),
@@ -389,11 +389,11 @@ export const appRouter = router({
       }),
       create: operationalProcedure.input(z.object({ name: z.string().trim().min(3).max(180), method: z.enum(["POST", "PUT", "PATCH"]).default("POST"), path: z.string().trim().min(2).max(255), workflowId: z.number().int().positive().nullable().optional(), allowedIps: z.array(z.string().trim().min(3).max(64)).max(30).nullable().optional() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "webhook.manage");
-        return createSimulatedIntegrationWebhook({ ...input, actorUserId: ctx.user.id });
+        return createSimulatedIntegrationWebhook({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       delete: operationalProcedure.input(z.object({ webhookId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "webhook.manage");
-        await deleteSimulatedIntegrationWebhook({ ...input, actorUserId: ctx.user.id });
+        await deleteSimulatedIntegrationWebhook({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     }),
@@ -404,11 +404,11 @@ export const appRouter = router({
       }),
       create: operationalProcedure.input(z.object({ name: z.string().trim().min(3).max(180), credentialType: z.string().trim().min(2).max(80), description: z.string().trim().max(5000).nullable().optional() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "credentials.manage");
-        return createSimulatedIntegrationCredential({ ...input, actorUserId: ctx.user.id });
+        return createSimulatedIntegrationCredential({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       delete: operationalProcedure.input(z.object({ credentialId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "credentials.manage");
-        await deleteSimulatedIntegrationCredential({ ...input, actorUserId: ctx.user.id });
+        await deleteSimulatedIntegrationCredential({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     }),
@@ -431,16 +431,16 @@ export const appRouter = router({
       }),
       import: operationalProcedure.input(z.object({ document: z.string().min(1).max(1_000_000), format: z.enum(["auto", "json", "yaml"]).default("auto") })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "apidocs.test");
-        return importSimulatedOpenapiSpec({ ...input, actorUserId: ctx.user.id });
+        return importSimulatedOpenapiSpec({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       generateConnector: operationalProcedure.input(z.object({ operationId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "apidocs.test");
         await assertPermission(ctx.user, "integrations.manage");
-        return generateSimulatedConnectorFromOpenapiOperation({ ...input, actorUserId: ctx.user.id });
+        return generateSimulatedConnectorFromOpenapiOperation({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       testSimulation: operationalProcedure.input(z.object({ operationId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "apidocs.test");
-        return simulateOpenapiOperationTest({ ...input, actorUserId: ctx.user.id });
+        return simulateOpenapiOperationTest({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     }),
   }),
@@ -866,7 +866,7 @@ export const appRouter = router({
       .input(z.object({ userId: z.number().int().positive(), fileName: z.string().trim().min(1).max(255), contentType: z.enum(["image/jpeg", "image/png", "image/webp"]), dataBase64: z.string().max(3_000_000) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "users.edit");
-        return uploadUserProfilePhoto({ ...input, actorUserId: ctx.user.id });
+        return uploadUserProfilePhoto({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
   }),
   gis: router({
