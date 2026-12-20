@@ -698,7 +698,7 @@ export const appRouter = router({
       .input(z.object({ prefix: z.string().trim().min(2).max(32), licensePlate: z.string().trim().min(5).max(16), model: z.string().trim().max(120).optional(), type: z.string().trim().min(2).max(80), teamId: z.number().int().positive().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "vehicles.manage");
-        return createVehicle({ ...input, actorUserId: ctx.user.id });
+        return createVehicle({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateStatus: operationalProcedure
       .input(z.object({ vehicleId: z.number().int().positive(), status: z.enum(["operacional", "manutencao", "indisponivel"]) }))
@@ -757,7 +757,7 @@ export const appRouter = router({
       .mutation(async ({ ctx, input }) => {
         await assertSuperAdministrator(ctx.user);
         await assertPermission(ctx.user, "roles.create");
-        return createAccessPermission({ ...input, actorUserId: ctx.user.id });
+        return createAccessPermission({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     scopes: operationalProcedure.query(async ({ ctx }) => {
       await assertPermission(ctx.user, "roles.view");
@@ -813,7 +813,7 @@ export const appRouter = router({
       .mutation(async ({ ctx, input }) => {
         await assertSuperAdministrator(ctx.user);
         await assertPermission(ctx.user, "roles.create");
-        return createAccessRole({ ...input, actorUserId: ctx.user.id });
+        return createAccessRole({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateRole: operationalProcedure
       .input(z.object({ roleId: z.number().int().positive(), name: z.string().trim().min(3).max(160).optional(), description: z.string().trim().max(1000).nullable().optional(), defaultScope: accessScopeEnum.optional(), permissionIds: z.array(z.number().int().positive()).max(100).optional(), active: z.boolean().optional() }))

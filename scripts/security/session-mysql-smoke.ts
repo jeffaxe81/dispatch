@@ -46,6 +46,7 @@ async function main(): Promise<void> {
   let stoppedServiceId: string | undefined;
   let userId: number | null = null;
   let unrelatedUserId: number | null = null;
+  let catalogAdminId: number | null = null;
   let incidentId: number | null = null;
   let teamId: number | null = null;
   let lockConnection: Connection | undefined;
@@ -173,13 +174,26 @@ async function main(): Promise<void> {
     const reauthenticated = await loginWithLocalCredentials({ username, password: newPassword });
     assert.equal(reauthenticated.id, userId);
 
+    // Create the role through a distinct authenticated synthetic administrator.
+    // The field user's assignment/revocation behavior remains unchanged.
+    const adminUsername = "auth_catalog_" + randomUUID().slice(0, 12);
+    const [catalogAdmin] = await independent.execute<ResultSetHeader>(
+      "INSERT INTO users (openId, username, password_hash, loginMethod, role, operational_role) VALUES (?, ?, ?, ?, 'admin', 'administrador')",
+      ["local:" + adminUsername, adminUsername, newHash, "local_password"],
+    );
+    catalogAdminId = catalogAdmin.insertId;
+    const catalogToken = await createLocalSessionToken(catalogAdminId, newHash);
+    const catalogSession = await verifyLocalSessionToken(catalogToken);
+    assert.ok(catalogSession);
     // Assigning a new profile must invalidate ALL prior sessions atomically.
     const role = await createAccessRole({
       code: "session_ci_" + randomUUID().slice(0, 12),
       name: "Ephemeral auth test role",
       defaultScope: "global",
       permissionIds: [],
-      actorUserId: userId,
+      actorUserId: catalogAdminId,
+      expectedActor: { role: "admin", operationalRole: "administrador", teamId: null },
+      session: catalogSession,
     });
     const beforeAssign = await createLocalSessionToken(userId, newHash);
     const assigned = await assignUserRole({
@@ -446,6 +460,8 @@ async function main(): Promise<void> {
       await independent.execute("DELETE FROM incidents WHERE id = ?", [incidentId]).catch(() => {});
     if (teamId !== null)
       await independent.execute("DELETE FROM teams WHERE id = ?", [teamId]).catch(() => {});
+    if (catalogAdminId !== null)
+      await independent.execute("DELETE FROM users WHERE id = ?", [catalogAdminId]).catch(() => {});
     if (unrelatedUserId !== null)
       await independent.execute("DELETE FROM users WHERE id = ?", [unrelatedUserId]).catch(() => {});
     if (userId !== null)

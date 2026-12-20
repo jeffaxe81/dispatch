@@ -21,7 +21,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant } from "./tenantOperational";
-import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
+import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -1597,8 +1597,11 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     let checkInstalled = false;
     let pending: Promise<PromiseSettledResult<unknown>[]> | undefined;
     try {
-      const [actor] = await db.insert(users).values({ openId: "r004-vehicle-" + suffix }).$returningId();
+      const expectedActor = { role: "admin", operationalRole: "administrador", teamId: null } as const;
+      const [actor] = await db.insert(users).values({ openId: "r004-vehicle-" + suffix, passwordHash: syntheticHash, ...expectedActor }).$returningId();
       actorId = actor.id;
+      const session = identity(actor.id);
+      await registerLocalAuthSession(session, syntheticHash);
       const ids = await db.insert(organizations).values([
         { code: "veh-a-" + suffix, name: "Synthetic vehicle A" },
         { code: "veh-b-" + suffix, name: "Synthetic vehicle B" },
@@ -1610,7 +1613,7 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
         code: "veh-team-" + suffix, name: "Synthetic vehicle team", agency: "CI", organizationId: orgA,
       }).$returningId();
       teamId = team.id;
-      const input = { prefix, licensePlate: "V" + suffix, type: "CI", teamId, actorUserId: actor.id };
+      const input = { prefix, licensePlate: "V" + suffix, type: "CI", teamId, actorUserId: actor.id, expectedActor, session };
       const vehicleRows = (value: string) => db.select().from(vehicles).where(eq(vehicles.prefix, value));
       const vehicleAudits = () => db.select().from(auditLogs).where(and(
         eq(auditLogs.resourceType, "vehicle"), eq(auditLogs.action, "create"), eq(auditLogs.actorUserId, actor.id),
@@ -1689,11 +1692,14 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
       await db.delete(vehicles).where(eq(vehicles.prefix, prefix));
       if (teamId !== undefined) await db.delete(teams).where(eq(teams.id, teamId));
       for (const id of orgIds) await db.delete(organizations).where(eq(organizations.id, id));
-      if (actorId !== undefined) await db.delete(users).where(eq(users.id, actorId));
+      if (actorId !== undefined) {
+        await db.delete(localAuthSessions).where(eq(localAuthSessions.userId, actorId));
+        await db.delete(users).where(eq(users.id, actorId));
+      }
     }
   }, 35000);
 
-  async function teamMutationFixture() {
+  async function teamMutationFixture(resource: "teams" | "vehicles" = "teams") {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 16);
     const [organization] = await db.insert(organizations).values({ code: "tw-" + suffix, name: "Synthetic team-write organization" }).$returningId();
     const [otherOrganization] = await db.insert(organizations).values({ code: "tw-other-" + suffix, name: "Synthetic different organization" }).$returningId();
@@ -1703,8 +1709,9 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     const [role] = await db.insert(accessRoles).values({
       code: "tw-role-" + suffix, name: "Synthetic teams manager", defaultScope: "organizacao",
     }).$returningId();
-    const [existing] = await db.select({ id: accessPermissions.id }).from(accessPermissions).where(eq(accessPermissions.code, "teams.manage")).limit(1);
-    const permission = existing ?? (await db.insert(accessPermissions).values({ code: "teams.manage", resource: "teams", action: "manage" }).$returningId())[0];
+    const permissionCode = resource + ".manage";
+    const [existing] = await db.select({ id: accessPermissions.id }).from(accessPermissions).where(eq(accessPermissions.code, permissionCode)).limit(1);
+    const permission = existing ?? (await db.insert(accessPermissions).values({ code: permissionCode, resource, action: "manage" }).$returningId())[0];
     await db.insert(rolePermissions).values({ roleId: role.id, permissionId: permission.id });
     const expectedActor = { role: "user", operationalRole: "operador", teamId: null } as const;
     const actors = [];
@@ -1719,6 +1726,86 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     }
     return { organization, otherOrganization, team, role, permission, actors };
   }
+
+  it("authorizes role and permission catalog creation only for a current super administrator", async () => {
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const expectedActor = { role: "admin", operationalRole: "administrador", teamId: null } as const;
+    const [actor] = await db.insert(users).values({
+      openId: "catalog-admin-" + suffix, passwordHash: syntheticHash, ...expectedActor,
+    }).$returningId();
+    const session = identity(actor.id);
+    await registerLocalAuthSession(session, syntheticHash);
+    const auth = { actorUserId: actor.id, expectedActor, session };
+    const permissionInput = { code: "catalog_" + suffix + ".read", resource: "catalog_" + suffix, action: "read" };
+    const permission = await createAccessPermission({ ...permissionInput, ...auth });
+    const roleInput = { code: "catalog_" + suffix, name: "Synthetic catalog role", defaultScope: "global" as const, permissionIds: [permission.id] };
+    const newRole = await createAccessRole({ ...roleInput, ...auth });
+    expect(await db.select().from(rolePermissions).where(eq(rolePermissions.roleId, newRole.id))).toMatchObject([{ permissionId: permission.id }]);
+    const auditCount = async () => (await db.select().from(auditLogs)
+      .where(and(eq(auditLogs.actorUserId, actor.id), eq(auditLogs.action, "create")))).length;
+    expect(await auditCount()).toBe(2);
+    const deniedRole = { ...roleInput, code: "denied_" + suffix };
+    const deniedPermission = { ...permissionInput, code: "denied_" + suffix + ".read", resource: "denied_" + suffix };
+    const denied = async (authorization: typeof auth, code: "UNAUTHORIZED" | "FORBIDDEN") => {
+      await expect(createAccessRole({ ...deniedRole, ...authorization })).rejects.toMatchObject({ code });
+      await expect(createAccessPermission({ ...deniedPermission, ...authorization })).rejects.toMatchObject({ code });
+      expect(await db.select().from(accessRoles).where(eq(accessRoles.code, deniedRole.code))).toHaveLength(0);
+      expect(await db.select().from(accessPermissions).where(eq(accessPermissions.code, deniedPermission.code))).toHaveLength(0);
+      expect(await auditCount()).toBe(2);
+    };
+    await db.update(localAuthSessions).set({ revokedAt: new Date() }).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(session.jti)));
+    await denied(auth, "UNAUTHORIZED");
+    const replacement = identity(actor.id);
+    await registerLocalAuthSession(replacement, syntheticHash);
+    // Simulate a committed administrator demotion after the router read.
+    await db.update(users).set({ role: "user", operationalRole: "operador" }).where(eq(users.id, actor.id));
+    await denied({ ...auth, session: replacement }, "FORBIDDEN");
+  }, 35000);
+
+  it("authorizes vehicle creation against live sessions, grants and the current team scope", async () => {
+    const f = await teamMutationFixture("vehicles");
+    const [first, second] = f.actors;
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const [unit] = await db.insert(organizationalUnits).values({
+      organizationId: f.organization.id, type: "unidade", code: "vc-unit-" + suffix, name: "Synthetic vehicle unit",
+    }).$returningId();
+    const [otherTeam] = await db.insert(teams).values({
+      code: "vc-other-" + suffix, name: "Synthetic second team", agency: "CI", organizationId: f.organization.id,
+    }).$returningId();
+    await db.update(teams).set({ organizationalUnitId: unit.id }).where(eq(teams.id, f.team.id));
+    const input = { prefix: "vc-" + suffix, licensePlate: "V" + suffix, type: "CI", ...first };
+    const created = await createVehicleForTenant(f.organization.id, input);
+    const legacy = await createVehicle({ ...input, prefix: "vc-legacy-" + suffix, licensePlate: "L" + suffix });
+    for (const id of [created.id, legacy.id]) {
+      expect(await db.select().from(vehicleTenantScopes).where(eq(vehicleTenantScopes.vehicleId, id)))
+        .toMatchObject([{ vehicleId: id, organizationId: f.organization.id }]);
+    }
+    const auditCount = async (actorUserId: number) =>
+      (await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType, "vehicle"), eq(auditLogs.action, "create"), eq(auditLogs.actorUserId, actorUserId)))).length;
+    expect(await auditCount(first.actorUserId)).toBe(2);
+    const rejected = { ...input, prefix: "vc-denied-" + suffix, licensePlate: "D" + suffix };
+    const denied = async (write: () => Promise<unknown>, code: "FORBIDDEN" | "UNAUTHORIZED" = "FORBIDDEN") => {
+      await expect(write()).rejects.toMatchObject({ code });
+      expect(await db.select().from(vehicles).where(eq(vehicles.prefix, rejected.prefix))).toHaveLength(0);
+      expect(await auditCount(first.actorUserId)).toBe(2);
+      expect(await auditCount(second.actorUserId)).toBe(0);
+    };
+    await denied(() => createVehicleForTenant(f.otherOrganization.id, { ...rejected, teamId: undefined }));
+    await db.update(userRoleAssignments).set({ teamId: f.team.id }).where(eq(userRoleAssignments.userId, second.actorUserId));
+    await denied(() => createVehicleForTenant(f.organization.id, { ...rejected, ...second, teamId: undefined }));
+    await denied(() => createVehicle({ ...rejected, ...second, teamId: otherTeam.id }));
+    await db.update(userRoleAssignments).set({ teamId: null }).where(eq(userRoleAssignments.userId, second.actorUserId));
+    await db.update(teams).set({ active: false }).where(eq(teams.id, f.team.id));
+    await denied(() => createVehicleForTenant(f.organization.id, rejected));
+    await db.update(teams).set({ active: true }).where(eq(teams.id, f.team.id));
+    await db.update(organizationalUnits).set({ active: false }).where(eq(organizationalUnits.id, unit.id));
+    await denied(() => createVehicleForTenant(f.organization.id, rejected));
+    await db.update(organizationalUnits).set({ active: true }).where(eq(organizationalUnits.id, unit.id));
+    await db.update(localAuthSessions).set({ revokedAt: new Date() }).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(first.session.jti)));
+    await denied(() => createVehicleForTenant(f.organization.id, rejected), "UNAUTHORIZED");
+    await db.delete(rolePermissions).where(and(eq(rolePermissions.roleId, f.role.id), eq(rolePermissions.permissionId, f.permission.id)));
+    await denied(() => createVehicleForTenant(f.organization.id, { ...rejected, ...second }));
+  }, 35000);
 
   it("creates teams only within the current authorized organization and active unit, with no denied audit", async () => {
     const f = await teamMutationFixture();

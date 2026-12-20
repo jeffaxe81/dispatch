@@ -329,7 +329,7 @@ const tenantOverrides = router({
     create: operationalProcedure.input(z.object({ prefix: z.string().trim().min(2).max(32), licensePlate: z.string().trim().min(5).max(16), model: z.string().trim().max(120).optional(), type: z.string().trim().min(2).max(80), teamId: z.number().int().positive().optional() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "vehicles.manage");
       const tenantId = await tenantFor(ctx);
-      return createVehicleForTenant(tenantId, { ...input, actorUserId: ctx.user.id });
+      return createVehicleForTenant(tenantId, { ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
     }),
     updateStatus: operationalProcedure.input(z.object({ vehicleId: z.number().int().positive(), status: z.enum(["operacional", "manutencao", "indisponivel"]) })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "vehicles.manage");

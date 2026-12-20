@@ -134,7 +134,7 @@ describe("matriz controlada de homologação", () => {
     expect(mocks.assertPermission.mock.calls.map(([, permission]) => permission)).toEqual(expect.arrayContaining(["occurrences.view", "occurrences.create", "teams.manage", "vehicles.manage", "audit.view", "reports.export"]));
     expect(mocks.createIncident).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, session: expect.objectContaining(fixture.identity) }));
     expect(mocks.createTeam).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, session: expect.objectContaining(fixture.identity) }));
-    expect(mocks.createVehicle).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901 }));
+    expect(mocks.createVehicle).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, session: expect.objectContaining(fixture.identity) }));
   });
 
   it("recusa criação sem JWT ou com JWT de outro usuário antes do escritor", async () => {
@@ -147,7 +147,8 @@ describe("matriz controlada de homologação", () => {
   });
 
   it("simula a administração de usuários, acessos e catálogo local de permissões", async () => {
-    const caller = appRouter.createCaller(context());
+    const fixture = await signedFixture();
+    const caller = appRouter.createCaller(context(true, fixture.cookie));
 
     await caller.administration.users();
     await caller.access.users({ page: 1, pageSize: 25 });
@@ -155,8 +156,8 @@ describe("matriz controlada de homologação", () => {
     await caller.access.createRole({ code: "homologacao_controlada", name: "Homologação controlada", defaultScope: "global", permissionIds: [11] });
 
     expect(mocks.assertPermission.mock.calls.map(([, permission]) => permission)).toEqual(["users.view", "users.view", "roles.create", "roles.create"]);
-    expect(mocks.createAccessPermission).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, code: "homologacao.executar" }));
-    expect(mocks.createAccessRole).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, code: "homologacao_controlada" }));
+    expect(mocks.createAccessPermission).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, code: "homologacao.executar", session: expect.objectContaining(fixture.identity) }));
+    expect(mocks.createAccessRole).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: 901, code: "homologacao_controlada", session: expect.objectContaining(fixture.identity) }));
   });
 
   it("protege configurações globais por Super Administrador e preserva a auditoria no escritor", async () => {

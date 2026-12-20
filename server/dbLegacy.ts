@@ -2198,26 +2198,48 @@ export async function listVehicles() {
   return db.select({ vehicle: vehicles, teamCode: teams.code, teamName: teams.name }).from(vehicles).leftJoin(teams, eq(vehicles.teamId, teams.id)).orderBy(vehicles.prefix);
 }
 
-export async function createVehicle(input: { prefix: string; licensePlate: string; model?: string; type: string; teamId?: number; actorUserId: number; organizationId?: number }) {
+export async function createVehicle(input: { prefix: string; licensePlate: string; model?: string; type: string; teamId?: number; actorUserId: number; organizationId?: number; session: LocalSessionIdentity; expectedActor: IncidentWriteActorSnapshot }) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    // Tenant-aware creation and its scope link must commit atomically.
-    // Lock and recheck the team/tenant inside the same transaction.
-    if (input.organizationId !== undefined) {
-      if (!Number.isSafeInteger(input.organizationId) || input.organizationId <= 0)
-        throw new TRPCError({ code: "FORBIDDEN", message: "Tenant operacional inválido." });
-      if (input.teamId !== undefined) {
-        const [team] = await tx.select({ organizationId: teams.organizationId })
-          .from(teams).where(eq(teams.id, input.teamId)).limit(1).for("share");
-        if (!team) throw new TRPCError({ code: "NOT_FOUND", message: "Equipe não encontrada." });
-        if (team.organizationId !== input.organizationId)
-          throw new TRPCError({ code: "FORBIDDEN", message: "A equipe pertence a outra empresa." });
-      }
-      const [organization] = await tx.select({ active: organizations.active })
-        .from(organizations).where(eq(organizations.id, input.organizationId)).limit(1).for("share");
-      if (!organization?.active)
-        throw new TRPCError({ code: "FORBIDDEN", message: "Organização operacional inativa ou indisponível." });
+    if (input.organizationId !== undefined &&
+        (!Number.isSafeInteger(input.organizationId) || input.organizationId <= 0))
+      throw new TRPCError({ code: "FORBIDDEN", message: "Tenant operacional inválido." });
+    // Lock the authenticated actor, session and live grants before reading
+    // the target. A router snapshot cannot authorize a post-revocation write.
+    const [actor] = await tx.select({
+      id: users.id, active: users.active, openId: users.openId, role: users.role,
+      operationalRole: users.operationalRole, teamId: users.teamId,
+    }).from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update");
+    await assertOperationalSessionAtWriteBoundary({
+      identity: input.session, actorUserId: input.actorUserId,
+      lockUser: async () => actor,
+      lockSession: async () => (await tx.select({
+        userId: localAuthSessions.userId, expiresAt: localAuthSessions.expiresAt,
+        revokedAt: localAuthSessions.revokedAt,
+      }).from(localAuthSessions)
+        .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
+        .limit(1).for("update"))[0],
+    });
+    const liveActor = assertIncidentWriteActor(actor, input.expectedActor);
+    const { getLockedMutationPermission } = await import("./accessControl");
+    const scope = await getLockedMutationPermission(tx, liveActor, "vehicles.manage");
+    // Preserve the existing shared team lock against concurrent transfers;
+    // include the unit and current active state for actual authorization.
+    let team: MutationTeam | undefined;
+    if (input.teamId !== undefined) {
+      const [candidate] = await tx.select({
+        id: teams.id, active: teams.active, organizationId: teams.organizationId,
+        organizationalUnitId: teams.organizationalUnitId,
+      }).from(teams).where(eq(teams.id, input.teamId)).limit(1).for("share");
+      if (!candidate) throw new TRPCError({ code: "NOT_FOUND", message: "Equipe não encontrada." });
+      if (!candidate.active)
+        throw new TRPCError({ code: "FORBIDDEN", message: "Equipe operacional inativa." });
+      team = candidate;
     }
+    // For a legacy call with a tenant-bound team, persist its tenant link too.
+    // Never derive it from an unlocked team or a caller-controlled snapshot.
+    const organizationId = input.organizationId ?? team?.organizationId ?? undefined;
+    await assertMutationTarget(tx, scope, team, organizationId, input.session);
     const [created] = await tx.insert(vehicles).values({
       prefix: input.prefix,
       licensePlate: input.licensePlate,
@@ -2225,8 +2247,8 @@ export async function createVehicle(input: { prefix: string; licensePlate: strin
       type: input.type,
       teamId: input.teamId ?? null,
     }).$returningId();
-    if (input.organizationId !== undefined)
-      await tx.insert(vehicleTenantScopes).values({ vehicleId: created.id, organizationId: input.organizationId });
+    if (organizationId !== undefined)
+      await tx.insert(vehicleTenantScopes).values({ vehicleId: created.id, organizationId });
     await tx.insert(auditLogs).values({
       resourceType: "vehicle",
       resourceId: created.id,
@@ -2312,15 +2334,17 @@ export async function listAccessPermissions() {
   return db.select().from(accessPermissions).where(eq(accessPermissions.active, true)).orderBy(accessPermissions.resource, accessPermissions.action);
 }
 
-export async function createAccessPermission(input: { code: string; resource: string; action: string; description?: string; actorUserId: number }) {
+export async function createAccessPermission(input: RoleCatalogCreationAuthorization & { code: string; resource: string; action: string; description?: string }) {
   const db = await requireDb();
   const code = input.code.trim().toLowerCase();
   const resource = input.resource.trim().toLowerCase();
   const action = input.action.trim().toLowerCase();
   if (code !== `${resource}.${action}`) throw new Error("O código da permissão deve corresponder a recurso.ação.");
   return db.transaction(async tx => {
+    const check = await lockRoleCatalogCreation(tx, input);
     const duplicate = (await tx.select({ id: accessPermissions.id }).from(accessPermissions).where(eq(accessPermissions.code, code)).limit(1))[0];
     if (duplicate) throw new Error("Já existe uma permissão local com este código.");
+    await check();
     const [created] = await tx.insert(accessPermissions).values({ code, resource, action, description: input.description?.trim() || null }).$returningId();
     await tx.insert(auditLogs).values({ resourceType: "access_permission", resourceId: created.id, action: "create", actorUserId: input.actorUserId, beforeData: null, afterData: { code, resource, action, description: input.description?.trim() || null } });
     return created;
@@ -2613,14 +2637,51 @@ export async function installHomologationProfiles(input: { actorUserId: number }
   });
 }
 
-export async function createAccessRole(input: { code: string; name: string; description?: string; defaultScope: typeof accessRoles.$inferInsert.defaultScope; permissionIds: number[]; actorUserId: number }) {
+type RoleCatalogCreationAuthorization = {
+  actorUserId: number;
+  session: LocalSessionIdentity;
+  expectedActor: IncidentWriteActorSnapshot;
+};
+
+async function lockRoleCatalogCreation(tx: MutationTx, input: RoleCatalogCreationAuthorization) {
+  const [actor] = await tx.select({
+    id: users.id, active: users.active, openId: users.openId, role: users.role,
+    operationalRole: users.operationalRole, teamId: users.teamId,
+  }).from(users).where(eq(users.id, input.actorUserId)).limit(1).for("update");
+  await assertOperationalSessionAtWriteBoundary({
+    identity: input.session, actorUserId: input.actorUserId,
+    lockUser: async () => actor,
+    lockSession: async () => (await tx.select({
+      userId: localAuthSessions.userId, expiresAt: localAuthSessions.expiresAt,
+      revokedAt: localAuthSessions.revokedAt,
+    }).from(localAuthSessions)
+      .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(input.session.jti)))
+      .limit(1).for("update"))[0],
+  });
+  const liveActor = assertIncidentWriteActor(actor, input.expectedActor);
+  const { lockSuperAdministrator, getLockedMutationPermission } = await import("./accessControl");
+  const checkAdmin = await lockSuperAdministrator(tx, liveActor);
+  const scope = await getLockedMutationPermission(tx, liveActor, "roles.create");
+  // Catalog entries are global. Recheck session, grant and super-admin
+  // expiry together, including after any subsequent target lock wait.
+  const check = async () => {
+    await assertMutationTarget(tx, scope, undefined, undefined, input.session);
+    checkAdmin();
+  };
+  await check();
+  return check;
+}
+
+export async function createAccessRole(input: RoleCatalogCreationAuthorization & { code: string; name: string; description?: string; defaultScope: typeof accessRoles.$inferInsert.defaultScope; permissionIds: number[] }) {
   if (isReservedHomologationCode(input.code)) {
     throw new Error("Código reservado: utilize o catálogo protegido de homologação.");
   }
   const db = await requireDb();
   return db.transaction(async tx => {
+    const check = await lockRoleCatalogCreation(tx, input);
     const duplicate = (await tx.select({ id: accessRoles.id }).from(accessRoles).where(eq(accessRoles.code, input.code)).limit(1))[0];
     if (duplicate) throw new Error("Já existe um perfil local com este código.");
+    await check();
     const [created] = await tx.insert(accessRoles).values({ code: input.code, name: input.name, description: input.description ?? null, defaultScope: input.defaultScope, isSystem: false }).$returningId();
     if (input.permissionIds.length) await tx.insert(rolePermissions).values(input.permissionIds.map(permissionId => ({ roleId: created.id, permissionId })));
     await tx.insert(auditLogs).values({ resourceType: "access_role", resourceId: created.id, action: "create", actorUserId: input.actorUserId, beforeData: null, afterData: { code: input.code, name: input.name, defaultScope: input.defaultScope, permissionIds: input.permissionIds } });
