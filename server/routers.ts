@@ -718,7 +718,7 @@ export const appRouter = router({
       .input(z.object({ userId: z.number().int().positive(), operationalRole: roleEnum, teamId: z.number().int().positive().nullable().optional(), active: z.boolean().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "users.edit");
-        await updateOperationalUser({ ...input, actorUserId: ctx.user.id });
+        await updateOperationalUser({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
   }),
@@ -800,7 +800,7 @@ export const appRouter = router({
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "users.edit");
         if (Boolean(input.username) !== Boolean(input.password)) throw new TRPCError({ code: "BAD_REQUEST", message: "Informe usuário e senha juntos ou deixe ambos em branco para pré-cadastro." });
-        return createManualUser({ ...input, username: input.username ? normalizeUsername(input.username) : null, passwordHash: input.password ? await hashLocalPassword(input.password) : null, actorUserId: ctx.user.id });
+        return createManualUser({ ...input, username: input.username ? normalizeUsername(input.username) : null, passwordHash: input.password ? await hashLocalPassword(input.password) : null, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     installHomologationProfiles: operationalProcedure
       .mutation(async ({ ctx }) => {
@@ -831,7 +831,7 @@ export const appRouter = router({
         const command = { ...input, actorUserId: ctx.user.id };
         if (enabled) return executeDelegatedMutation(ctx.req, ctx.user.id,
           session => assignUserRoleWithDelegation(command, session));
-        return assignUserRole(command);
+        return assignUserRole(command, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     setAssignmentActive: operationalProcedure
       .input(z.object({ assignmentId: z.number().int().positive(), active: z.boolean() }))
@@ -841,21 +841,21 @@ export const appRouter = router({
         const command = { ...input, actorUserId: ctx.user.id };
         if (enabled) await executeDelegatedMutation(ctx.req, ctx.user.id,
           session => setUserRoleAssignmentActiveFromAuthenticatedSession(command, session));
-        else await setUserRoleAssignmentActive(command);
+        else await setUserRoleAssignmentActive(command, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     updateUserProfile: operationalProcedure
       .input(z.object({ userId: z.number().int().positive(), active: z.boolean().optional(), displayName: z.string().trim().max(160).nullable().optional(), employeeId: z.string().trim().max(80).nullable().optional(), institutionalId: z.string().trim().max(80).nullable().optional(), phone: z.string().trim().max(40).nullable().optional(), jobTitle: z.string().trim().max(120).nullable().optional(), mfaEnabled: z.boolean().optional(), accessExpiresAt: z.date().nullable().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, input.active === false ? "users.disable" : "users.edit");
-        await updateUserProfileAccess({ ...input, actorUserId: ctx.user.id });
+        await updateUserProfileAccess({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     setLocalCredentials: operationalProcedure
       .input(z.object({ userId: z.number().int().positive(), username: z.string().trim().regex(/^[a-zA-Z0-9._-]{3,64}$/), password: z.string().min(12).max(256) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "users.edit");
-        return setUserLocalCredentials({ userId: input.userId, username: normalizeUsername(input.username), passwordHash: await hashLocalPassword(input.password), actorUserId: ctx.user.id });
+        return setUserLocalCredentials({ userId: input.userId, username: normalizeUsername(input.username), passwordHash: await hashLocalPassword(input.password), actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     uploadUserProfilePhoto: operationalProcedure
       .input(z.object({ userId: z.number().int().positive(), fileName: z.string().trim().min(1).max(255), contentType: z.enum(["image/jpeg", "image/png", "image/webp"]), dataBase64: z.string().max(3_000_000) }))

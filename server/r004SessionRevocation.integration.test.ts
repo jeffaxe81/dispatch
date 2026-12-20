@@ -21,7 +21,7 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant } from "./tenantOperational";
-import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
+import { assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -1493,6 +1493,10 @@ async function delegatedHttpCase() {
       expect((await send(legacyProbe, "access.assignRole", command)).status).toBe(401);
       expect((await send(legacyProbe, "access.assignRole", command, targetCookie)).status).toBe(403);
       expect((await send(legacyProbe, "access.setAssignmentActive", { assignmentId: original.id, active: false }, targetCookie)).status).toBe(403);
+      // The organizational actor has roles.assign, but legacy mode must
+      // not become a route around the isolated delegation constraints.
+      expect((await send(legacyProbe, "access.assignRole", { ...command, userId: foreign.id }, actorCookie)).status).toBe(403);
+      expect((await send(legacyProbe, "access.setAssignmentActive", { assignmentId: foreignGrant.id, active: false }, actorCookie)).status).toBe(403);
       expect(await assignments(f.target.id)).toEqual(legacyBefore);
       expect(await assignments(foreign.id)).toEqual(foreignBefore);
       expect(await auditCount(f.other.id)).toBe(legacyAudit);
@@ -1726,6 +1730,61 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     }
     return { organization, otherOrganization, team, role, permission, actors };
   }
+
+  it("requires current global administration for account privilege, credential and legacy role mutations", async () => {
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const adminSnapshot = { role: "admin", operationalRole: "administrador", teamId: null } as const;
+    const ordinarySnapshot = { role: "user", operationalRole: "operador", teamId: null } as const;
+    const [admin] = await db.insert(users).values({ openId: "ua-admin-" + suffix, passwordHash: syntheticHash, ...adminSnapshot }).$returningId();
+    const [ordinary] = await db.insert(users).values({ openId: "ua-ordinary-" + suffix, passwordHash: syntheticHash, ...ordinarySnapshot }).$returningId();
+    const [target] = await db.insert(users).values({ openId: "ua-target-" + suffix, passwordHash: syntheticHash, ...ordinarySnapshot }).$returningId();
+    const [role] = await db.insert(accessRoles).values({ code: "ua-role-" + suffix, name: "Synthetic global role", defaultScope: "global" }).$returningId();
+    for (const code of ["users.edit", "users.disable", "roles.assign"]) {
+      const [existing] = await db.select({ id: accessPermissions.id }).from(accessPermissions).where(eq(accessPermissions.code, code)).limit(1);
+      const [resource, action] = code.split(".");
+      const permission = existing ?? (await db.insert(accessPermissions).values({ code, resource, action }).$returningId())[0];
+      await db.insert(rolePermissions).values({ roleId: role.id, permissionId: permission.id });
+    }
+    await db.insert(userRoleAssignments).values({ userId: ordinary.id, roleId: role.id, activeUserId: ordinary.id });
+    const adminSession = identity(admin.id), ordinarySession = identity(ordinary.id), targetSession = identity(target.id);
+    for (const session of [adminSession, ordinarySession, targetSession]) await registerLocalAuthSession(session, syntheticHash);
+    const adminAuth = { expectedActor: adminSnapshot, session: adminSession };
+    const ordinaryAuth = { expectedActor: ordinarySnapshot, session: ordinarySession };
+    const initial = await assignUserRole({ userId: target.id, roleId: role.id, actorUserId: admin.id }, adminAuth);
+    expect(await isLocalAuthSessionActive(targetSession)).toBe(false);
+    await updateOperationalUser({ userId: target.id, operationalRole: "supervisor", actorUserId: admin.id }, adminAuth);
+    await updateUserProfileAccess({ userId: target.id, jobTitle: "Synthetic permitted edit", actorUserId: admin.id }, adminAuth);
+    const username = "ua_" + suffix;
+    await setUserLocalCredentials({ userId: target.id, username, passwordHash: syntheticHash, actorUserId: admin.id }, adminAuth);
+    await setUserRoleAssignmentActive({ assignmentId: initial.id, active: false, actorUserId: admin.id }, adminAuth);
+    await setUserRoleAssignmentActive({ assignmentId: initial.id, active: true, actorUserId: admin.id }, adminAuth);
+    const beforeUser = (await db.select().from(users).where(eq(users.id, target.id)))[0];
+    expect(beforeUser).toMatchObject({ role: "user", operationalRole: "supervisor", username });
+    const beforeProfile = await db.select().from(userProfiles).where(eq(userProfiles.userId, target.id));
+    const beforeAssignments = await assignments(target.id);
+    const deniedEmail = "ua-denied-" + suffix + "@example.invalid";
+    const countAudits = async () => (await db.select().from(auditLogs).where(eq(auditLogs.resourceId, target.id))).length;
+    const auditBefore = await countAudits();
+    const denied = async (actorUserId: number, authorization: { expectedActor: typeof adminSnapshot | typeof ordinarySnapshot; session: ReturnType<typeof identity> }, code: "FORBIDDEN" | "UNAUTHORIZED") => {
+      const calls = [
+        () => createManualUser({ displayName: "Synthetic denied admin", email: deniedEmail, operationalRole: "administrador", active: true, roleId: role.id, actorUserId }, authorization),
+        () => updateOperationalUser({ userId: target.id, operationalRole: "administrador", actorUserId }, authorization),
+        () => updateUserProfileAccess({ userId: target.id, active: false, actorUserId }, authorization),
+        () => setUserLocalCredentials({ userId: target.id, username: "denied_" + suffix, passwordHash: "never-written", actorUserId }, authorization),
+        () => assignUserRole({ userId: target.id, roleId: role.id, actorUserId }, authorization),
+        () => setUserRoleAssignmentActive({ assignmentId: initial.id, active: false, actorUserId }, authorization),
+      ];
+      for (const call of calls) await expect(call()).rejects.toMatchObject({ code });
+      expect(await db.select().from(users).where(eq(users.email, deniedEmail))).toHaveLength(0);
+      expect((await db.select().from(users).where(eq(users.id, target.id)))[0]).toEqual(beforeUser);
+      expect(await db.select().from(userProfiles).where(eq(userProfiles.userId, target.id))).toEqual(beforeProfile);
+      expect(await assignments(target.id)).toEqual(beforeAssignments);
+      expect(await countAudits()).toBe(auditBefore);
+    };
+    await denied(ordinary.id, ordinaryAuth, "FORBIDDEN");
+    await db.update(localAuthSessions).set({ revokedAt: new Date() }).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(adminSession.jti)));
+    await denied(admin.id, adminAuth, "UNAUTHORIZED");
+  }, 35000);
 
   it("authorizes role and permission catalog creation only for a current super administrator", async () => {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
@@ -2049,6 +2108,33 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
       expect(await assignments(f.target.id)).toEqual(before);
       expect(await isLocalAuthSessionActive(targetSession)).toBe(true);
       expect(await isLocalAuthSessionActive(renewedActor)).toBe(true);
+      expect(await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, f.other.id))).toEqual(logsBefore);
+
+      // A proposed expiry can elapse while a real role-row read is held.
+      // Keep the session and grants otherwise valid; no expired assignment
+      // may be created using the review's earlier timestamp.
+      const waitingClient = await createConnection(settings());
+      const waitingGate = pauseAtUserLock(waitingClient, query =>
+        query.toLowerCase().includes("from `access_roles`") && query.toLowerCase().includes("for update"));
+      let waiting: Promise<PromiseSettledResult<unknown>[]> | undefined;
+      try {
+        setDbForTesting(waitingGate.database);
+        const expiresAt = new Date(Date.now() + 2500);
+        waiting = Promise.allSettled([assignUserRoleWithDelegation({ ...delegated, expiresAt }, renewedActor)]);
+        await deadline(waitingGate.locked.promise, "delegation role read");
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, expiresAt.getTime() - Date.now() + 25)));
+        waitingGate.release.resolve();
+        const [outcome] = await waiting;
+        expect(outcome.status).toBe("rejected");
+        if (outcome.status === "rejected") expect(outcome.reason).toMatchObject({ name: "AdministrativeDelegationDenied" });
+      } finally {
+        waitingGate.release.resolve();
+        await waiting;
+        setDbForTesting(db);
+        await waitingClient.end();
+      }
+      expect(await assignments(f.target.id)).toEqual(before);
+      expect(await isLocalAuthSessionActive(targetSession)).toBe(true);
       expect(await db.select().from(auditLogs).where(eq(auditLogs.actorUserId, f.other.id))).toEqual(logsBefore);
 
       // Force the final audit write to fail only for the newly inserted

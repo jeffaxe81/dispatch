@@ -164,7 +164,8 @@ describe("integração de credenciais locais por perfil", () => {
     if (!db) throw new Error("Banco indisponível para teste integrado.");
     const admin = (await db.select().from(users).where(eq(users.username, process.env.LOCAL_AUTH_BOOTSTRAP_USERNAME ?? "")).limit(1))[0];
     if (!admin) throw new Error("Administrador bootstrap indisponível.");
-    const ctx: TrpcContext = { user: admin, req: { headers: {}, protocol: "https" } as TrpcContext["req"], res: {} as TrpcContext["res"] };
+    const token = await createLocalSessionToken(admin.id, admin.passwordHash!);
+    const ctx: TrpcContext = { user: admin, req: { headers: { cookie: "app_session_id=" + token }, protocol: "https" } as TrpcContext["req"], res: {} as TrpcContext["res"] };
     const created = await appRouter.createCaller(ctx).access.createUser({ displayName: "Operador local de teste", email: createdEmail, username: createdUsername, password, operationalRole: "operador", active: true, teamId: null, roleId: temporaryRoleId, organizationId: null, organizationalUnitId: null, roleTeamId: null });
     provisionedId = created.id;
     await expect(loginWithLocalCredentials({ username: createdUsername, password })).resolves.toMatchObject({ id: created.id, operationalRole: "operador", loginMethod: "local_password" });

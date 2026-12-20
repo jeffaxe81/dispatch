@@ -106,11 +106,11 @@ async function evaluateInTransaction(tx: ReviewTx, request: DelegationReviewRequ
       // The single-active-profile model is deliberate; inconsistent history
       // is not a reason to synthesize a legacy delegation grant.
       if (rows.length > 1) return null;
-      const scopes: DelegationScope[] = [];
+      const scopes: (DelegationScope & { expiresAt: Date | null })[] = [];
       for (const row of rows) {
         const scope = await readScope(tx, row.roleId, row, lock);
         if (!scope) return null;
-        scopes.push({ ...scope, relationshipsVerified: scope.relationshipsVerified &&
+        scopes.push({ ...scope, expiresAt: row.expiresAt, relationshipsVerified: scope.relationshipsVerified &&
           row.activeUserId === id && notExpired(row.expiresAt, now) });
       }
       return scopes;
@@ -120,8 +120,10 @@ async function evaluateInTransaction(tx: ReviewTx, request: DelegationReviewRequ
     const targetScopes = await currentScopes(target.id);
     if (!targetScopes) return "deny_target";
     let requested: DelegationScope | null;
+    let requestedExpiry: Date | null | undefined;
     if (request.operation === "assign") {
       if (!positive(request.roleId) || !notExpired(request.expiresAt, now)) return "deny_scope";
+      requestedExpiry = request.expiresAt;
       requested = await readScope(tx, request.roleId, request.scope, lock);
     } else {
       if (!positive(request.assignmentId)) return "deny_scope";
@@ -130,9 +132,19 @@ async function evaluateInTransaction(tx: ReviewTx, request: DelegationReviewRequ
       if (!assignment || assignment.userId !== target.id) return "deny_target";
       if (request.operation === "reactivate" && (assignment.active || !notExpired(assignment.expiresAt, now))) return "deny_scope";
       if (request.operation === "deactivate" && !assignment.active) return "deny_scope";
+      requestedExpiry = assignment.expiresAt;
       requested = await readScope(tx, assignment.roleId, assignment, lock);
     }
     if (!requested) return "deny_scope";
+    // Locking reads may wait past JWT/grant expiry. Time at the beginning of
+    // the review is not sufficient to authorize the eventual write.
+    const decisionTime = new Date();
+    if (!sessionRegistryAllows(request.identity, session, decisionTime) ||
+        actorScopes.some(scope => !notExpired(scope.expiresAt, decisionTime))) return "deny_actor";
+    if (request.operation !== "deactivate" && !notExpired(requestedExpiry, decisionTime)) return "deny_scope";
+    for (const scope of targetScopes) {
+      if (!notExpired(scope.expiresAt, decisionTime)) scope.relationshipsVerified = false;
+    }
     const protectedIdentity = (user: typeof actor) => user.role === "admin" ||
       (!!ENV.ownerOpenId && user.openId === ENV.ownerOpenId);
     const superAdministrator = protectedIdentity(actor) || actorScopes.some(scope =>

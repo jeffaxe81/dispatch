@@ -2054,9 +2054,48 @@ export async function listUsersForAdministration() {
   return db.select({ user: users, teamCode: teams.code, teamName: teams.name }).from(users).leftJoin(teams, eq(users.teamId, teams.id));
 }
 
-export async function updateOperationalUser(input: { userId: number; operationalRole: OperationalRole; teamId?: number | null; active?: boolean; actorUserId: number }) {
+type GlobalUserAdministrationAuthorization = { session: LocalSessionIdentity; expectedActor: IncidentWriteActorSnapshot };
+
+/** Global management can create base administrators or modify any account.
+ * Organizational delegation is deliberately limited to its audited lab
+ * contract. Lock actor and target in id order before session/grant rows. */
+async function lockGlobalUserAdministration(
+  tx: MutationTx, actorUserId: number, authorization: GlobalUserAdministrationAuthorization,
+  permissions: string[], targetUserId?: number,
+) {
+  const ids = [...new Set([actorUserId, ...(targetUserId === undefined ? [] : [targetUserId])])].sort((a,b) => a-b);
+  await tx.select({ id: users.id }).from(users).where(inArray(users.id, ids)).orderBy(users.id).for("update");
+  const [actor] = await tx.select({
+    id: users.id, active: users.active, openId: users.openId, role: users.role,
+    operationalRole: users.operationalRole, teamId: users.teamId,
+  }).from(users).where(eq(users.id, actorUserId)).limit(1).for("update");
+  const { session, expectedActor } = authorization;
+  await assertOperationalSessionAtWriteBoundary({
+    identity: session, actorUserId, lockUser: async () => actor,
+    lockSession: async () => (await tx.select({
+      userId: localAuthSessions.userId, expiresAt: localAuthSessions.expiresAt,
+      revokedAt: localAuthSessions.revokedAt,
+    }).from(localAuthSessions).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(session.jti)))
+      .limit(1).for("update"))[0],
+  });
+  const liveActor = assertIncidentWriteActor(actor, expectedActor);
+  const { lockSuperAdministrator, getLockedMutationPermission } = await import("./accessControl");
+  const checkAdmin = await lockSuperAdministrator(tx, liveActor);
+  const scopes: LockedMutationPermissionScope[] = [];
+  for (const permission of permissions) scopes.push(await getLockedMutationPermission(tx, liveActor, permission));
+  const check = async () => {
+    for (const scope of scopes) await assertMutationTarget(tx, scope, undefined, undefined, session);
+    checkAdmin();
+  };
+  await check();
+  return check;
+}
+
+export async function updateOperationalUser(input: { userId: number; operationalRole: OperationalRole; teamId?: number | null; active?: boolean; actorUserId: number }, authorization: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   await db.transaction(async tx => {
+    const check = await lockGlobalUserAdministration(tx, input.actorUserId, authorization,
+      input.active === false ? ["users.edit", "users.disable"] : ["users.edit"], input.userId);
     const before = (await tx.select().from(users).where(eq(users.id, input.userId)).limit(1).for("update"))[0];
     if (!before) throw new Error("Usuário não encontrado.");
     const resolvedTeamId = input.teamId !== undefined ? input.teamId : before.teamId;
@@ -2064,9 +2103,16 @@ export async function updateOperationalUser(input: { userId: number; operational
     const patch: Partial<typeof users.$inferInsert> = { operationalRole: input.operationalRole, role: input.operationalRole === "administrador" ? "admin" : "user" };
     if (input.teamId !== undefined) patch.teamId = input.teamId;
     if (input.active !== undefined) patch.active = input.active;
+    if (resolvedTeamId && (input.teamId !== undefined || input.operationalRole === "agente")) {
+      const [team] = await tx.select({ id: teams.id, active: teams.active, organizationId: teams.organizationId, organizationalUnitId: teams.organizationalUnitId })
+        .from(teams).where(eq(teams.id, resolvedTeamId)).limit(1).for("share");
+      if (!team?.active) throw new TRPCError({ code: "FORBIDDEN", message: "Equipe operacional indisponível." });
+      await assertMutationTarget(tx, undefined, team, undefined, authorization.session);
+    }
+    await check();
     await tx.update(users).set(patch).where(eq(users.id, input.userId));
     if (
-      input.operationalRole !== before.operationalRole ||
+      patch.role !== before.role || input.operationalRole !== before.operationalRole ||
       (input.teamId !== undefined && input.teamId !== before.teamId) ||
       input.active === false
     ) {
@@ -2525,11 +2571,15 @@ export async function listUsersWithAccess(input: { page: number; pageSize: numbe
   return { rows: await Promise.all(rows.map(async row => ({ ...row, profile: row.profile ? { ...row.profile, avatarUrl: row.profile.avatarStorageKey ? (await storageGet(row.profile.avatarStorageKey)).url : null } : null, assignments: assignmentsByUser.get(row.user.id) ?? [] }))), total: Number(totalRows[0]?.total ?? 0) };
 }
 
-export async function createManualUser(input: { displayName: string; email: string; username?: string | null; passwordHash?: string | null; employeeId?: string | null; institutionalId?: string | null; phone?: string | null; jobTitle?: string | null; operationalRole: OperationalRole; active: boolean; teamId?: number | null; roleId: number; organizationId?: number | null; organizationalUnitId?: number | null; roleTeamId?: number | null; actorUserId: number }) {
+export async function createManualUser(input: { displayName: string; email: string; username?: string | null; passwordHash?: string | null; employeeId?: string | null; institutionalId?: string | null; phone?: string | null; jobTitle?: string | null; operationalRole: OperationalRole; active: boolean; teamId?: number | null; roleId: number; organizationId?: number | null; organizationalUnitId?: number | null; roleTeamId?: number | null; actorUserId: number }, authorization?: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   const email = input.email.trim().toLowerCase();
   if (requiresTeamForOperationalRole(input.operationalRole) && !input.teamId) throw new Error("Agentes de campo devem ser vinculados a uma equipe no pré-cadastro.");
   return db.transaction(async tx => {
+    // Only trusted internal fixtures/bootstrap call this writer without
+    // authorization. Every HTTP caller supplies an authenticated snapshot.
+    const check = authorization && await lockGlobalUserAdministration(tx, input.actorUserId, authorization,
+      ["users.edit", "roles.assign"]);
     const duplicateEmail = (await tx.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1))[0];
     if (duplicateEmail) throw new Error("Já existe um usuário cadastrado com este e-mail.");
     if (input.username) {
@@ -2555,6 +2605,7 @@ export async function createManualUser(input: { displayName: string; email: stri
     // Provisioning and subsequent role assignment use the same structural
     // validation, before the user, profile, assignment or audit is inserted.
     await assertAssignmentRelationships(tx, initialScope);
+    if (check) await check();
     const openId = createManualUserOpenId();
     const [created] = await tx.insert(users).values({ openId, username: input.username ?? null, passwordHash: input.passwordHash ?? null, name: input.displayName, email, loginMethod: input.passwordHash ? "local_password" : "preprovisioned", role: input.operationalRole === "administrador" ? "admin" : "user", operationalRole: input.operationalRole, teamId: input.teamId ?? null, active: input.active }).$returningId();
     await tx.insert(userProfiles).values({ userId: created.id, displayName: input.displayName, employeeId: input.employeeId ?? null, institutionalId: input.institutionalId ?? null, phone: input.phone ?? null, jobTitle: input.jobTitle ?? null, authType: "preprovisioned" });
@@ -2567,13 +2618,15 @@ export async function createManualUser(input: { displayName: string; email: stri
   });
 }
 
-export async function setUserLocalCredentials(input: { userId: number; username: string; passwordHash: string; actorUserId: number }) {
+export async function setUserLocalCredentials(input: { userId: number; username: string; passwordHash: string; actorUserId: number }, authorization?: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const user = (await tx.select({ id: users.id, username: users.username }).from(users).where(eq(users.id, input.userId)).limit(1))[0];
+    const check = authorization && await lockGlobalUserAdministration(tx, input.actorUserId, authorization, ["users.edit"], input.userId);
+    const user = (await tx.select({ id: users.id, username: users.username }).from(users).where(eq(users.id, input.userId)).limit(1).for("update"))[0];
     if (!user) throw new Error("Usuário não encontrado.");
     const duplicate = (await tx.select({ id: users.id }).from(users).where(eq(users.username, input.username)).limit(1))[0];
     if (duplicate && duplicate.id !== user.id) throw new Error("Este nome de usuário já está em uso.");
+    if (check) await check();
     await tx.update(users).set({ username: input.username, passwordHash: input.passwordHash, loginMethod: "local_password", failedLoginAttempts: 0, lockedUntil: null }).where(eq(users.id, user.id));
     // A credential reset must invalidate active JWTs in the SAME transaction.
     await tx.update(localAuthSessions).set({ revokedAt: new Date() }).where(
@@ -2766,8 +2819,8 @@ async function assertAssignmentRelationships(
 
 type AssignUserRoleInput = { userId: number; roleId: number; organizationId?: number | null; organizationalUnitId?: number | null; teamId?: number | null; expiresAt?: Date | null; actorUserId: number };
 
-export async function assignUserRole(input: AssignUserRoleInput) {
-  return assignUserRoleInternal(input);
+export async function assignUserRole(input: AssignUserRoleInput, authorization?: GlobalUserAdministrationAuthorization) {
+  return assignUserRoleInternal(input, undefined, authorization);
 }
 
 /** Candidate internal entry point; not enabled in the operational routers. */
@@ -2777,9 +2830,10 @@ export async function assignUserRoleWithDelegation(input: AssignUserRoleInput, s
   return assignUserRoleInternal(input, session);
 }
 
-async function assignUserRoleInternal(input: AssignUserRoleInput, session?: LocalSessionIdentity) {
+async function assignUserRoleInternal(input: AssignUserRoleInput, session?: LocalSessionIdentity, authorization?: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   return db.transaction(async tx => {
+    const check = authorization && await lockGlobalUserAdministration(tx, input.actorUserId, authorization, ["roles.assign"], input.userId);
     if (session) {
       const decision = await reviewDelegationForAssignmentWrite(tx, {
         identity: session, targetUserId: input.userId, operation: "assign",
@@ -2819,6 +2873,8 @@ async function assignUserRoleInternal(input: AssignUserRoleInput, session?: Loca
     if (!isRoleScopeAssignmentValid({ defaultScope: role.defaultScope, organizationId: input.organizationId, organizationalUnitId: input.organizationalUnitId, teamId: input.teamId })) throw new Error("O escopo informado não atende ao nível exigido pelo perfil.");
     await assertAssignmentRelationships(tx, { ...input, defaultScope: role.defaultScope });
     const previous = await tx.select({ id: userRoleAssignments.id, roleId: userRoleAssignments.roleId }).from(userRoleAssignments).where(and(eq(userRoleAssignments.userId, input.userId), eq(userRoleAssignments.active, true))).for("update");
+    if (check) await check();
+    if (session && session.expiresAt.getTime() <= Date.now()) throw new AdministrativeDelegationDenied();
     if (previous.length) await tx.update(userRoleAssignments).set({ active: false, activeUserId: null }).where(and(eq(userRoleAssignments.userId, input.userId), eq(userRoleAssignments.active, true)));
     const [created] = await tx.insert(userRoleAssignments).values({ userId: input.userId, roleId: input.roleId, organizationId: input.organizationId ?? null, organizationalUnitId: input.organizationalUnitId ?? null, teamId: input.teamId ?? null, activeUserId: input.userId, expiresAt: input.expiresAt ?? null, assignedByUserId: input.actorUserId }).$returningId();
     // The replacement and session revocation are one atomic transaction:
@@ -2833,8 +2889,8 @@ async function assignUserRoleInternal(input: AssignUserRoleInput, session?: Loca
 
 type SetRoleAssignmentActiveInput = { assignmentId: number; active: boolean; actorUserId: number };
 
-export async function setUserRoleAssignmentActive(input: SetRoleAssignmentActiveInput) {
-  return setUserRoleAssignmentActiveInternal(input);
+export async function setUserRoleAssignmentActive(input: SetRoleAssignmentActiveInput, authorization?: GlobalUserAdministrationAuthorization) {
+  return setUserRoleAssignmentActiveInternal(input, undefined, authorization);
 }
 
 /** Internal candidate: require an authenticated identity and explicit target.
@@ -2866,6 +2922,7 @@ export async function setUserRoleAssignmentActiveFromAuthenticatedSession(
 async function setUserRoleAssignmentActiveInternal(
   input: SetRoleAssignmentActiveInput,
   delegation?: { session: LocalSessionIdentity; targetUserId: number },
+  authorization?: GlobalUserAdministrationAuthorization,
 ) {
   const db = await requireDb();
   await db.transaction(async tx => {
@@ -2881,6 +2938,7 @@ async function setUserRoleAssignmentActiveInternal(
     if (delegation && hint?.userId !== delegation.targetUserId)
       throw new AdministrativeDelegationDenied();
     if (!hint) throw new Error("Vínculo de perfil não encontrado.");
+    const check = authorization && await lockGlobalUserAdministration(tx, input.actorUserId, authorization, ["roles.assign"], hint.userId);
     // Prevent issuance from crossing a role reassignment without observing
     // its revocation; use the same users-row lock as JWT registration.
     const lockedUser = (await tx.select({ id: users.id, role: users.role, openId: users.openId }).from(users)
@@ -2909,6 +2967,8 @@ async function setUserRoleAssignmentActiveInternal(
       await assertAssignmentRelationships(tx, { ...before, defaultScope: role.defaultScope });
     }
     const replaced = input.active ? await tx.select({ id: userRoleAssignments.id }).from(userRoleAssignments).where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId))).for("update") : [];
+    if (check) await check();
+    if (delegation && delegation.session.expiresAt.getTime() <= Date.now()) throw new AdministrativeDelegationDenied();
     if (replaced.length) await tx.update(userRoleAssignments).set({ active: false, activeUserId: null }).where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId)));
     await tx.update(userRoleAssignments).set({ active: input.active, activeUserId: input.active ? before.userId : null }).where(eq(userRoleAssignments.id, input.assignmentId));
     // Role assignments are an authorization boundary: revoke old sessions.
@@ -2919,13 +2979,16 @@ async function setUserRoleAssignmentActiveInternal(
   });
 }
 
-export async function updateUserProfileAccess(input: { userId: number; active?: boolean; displayName?: string | null; employeeId?: string | null; institutionalId?: string | null; phone?: string | null; jobTitle?: string | null; mfaEnabled?: boolean; accessExpiresAt?: Date | null; actorUserId: number }) {
+export async function updateUserProfileAccess(input: { userId: number; active?: boolean; displayName?: string | null; employeeId?: string | null; institutionalId?: string | null; phone?: string | null; jobTitle?: string | null; mfaEnabled?: boolean; accessExpiresAt?: Date | null; actorUserId: number }, authorization?: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   await db.transaction(async tx => {
+    const check = authorization && await lockGlobalUserAdministration(tx, input.actorUserId, authorization,
+      [input.active === false ? "users.disable" : "users.edit"], input.userId);
     // Serialize access-policy changes against session issuance for this user.
     const beforeUser = (await tx.select().from(users).where(eq(users.id, input.userId)).limit(1).for("update"))[0];
     if (!beforeUser) throw new Error("Usuário não encontrado.");
     const beforeProfile = (await tx.select().from(userProfiles).where(eq(userProfiles.userId, input.userId)).limit(1))[0];
+    if (check) await check();
     if (input.active !== undefined) await tx.update(users).set({ active: input.active }).where(eq(users.id, input.userId));
     if (input.active === false ||
         (input.mfaEnabled !== undefined && input.mfaEnabled !== beforeProfile?.mfaEnabled) ||
