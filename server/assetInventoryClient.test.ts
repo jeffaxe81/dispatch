@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createAssetInventoryClient } from "./assetInventoryClient";
+import { createServer, type RequestListener, type Server } from "node:http";
+import { once } from "node:events";
 
 const identity={tenantId:"tenant-a",userId:"user-dispatch",correlationId:"corr-dispatch-assets-0001"};
 
@@ -34,5 +36,83 @@ describe("M13 AssetInventoryClient",()=>{
     const location=await client.getLocation(identity,"asset-1");
     expect(location).toMatchObject({assetId:"asset-1",latitude:-27.59,longitude:-48.55});
     expect(String(fetcher.mock.calls[0]![0])).toBe("http://motor:3000/api/v1/assets/asset-1/location");
+  });
+});
+
+async function listen(handler: RequestListener) {
+  const server = createServer(handler);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("fixture address unavailable");
+  return { server, url: `http://127.0.0.1:${address.port}` };
+}
+
+async function closeFixture(server: Server) {
+  server.closeAllConnections();
+  await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+}
+
+describe("Asset Inventory outbound transport boundaries", () => {
+  it("rejects 302 GET and 307 POST without forwarding identity or the link body", async () => {
+    let destinationHits = 0;
+    const destination = await listen((_req, res) => {
+      destinationHits++;
+      res.setHeader("content-type", "application/json");
+      res.end('{"id":"unexpected"}');
+    });
+    try {
+      const source = await listen((req, res) => {
+        if (req.url?.endsWith("/direct")) {
+          res.setHeader("content-type", "application/json");
+          res.end('{"id":"direct"}');
+          return;
+        }
+        res.statusCode = req.method === "POST" ? 307 : 302;
+        res.setHeader("location", destination.url + "/target");
+        res.end();
+      });
+      try {
+        const client = createAssetInventoryClient({ baseUrl: source.url, timeoutMs: 1000 });
+        await expect(client.getById(identity, "direct")).resolves.toMatchObject({ id: "direct" });
+        await expect(client.getById(identity, "asset-1")).rejects.toMatchObject({
+          code: "asset_inventory.request_failed", status: 302, retryable: false,
+        });
+        await expect(client.linkDispatchReference(identity, "asset-1", {
+          referenceType: "occurrence", referenceId: "fixture-1", idempotencyKey: "fixture-key",
+        })).rejects.toMatchObject({
+          code: "asset_inventory.request_failed", status: 307, retryable: false,
+        });
+        expect(destinationHits).toBe(0);
+      } finally { await closeFixture(source.server); }
+    } finally { await closeFixture(destination.server); }
+  });
+
+  it("applies the deadline to JSON consumption even when a response ignores abort", async () => {
+    let signal: AbortSignal | null | undefined;
+    const fetcher = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      signal = init?.signal;
+      return new Response(new ReadableStream({ start() { /* deliberately never closes */ } }));
+    });
+    const client = createAssetInventoryClient({ baseUrl: "http://motor:3000", fetcher, timeoutMs: 20 });
+    await expect(client.getById(identity, "asset-1")).rejects.toMatchObject({
+      code: "asset_inventory.unavailable", retryable: true,
+    });
+    expect(signal?.aborted).toBe(true);
+  }, 1000);
+
+  it("rejects URL dot segments before network I/O in every asset-specific operation", async () => {
+    const fetcher = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response("{}"));
+    const client = createAssetInventoryClient({ baseUrl: "http://motor:3000", fetcher });
+    for (const assetId of [".", ".."]) {
+      await expect(client.getById(identity, assetId)).rejects.toMatchObject({ code: "asset_inventory.request_failed", status: 400 });
+      await expect(client.getLocation(identity, assetId)).rejects.toMatchObject({ code: "asset_inventory.request_failed", status: 400 });
+      await expect(client.linkDispatchReference(identity, assetId, {
+        referenceType: "occurrence", referenceId: "fixture-1", idempotencyKey: "fixture-key",
+      })).rejects.toMatchObject({ code: "asset_inventory.request_failed", status: 400 });
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+    await client.getById(identity, "asset/one");
+    expect(String(fetcher.mock.calls[0]?.[0])).toContain("/api/v1/assets/asset%2Fone");
   });
 });

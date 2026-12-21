@@ -76,6 +76,15 @@ function headers(identity: AssetInventoryIdentity): Headers {
   });
 }
 
+function assetPathSegment(assetId: string): string {
+  // encodeURIComponent preserves "." and "..", which URL parsers normalize
+  // as directory traversal rather than opaque asset identifiers.
+  if (assetId === "." || assetId === "..") {
+    throw clientError("asset_inventory.request_failed", "Asset Inventory asset identifier invalid", false, 400);
+  }
+  return encodeURIComponent(assetId);
+}
+
 export function createAssetInventoryClient(options: CreateAssetInventoryClientOptions): AssetInventoryClient {
   const baseUrl = options.baseUrl.replace(/\/$/, "");
   const fetcher = options.fetcher ?? fetch;
@@ -83,22 +92,39 @@ export function createAssetInventoryClient(options: CreateAssetInventoryClientOp
 
   async function request<T>(identity: AssetInventoryIdentity, path: string, init: RequestInit = {}): Promise<T> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(clientError("asset_inventory.unavailable", "Asset Inventory request timed out", true));
+        controller.abort();
+      }, timeoutMs);
+    });
     try {
-      const response = await Promise.race([
-        fetcher(`${baseUrl}${path}`, { ...init, headers: headers(identity), signal: controller.signal }),
-        new Promise<Response>((_, reject) => setTimeout(() => reject(clientError("asset_inventory.unavailable", "Asset Inventory request timed out", true)), timeoutMs)),
+      // The identity headers and link payload must never follow an HTTP
+      // redirect, even when the upstream returns a successful redirected body.
+      return await Promise.race([
+        (async () => {
+          const response = await fetcher(`${baseUrl}${path}`, {
+            ...init, headers: headers(identity), signal: controller.signal, redirect: "manual",
+          });
+          if (response.redirected || (response.status >= 300 && response.status < 400)) {
+            throw clientError("asset_inventory.request_failed", "Asset Inventory redirect rejected", false, response.status);
+          }
+          if (!response.ok) {
+            if (response.status >= 500) throw clientError("asset_inventory.unavailable", "Asset Inventory service unavailable", true, response.status);
+            throw clientError("asset_inventory.request_failed", "Asset Inventory request failed", false, response.status);
+          }
+          // Keep the same deadline through JSON consumption, not just headers.
+          return await response.json() as T;
+        })(),
+        deadline,
       ]);
-      if (!response.ok) {
-        if (response.status >= 500) throw clientError("asset_inventory.unavailable", "Asset Inventory service unavailable", true, response.status);
-        throw clientError("asset_inventory.request_failed", "Asset Inventory request failed", false, response.status);
-      }
-      return await response.json() as T;
     } catch (error) {
       if (error && typeof error === "object" && "code" in error) throw error;
       throw clientError("asset_inventory.unavailable", "Asset Inventory service unavailable", true);
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
+      controller.abort();
     }
   }
 
@@ -114,13 +140,13 @@ export function createAssetInventoryClient(options: CreateAssetInventoryClientOp
       return request<AssetInventorySearchResult>(identity, `/api/v1/assets${suffix}`);
     },
     async getById(identity, assetId) {
-      return request<AssetInventorySummary>(identity, `/api/v1/assets/${encodeURIComponent(assetId)}`);
+      return request<AssetInventorySummary>(identity, `/api/v1/assets/${assetPathSegment(assetId)}`);
     },
     async getLocation(identity, assetId) {
-      return request<AssetInventoryLocation>(identity, `/api/v1/assets/${encodeURIComponent(assetId)}/location`);
+      return request<AssetInventoryLocation>(identity, `/api/v1/assets/${assetPathSegment(assetId)}/location`);
     },
     async linkDispatchReference(identity, assetId, input) {
-      return request<Record<string, unknown>>(identity, `/api/v1/assets/${encodeURIComponent(assetId)}/dispatch-references`, {
+      return request<Record<string, unknown>>(identity, `/api/v1/assets/${assetPathSegment(assetId)}/dispatch-references`, {
         method: "POST",
         body: JSON.stringify({ ...input, source: "dispatch" }),
       });
