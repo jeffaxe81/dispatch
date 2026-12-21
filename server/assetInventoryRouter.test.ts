@@ -3,6 +3,8 @@ import { TRPCError } from "@trpc/server";
 import type { TrpcContext } from "./_core/context";
 
 const mocks = vi.hoisted(() => ({
+  authorizeInventoryBoundary: vi.fn(),
+  requireOperationalSessionIdentity: vi.fn(),
   assertOrganizationPermission: vi.fn(),
   assertTeamScope: vi.fn(),
   requireActiveTenant: vi.fn(),
@@ -13,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   linkDispatchReference: vi.fn(),
 }));
 
+vi.mock("./assetInventoryAuthorization", () => ({ authorizeInventoryBoundary: mocks.authorizeInventoryBoundary }));
+vi.mock("./localAuth", () => ({ requireOperationalSessionIdentity: mocks.requireOperationalSessionIdentity }));
 vi.mock("./accessControl", () => ({
   getAccessSnapshot: async () => ({ hasHistoricQaRole: false }),
   assertOrganizationPermission: mocks.assertOrganizationPermission,
@@ -46,6 +50,8 @@ const forbidden = () => new TRPCError({ code: "FORBIDDEN" });
 describe("Inventory router tenant and occurrence authorization", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    mocks.requireOperationalSessionIdentity.mockResolvedValue({ userId: 94, jti: "a".repeat(64), expiresAt: new Date("2099-01-01") });
+    mocks.authorizeInventoryBoundary.mockImplementation(async input => input.referenceId);
     mocks.requireActiveTenant.mockResolvedValue(22);
     mocks.assertOrganizationPermission.mockResolvedValue(undefined);
     mocks.assertTeamScope.mockResolvedValue(undefined);
@@ -121,5 +127,59 @@ describe("Inventory router tenant and occurrence authorization", () => {
     });
     await expect(caller("agente").linkOccurrence({ assetId: "asset-1", incidentReference: "OCC-22" })).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(mocks.linkDispatchReference).toHaveBeenCalledTimes(1);
+  });
+  it("discards search results when a session is revoked during remote I/O", async () => {
+    mocks.search.mockImplementation(async () => {
+      mocks.authorizeInventoryBoundary.mockRejectedValue(new TRPCError({ code: "UNAUTHORIZED" }));
+      return { items: [{ id: "private-data" }] };
+    });
+    await expect(caller().search({ query: "fixture" })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(mocks.search).toHaveBeenCalledTimes(1);
+    expect(mocks.authorizeInventoryBoundary).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not request location after the detail request loses authorization", async () => {
+    mocks.getById.mockImplementation(async () => {
+      mocks.authorizeInventoryBoundary.mockRejectedValue(forbidden());
+      return { id: "asset-1" };
+    });
+    await expect(caller().detail({ assetId: "asset-1" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(mocks.getLocation).not.toHaveBeenCalled();
+  });
+
+  it("discards both detail and location if authorization is lost during the second GET", async () => {
+    mocks.getLocation.mockImplementation(async () => {
+      mocks.authorizeInventoryBoundary.mockRejectedValue(forbidden());
+      return { assetId: "asset-1", latitude: 1, longitude: 2 };
+    });
+    await expect(caller().detail({ assetId: "asset-1" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(mocks.getLocation).toHaveBeenCalledTimes(1);
+    expect(mocks.authorizeInventoryBoundary).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not issue a POST if the live occurrence or write grant changes after preliminary authorization", async () => {
+    mocks.authorizeInventoryBoundary.mockRejectedValue(forbidden());
+    await expect(caller().linkOccurrence({ assetId: "asset-1", incidentReference: "OCC-22" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(mocks.getIncidentByCodeForTenant).toHaveBeenCalledTimes(1);
+    expect(mocks.authorizeInventoryBoundary).toHaveBeenCalledWith(expect.objectContaining({
+      tenantId: 22, route: "linkOccurrence", referenceId: "OCC-22",
+    }));
+    expect(mocks.linkDispatchReference).not.toHaveBeenCalled();
+  });
+
+  it("does not replay a remote POST if authorization is lost while awaiting its response", async () => {
+    mocks.linkDispatchReference.mockImplementation(async () => {
+      mocks.authorizeInventoryBoundary.mockRejectedValue(forbidden());
+      return { id: "already-committed" };
+    });
+    await expect(caller().linkOccurrence({ assetId: "asset-1", incidentReference: "OCC-22" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(mocks.linkDispatchReference).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves the positive detail path and rejects a missing session before remote I/O", async () => {
+    await expect(caller().detail({ assetId: "asset-1" })).resolves.toMatchObject({ id: "asset-1", latitude: 1, longitude: 2 });
+    mocks.requireOperationalSessionIdentity.mockRejectedValue(new Error("invalid session"));
+    await expect(caller().search({ query: "fixture" })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(mocks.search).not.toHaveBeenCalled();
   });
 });

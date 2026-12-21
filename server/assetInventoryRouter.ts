@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { authorizeInventoryBoundary } from "./assetInventoryAuthorization";
+import { requireOperationalSessionIdentity } from "./localAuth";
+import type { TrpcContext } from "./_core/context";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { assertOrganizationPermission, assertTeamScope } from "./accessControl";
@@ -30,7 +33,7 @@ function correlationIdFrom(header: string | string[] | undefined): string {
 
 type AssetContext = {
   user: Parameters<typeof requireActiveTenant>[0];
-  req: Parameters<typeof requireActiveTenant>[1] & { headers: Record<string, string | string[] | undefined> };
+  req: TrpcContext["req"];
 };
 
 async function identityFor(ctx: AssetContext): Promise<AssetInventoryIdentity> {
@@ -64,6 +67,18 @@ async function authorizedOccurrenceReference(ctx: AssetContext, tenantId: number
   return incident.code;
 }
 
+async function revalidate(ctx: AssetContext, identity: AssetInventoryIdentity,
+  route: "config" | "search" | "detail" | "linkOccurrence", referenceId?: string) {
+  const session = await requireOperationalSessionIdentity(ctx.req, ctx.user.id).catch(() => {
+    throw new TRPCError({ code: "UNAUTHORIZED", message: "Sessão de operação inválida. Entre novamente." });
+  });
+  const currentReference = await authorizeInventoryBoundary({
+    actor: ctx.user, session, tenantId: Number(identity.tenantId), route, referenceId,
+  });
+  if (referenceId !== undefined && currentReference !== referenceId)
+    throw new TRPCError({ code: "CONFLICT", message: "Referência da ocorrência alterada. Atualize o contexto." });
+}
+
 function translateClientError(error: unknown): never {
   const candidate = error as Partial<AssetInventoryClientError>;
   if (candidate.code === "asset_inventory.unavailable") {
@@ -80,13 +95,17 @@ function translateClientError(error: unknown): never {
 
 export const assetInventoryRouter = router({
   config: assetProcedure.query(async ({ ctx }) => {
-    await identityFor(ctx);
+    const identity = await identityFor(ctx);
+    await revalidate(ctx, identity, "config");
     return { enabled: Boolean(ENV.assetInventoryBaseUrl), webUrl: ENV.assetInventoryWebUrl };
   }),
   search: assetProcedure.input(z.object({ query: z.string().trim().min(1).max(200) })).mutation(async ({ ctx, input }) => {
     try {
       const identity = await identityFor(ctx);
-      return await client().search(identity, { query: input.query, page: 1, pageSize: 10 });
+      await revalidate(ctx, identity, "search");
+      const result = await client().search(identity, { query: input.query, page: 1, pageSize: 10 });
+      await revalidate(ctx, identity, "search");
+      return result;
     } catch (error) {
       translateClientError(error);
     }
@@ -95,7 +114,9 @@ export const assetInventoryRouter = router({
     try {
       const identity = await identityFor(ctx);
       const api = client();
+      await revalidate(ctx, identity, "detail");
       const asset = await api.getById(identity, input.assetId);
+      await revalidate(ctx, identity, "detail");
       let location: { latitude: number; longitude: number } | null = null;
       try {
         const found = await api.getLocation(identity, input.assetId);
@@ -104,6 +125,7 @@ export const assetInventoryRouter = router({
         const candidate = error as Partial<AssetInventoryClientError>;
         if (!(candidate.code === "asset_inventory.request_failed" && candidate.status === 404)) throw error;
       }
+      await revalidate(ctx, identity, "detail");
       return { ...asset, ...(location ?? {}) };
     } catch (error) {
       translateClientError(error);
@@ -113,11 +135,16 @@ export const assetInventoryRouter = router({
     try {
       const identity = await identityFor(ctx);
       const referenceId = await authorizedOccurrenceReference(ctx, Number(identity.tenantId), input.incidentReference);
-      return await client().linkDispatchReference(identity, input.assetId, {
+      await revalidate(ctx, identity, "linkOccurrence", referenceId);
+      const result = await client().linkDispatchReference(identity, input.assetId, {
         referenceType: "occurrence",
         referenceId,
         idempotencyKey: `${identity.tenantId}:occurrence:${referenceId}`,
       });
+      // The remote command may already be committed. Do not retry or expose
+      // its result if the local session/grant changed during I/O.
+      await revalidate(ctx, identity, "linkOccurrence", referenceId);
+      return result;
     } catch (error) {
       translateClientError(error);
     }

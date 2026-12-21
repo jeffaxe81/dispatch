@@ -3267,3 +3267,69 @@ describe("R004 dashboard and map permission scope", () => {
     expect((await teamCaller.vehicles.list()).map(row => row.vehicle.id)).toEqual([vehicleA2.id]);
   }, 30_000);
 });
+
+describe("R004 Inventory boundary with real MySQL", () => {
+  it("rechecks persisted incident code, tenant, permissions and session at each local boundary", async () => {
+    const { authorizeInventoryBoundary } = await import("./assetInventoryAuthorization");
+    const { getIncidentByCodeForTenant } = await import("./tenantOperational");
+    const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
+    const [orgA, orgB] = await db.insert(organizations).values([
+      { code: "inv-a-" + suffix, name: "Synthetic A" },
+      { code: "inv-b-" + suffix, name: "Synthetic B" },
+    ]).$returningId();
+    const [role] = await db.insert(accessRoles).values({
+      code: "inv-" + suffix, name: "Synthetic Inventory operator", defaultScope: "organizacao",
+    }).$returningId();
+    const grants: Record<string, number> = {};
+    for (const code of ["occurrences.view", "occurrences.edit"]) {
+      const [existing] = await db.select({ id: accessPermissions.id }).from(accessPermissions).where(eq(accessPermissions.code, code)).limit(1);
+      const permission = existing ?? (await db.insert(accessPermissions).values({
+        code, resource: "occurrences", action: code.split(".")[1],
+      }).$returningId())[0];
+      grants[code] = permission.id;
+      await db.insert(rolePermissions).values({ roleId: role.id, permissionId: permission.id });
+    }
+    const [operator] = await db.insert(users).values({
+      openId: "inv-operator-" + suffix, operationalRole: "operador", passwordHash: syntheticHash,
+    }).$returningId();
+    await assignUserRole({ userId: operator.id, roleId: role.id, organizationId: orgA.id, actorUserId: operator.id });
+    const [actor] = await db.select().from(users).where(eq(users.id, operator.id)).limit(1);
+    const session = identity(operator.id);
+    await registerLocalAuthSession(session, syntheticHash);
+    const code = "inv-occ-" + suffix;
+    const [incident] = await db.insert(incidents).values({
+      code, category: "Synthetic", description: "Synthetic Inventory test", address: "Synthetic address",
+      latitude: "0.0000000", longitude: "0.0000000", createdByUserId: operator.id,
+    }).$returningId();
+    await db.insert(incidentTenantScopes).values({ incidentId: incident.id, organizationId: orgA.id });
+    const read = { actor, session, tenantId: orgA.id, route: "search" as const };
+    const write = { ...read, route: "linkOccurrence" as const, referenceId: code };
+    expect(await getIncidentByCodeForTenant(orgA.id, code)).toMatchObject({ id: incident.id, code });
+    expect(await getIncidentByCodeForTenant(orgB.id, code)).toBeUndefined();
+    expect(await getIncidentByCodeForTenant(orgA.id, code + "-missing")).toBeUndefined();
+    await expect(authorizeInventoryBoundary(read)).resolves.toBeUndefined();
+    await expect(authorizeInventoryBoundary(write)).resolves.toBe(code);
+    await expect(authorizeInventoryBoundary({ ...read, tenantId: orgB.id })).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    // These commits model the competing transaction winning before the next
+    // authorization boundary, while an earlier HTTP request was in flight.
+    await db.update(incidents).set({ status: "despachada" }).where(eq(incidents.id, incident.id));
+    await expect(authorizeInventoryBoundary(write)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await db.update(incidents).set({ status: "triagem" }).where(eq(incidents.id, incident.id));
+    await db.update(incidentTenantScopes).set({ organizationId: orgB.id }).where(eq(incidentTenantScopes.incidentId, incident.id));
+    await expect(authorizeInventoryBoundary(write)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await db.update(incidentTenantScopes).set({ organizationId: orgA.id }).where(eq(incidentTenantScopes.incidentId, incident.id));
+    await db.delete(rolePermissions).where(and(eq(rolePermissions.roleId, role.id), eq(rolePermissions.permissionId, grants["occurrences.edit"])));
+    await expect(authorizeInventoryBoundary(write)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(authorizeInventoryBoundary(read)).resolves.toBeUndefined();
+    await db.insert(rolePermissions).values({ roleId: role.id, permissionId: grants["occurrences.edit"] });
+    await db.delete(rolePermissions).where(and(eq(rolePermissions.roleId, role.id), eq(rolePermissions.permissionId, grants["occurrences.view"])));
+    await expect(authorizeInventoryBoundary(read)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await db.insert(rolePermissions).values({ roleId: role.id, permissionId: grants["occurrences.view"] });
+    await expect(authorizeInventoryBoundary(write)).resolves.toBe(code);
+    await db.update(localAuthSessions).set({ revokedAt: new Date() }).where(eq(localAuthSessions.sessionHash, hashLocalSessionId(session.jti)));
+    await expect(authorizeInventoryBoundary(read)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(authorizeInventoryBoundary(write)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    console.log("AXD_INVENTORY_LOCAL_BOUNDARY_PASS");
+  }, 30_000);
+});
