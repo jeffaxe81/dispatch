@@ -21,9 +21,9 @@ describe("workflow de qualidade do GitHub", () => {
     expect(workflow.name).toBe("Qualidade");
   });
 
-  it("valida PRs empilhadas D-012I/J e push da série J, mantendo execução manual", () => {
+  it("valida PRs empilhadas D-012I/J, integração da Central e push da série J, mantendo execução manual", () => {
     expect(workflow.on).toEqual({
-      pull_request: { branches: ["main", "feat/d012i-*", "feat/d012j-*"] },
+      pull_request: { branches: ["main", "feat/d012i-*", "feat/d012j-*", "integration/f91-f100-central-20261217"] },
       push: { branches: ["main", "feat/d012j-*"] },
       workflow_dispatch: {},
     });
