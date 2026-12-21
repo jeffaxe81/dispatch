@@ -25,3 +25,8 @@
 - Externa: validação institucional do emissor/credenciais e mapeamento de tenants, confirmação de vínculo e replay com o Motor implantado; NO_GO externo. Não há garantia de atomicidade distribuída/cancelamento de comando já recebido pelo Motor.
 - Próxima falha para correção: painel web `client/src/components/AssetContextPanel.tsx` mantém seleção ao iniciar nova pesquisa e permite trocar ativo enquanto vínculo anterior ainda está em andamento; a confirmação tardia pode marcar o ativo/contexto errado. Reproduzir e corrigir com regressões de pesquisa/seleção/vínculo e mudança de ocorrência antes da liberação. Não repetir homologações aprovadas.
 - Rollback: revert do candidato e evidências em branch de integração; sem migration ou alteração de dados.
+
+
+### Homologação final do candidato 20c524b — 2026-12-21
+- [Qualidade 50853278018/job 156955629469](https://github.com/jeffaxe81/dispatch/actions/runs/50853278018/job/156955629469) SUCCESS integral no SHA exato `20c524b0babceb81baa9fe338e99dbd44b73d488`. Logs verificados: 438/438 suítes, 4951/4951 testes, `assetInventoryClient.test.ts` 34/34 e `assetInventoryRouter.test.ts` 17/17, +30 testes totais. Segurança, TypeScript, build, Docker e proteções offline PASS. Diagnóstico runner 156955629234 e recuperação isolada 156955629792 PASS. R7 opcional skipped. R004 prévio preservado sem reexecução manual.
+- Aprovação automatizada não substitui homologação externa institucional; NO_GO externo mantido, sem deploy. Próxima frente: concorrência de busca/seleção/confirmação no painel web.
