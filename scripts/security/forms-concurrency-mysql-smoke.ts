@@ -143,7 +143,7 @@ async function main() {
     assert.deepEqual(await effectCounts(otherId),[0,0,0,0]);
     console.log("PASS: wrong-tenant attachment and finalization rejected without side effects.");
     // Use the production transactional composition and a real durable session.
-    await poolA.execute("UPDATE users SET role='admin', operationalRole='administrador' WHERE id=?",[userId]);
+    await poolA.execute("UPDATE users SET role='admin', operational_role='administrador' WHERE id=?",[userId]);
     const expected={id:userId,role:"admin" as const,operationalRole:"administrador" as const,teamId:null};
     const identity={userId,jti:createHash("sha256").update(randomUUID()).digest("hex"),expiresAt:new Date(Math.floor(Date.now()/1000)*1000+600_000)};
     const sessionHash=hashLocalSessionId(identity.jti);
