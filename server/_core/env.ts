@@ -17,6 +17,7 @@ export const ENV = {
   assetInventoryTimeoutMs: process.env.ASSET_INVENTORY_TIMEOUT_MS ?? "3000",
   assetInventoryHomologationEnabled: process.env.ASSET_INVENTORY_HOMOLOGATION_ENABLED === "true",
   assetInventoryHomologationApiKey: process.env.ASSET_INVENTORY_HOMOLOGATION_API_KEY ?? "",
+  assetInventoryHomologationStatePath: process.env.ASSET_INVENTORY_HOMOLOGATION_STATE_PATH ?? "",
   alrtIngressMode: process.env.ALRT_INGRESS_MODE ?? "desativado",
   alrtIngressApiKey: process.env.ALRT_INGRESS_API_KEY ?? "",
   alrtIngressHmacSecret: process.env.ALRT_INGRESS_HMAC_SECRET ?? "",

@@ -4,6 +4,7 @@ import {
   createAssetInventoryEventConsumer,
 } from "./assetInventoryEventConsumer";
 import type { AssetEventState } from "./assetInventoryEventState";
+import { createSqliteAssetEventState } from "./assetInventorySqliteState";
 
 type Projection = Parameters<Parameters<typeof createAssetInventoryEventConsumer>[0]["upsertProjection"]>[0];
 type AuditEntry = Parameters<Parameters<typeof createAssetInventoryEventConsumer>[0]["audit"]>[0];
@@ -15,6 +16,7 @@ type HomologationOptions = {
   upsertProjection?: (projection: Projection) => Promise<void> | void;
   audit?: (entry: AuditEntry) => Promise<void> | void;
   state?: AssetEventState;
+  statePath?: string;
 };
 
 function safeSecretEquals(expected: string, supplied: string) {
@@ -47,8 +49,11 @@ export function registerAssetInventoryHomologationRoutes(
 ) {
   if (!options.enabled || options.isProduction || !options.apiKey) return false;
 
+  // The application supplies an explicit durable path. Programmatic test fixtures
+  // may inject a state or use the in-memory default. Do not open files if disabled.
+  const state = options.state ?? (options.statePath !== undefined ? createSqliteAssetEventState(options.statePath) : undefined);
   const consumer = createAssetInventoryEventConsumer({
-    state: options.state,
+    state,
     upsertProjection: options.upsertProjection ?? (() => undefined),
     audit: options.audit ?? (() => undefined),
   });

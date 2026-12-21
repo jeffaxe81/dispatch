@@ -144,4 +144,9 @@ describe("HTTP event validation and ordering (F03–F05)", () => {
     });
   });
 
+  it("requires durable path when explicitly configured by runtime, but never opens it in production", () => {
+    const lab = express();
+    expect(() => registerAssetInventoryHomologationRoutes(lab, { enabled: true, isProduction: false, apiKey: "hml-secret", statePath: "" })).toThrow("absolute");
+    expect(registerAssetInventoryHomologationRoutes(express(), { enabled: true, isProduction: true, apiKey: "hml-secret", statePath: "" })).toBe(false);
+  });
 });

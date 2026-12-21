@@ -77,6 +77,7 @@ async function startServer() {
     enabled: ENV.assetInventoryHomologationEnabled,
     isProduction: ENV.isProduction,
     apiKey: ENV.assetInventoryHomologationApiKey,
+    statePath: ENV.assetInventoryHomologationStatePath,
   });
   registerStorageProxy(app);
   app.use(alrtIngressJsonErrorHandler);

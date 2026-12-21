@@ -115,6 +115,9 @@ temp/
 # Database
 *.db
 *.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
 
 # Webdev artifacts (checkpoint zips, migrations, etc.)

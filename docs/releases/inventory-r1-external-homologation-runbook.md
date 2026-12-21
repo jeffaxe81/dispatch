@@ -225,3 +225,35 @@ Se a sessão detectar falha crítica:
 Este runbook prepara a execução operacional. A homologação externa **não deve ser considerada concluída** até existir um run real do workflow contra instâncias reais de homologação com evidências anexadas ao issue #89.
 
 Produção permanece **NO-GO** até autorização específica e separada.
+
+## Persistência local de recibos M15 (laboratório)
+
+Desde o lote de ordenação e deduplicação durável, o runtime não produtivo
+com `ASSET_INVENTORY_HOMOLOGATION_ENABLED=true` exige
+`ASSET_INVENTORY_HOMOLOGATION_STATE_PATH`: caminho absoluto de arquivo
+dedicado `.sqlite`, privado (modo 0600), em volume local persistente, gravável
+pelo usuário do processo. Não compartilhe o arquivo com o Motor, instalações
+distintas, nem execute múltiplas instâncias sobre ele como se fosse um inbox
+distribuído. O endpoint permanece proibido em produção.
+
+O arquivo contém somente fingerprints, versão máxima por tenant/ativo e
+metadados temporários de auditoria pendente, sem armazenar o payload do
+ativo. Não o inclua em artefatos ou logs. Preserve-o na reinicialização e
+nos backups de laboratório. Uma entrega de versão já aplicada pode retornar
+`ignored` com `reason=stale_version`; o harness registra essa distinção, e
+um replay com o mesmo identificador e conteúdo retorna `duplicate`.
+Identificador com conteúdo divergente retorna HTTP 409; envelope inválido
+retorna HTTP 400.
+
+Uma interrupção enquanto a projeção está marcada como `applying` retorna
+HTTP 503 `asset_event.reconciliation_required` para o ativo afetado: não
+apague o recibo, não force replay e não reinicie esperando resolver a
+incerteza. Verifique o efeito da projeção no destino controlado e use o
+processo de reconciliação autorizado (F08 permanece pendente). A SQLite
+persiste recibo e marca de versão, não torna atômicos efeitos externos.
+Múltiplas instâncias e confirmação perdida continuam gates separados.
+
+Rollback: desabilitar a homologação, preservar o arquivo e evidências,
+reverter o código na branch autorizada; não reutilizar o estado com uma
+versão incompatível ou apagar o arquivo para simular sucesso. Não há
+migration MySQL ou acesso direto à base do Motor neste lote.
