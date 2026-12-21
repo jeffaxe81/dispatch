@@ -2,7 +2,7 @@ name: Native mobile auth MySQL 8.4 smoke (isolated)
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "integration/f91-f100-central-20261217"]
     paths:
       - 'server/mobile*'
       - 'drizzle/**'
