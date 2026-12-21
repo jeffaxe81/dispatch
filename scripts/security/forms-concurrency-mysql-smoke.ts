@@ -14,6 +14,8 @@ import { createFormAuditAdapter } from "../../server/forms/formAuditAdapter";
 import { createTransactionalFormsService, listFormAttachmentReconciliationCandidates } from "../../server/forms/formTransactionalService";
 import { lockFormWrite } from "../../server/forms/formWriteAuthorization";
 import { hashLocalSessionId } from "../../server/localAuthSessions";
+import { accessRoles, accessPermissions, rolePermissions, userRoleAssignments } from "../../drizzle/schema";
+import { eq } from "drizzle-orm";
 
 function guardedUrl(): string {
   const url = new URL(process.env.DATABASE_URL ?? "");
@@ -175,14 +177,16 @@ async function main() {
     assert.equal(goodAttempts[0]?.storage_key,uploadedKeys[0]);
     assert.ok(!(await listFormAttachmentReconciliationCandidates({tenantId,limit:100},providerA)).some(x=>x.submissionId===goodId));
     console.log("PASS: exact reserved storage key, attachment, audit and committed reservation agree; live reference excluded from inventory.");
-    const roleId=(await poolA.execute<ResultSetHeader>("INSERT INTO access_roles (code,name,default_scope) VALUES (?,?,'organizacao')",["FC"+suffix,"Synthetic form grant"]))[0].insertId;
-    await poolA.execute("INSERT INTO access_permissions (code,resource,action) VALUES ('forms.fill','forms','fill') ON DUPLICATE KEY UPDATE active=true");
-    await poolA.execute("INSERT INTO role_permissions (role_id,permission_id) SELECT ?,id FROM access_permissions WHERE code='forms.fill'",[roleId]);
-    const grantId=(await poolA.execute<ResultSetHeader>("INSERT INTO user_role_assignments (user_id,role_id,organization_id,active) VALUES (?,?,?,true)",[userId,roleId,foreign.insertId]))[0].insertId;
+    const fixtureDb=drizzle(poolA);
+    const [role]=await fixtureDb.insert(accessRoles).values({code:"FC"+suffix,name:"Synthetic form grant",defaultScope:"organizacao"}).$returningId();
+    await fixtureDb.insert(accessPermissions).values({code:"forms.fill",resource:"forms",action:"fill"}).onDuplicateKeyUpdate({set:{active:true}});
+    const [permission]=await fixtureDb.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,"forms.fill"));
+    await fixtureDb.insert(rolePermissions).values({roleId:role.id,permissionId:permission.id});
+    const [grant]=await fixtureDb.insert(userRoleAssignments).values({userId,roleId:role.id,organizationId:foreign.insertId,active:true}).$returningId();
     const scopedId=await createSubmission();
     await assert.rejects(transactional().submitForm(submit(scopedId,"wrong grant")),/Escopo operacional/);
     assert.deepEqual(await effectCounts(scopedId),[0,0,0,0]);
-    await poolA.execute("UPDATE user_role_assignments SET organization_id=? WHERE id=?",[tenantId,grantId]);
+    await fixtureDb.update(userRoleAssignments).set({organizationId:tenantId}).where(eq(userRoleAssignments.id,grant.id));
     await transactional().submitForm(submit(scopedId,"right grant"));
     assert.deepEqual(await effectCounts(scopedId),[1,1,0,0]);
     console.log("PASS: permission from another tenant is insufficient; grant for actual tenant allows the same mutation.");
