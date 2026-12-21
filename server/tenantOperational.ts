@@ -144,6 +144,16 @@ export async function getIncidentForTenant(tenantId: number, incidentId: number)
     .limit(1))[0];
 }
 
+/** Resolve only persisted occurrence codes owned by the selected tenant. */
+export async function getIncidentByCodeForTenant(tenantId: number, code: string) {
+  const db = await requireDb();
+  return (await db.select({ incident: incidents })
+    .from(incidents)
+    .innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
+    .where(and(eq(incidents.code, code), eq(incidentTenantScopes.organizationId, tenantId)))
+    .limit(1))[0]?.incident;
+}
+
 export async function createIncidentForTenant(tenantId: number, input: Omit<Parameters<typeof createIncident>[0], "organizationId">) {
   if (!Number.isSafeInteger(tenantId) || tenantId <= 0)
     throw new TRPCError({ code: "FORBIDDEN", message: "Tenant operacional inválido." });
