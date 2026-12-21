@@ -252,3 +252,8 @@ AXD-TEST-000007 · Mobile 6c3906a8b7735363ee5b1057cf05413a03ca9c81 · [GPS Andro
 ### F09 — F03–F06 — 2026-12-21
 - Código publicado: `521add7dfaac1ce0646493c7d9c1b36828b4e157` F03/F04/F05; `3aec0a9ff16def408b01b777e67b89ce44d9c54f` F06. 11/11 cenários de probe Node 24/SQLite PASS, inclusive reinicialização em processos independentes. CI [50859843869](https://github.com/jeffaxe81/dispatch/actions/runs/50859843869) em execução; [evidência e limites](./runs/2026-12-21_173716_F09_INVENTORY_EVENT_F03_F06.md).
 - F03–F06 implementadas, aguardando CI integral; ledger SQLite exclusivo da homologação exige caminho persistente privado. F07/F08 e homologação externa continuam abertos; NO_GO produtivo. Workflow opcional de assinatura falhou por acesso ao upstream, sem mudança de credenciais.
+
+
+### Homologação final F03–F06 — 2026-12-21
+- Ajuste do loader nativo SQLite: `fd2c227a2437aa68a1be721bee59d19eb4183905`; 11/11 probe repetido PASS. [Qualidade 50860572888/job 156981033462](https://github.com/jeffaxe81/dispatch/actions/runs/50860572888/job/156981033462) SUCCESS integral, 441/441 suítes, 5013/5013 testes (+35); consumidor 43/43, adapter HTTP 7/7, SQLite 4/4, harness 5/5. Segurança, TypeScript, proteção offline, build e Docker PASS; diagnóstico runner 156981036294 e recuperação isolada 156981033942 PASS; R7 opcional skipped.
+- F03/F04/F05/F06 PASS no escopo da homologação local de instância única. F07/F08, homologação externa real e upstream de assinatura permanecem pendentes; NO_GO produtivo. Nenhum deploy, alteração main/Mobile/Motor, migration MySQL ou força de ref.
