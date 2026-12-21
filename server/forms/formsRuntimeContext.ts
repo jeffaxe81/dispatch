@@ -2,6 +2,9 @@ import { and, eq } from "drizzle-orm";
 import { formSubmissions } from "../../drizzle/formsSchema";
 import { incidentAssignments, teams, type User } from "../../drizzle/schema";
 import { getAccessSnapshot } from "../accessControl";
+import { ENV } from "../_core/env";
+import { requiresManagedProfile } from "../managedProfilePolicy";
+import { mustUseDynamicAuthorization } from "../../shared/homologationProfiles";
 import { assertCanReadIncident } from "../authorization";
 import { getDb } from "../db";
 import { getIncidentForTenant, listAuthorizedTenants } from "../tenantOperational";
@@ -16,7 +19,12 @@ import { createFormsRequestContext, type FormsContextPorts } from "./formsTrpcCo
 
 export type FormsRuntimeDependencies = {
   findTeamOrganizationId(teamId: number): Promise<number | null | undefined>;
-  getAccessSnapshot(userId: number): Promise<{ assignments: unknown[]; permissions: Set<string> }>;
+  getAccessSnapshot(userId: number): Promise<{
+    assignments: unknown[];
+    permissions: Set<string>;
+    hasHistoricQaRole?: boolean;
+    hasAssignmentHistory?: boolean;
+  }>;
   findAuthorizedOrganizationIds?(user: User): Promise<number[]>;
   assertIncidentScope(user: User, tenantId: number, incidentId: string): Promise<void>;
   resolveIncidentStatus?(user: User, tenantId: number, incidentId: string): Promise<string>;
@@ -157,7 +165,17 @@ export function createFormsRuntimeContextFactory(
         assertSubmissionScope: dependencies.assertSubmissionScope,
         hasPermission: async (user, permission: FormPermission) => {
           const snapshot = await dependencies.getAccessSnapshot(user.id);
-          return evaluateFormPermission({ active: user.active, operationalRole: user.operationalRole, hasDynamicAssignments: snapshot.assignments.length > 0, dynamicPermissions: snapshot.permissions }, permission);
+          // Match the transactional authorization boundary: a managed or historic QA
+          // account must never recover legacy grants merely because its last
+          // active assignment was revoked or expired.
+          const usesDynamicRoles = mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole === true) ||
+            requiresManagedProfile({
+              role: user.role,
+              openId: user.openId,
+              ownerOpenId: ENV.ownerOpenId,
+              hasAssignmentHistory: snapshot.hasAssignmentHistory === true,
+            });
+          return evaluateFormPermission({ active: user.active, operationalRole: user.operationalRole, hasDynamicAssignments: usesDynamicRoles, dynamicPermissions: snapshot.permissions }, permission);
         },
       },
       selectedTenantId(ctx.req),
