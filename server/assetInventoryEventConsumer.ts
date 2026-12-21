@@ -62,11 +62,18 @@ function validateEnvelope(event: AssetInventoryEvent) {
 /**
  * Consumidor M15. Mantém apenas uma projeção autorizada do contexto do ativo.
  * Não recebe dependência para alterar estado crítico da ocorrência de forma automática.
- * A deduplicação em memória é o limite desta camada; o adaptador de transporte/persistência
- * pode fornecer durabilidade sem mudar o contrato do consumidor.
+ * A exclusão concorrente e os recibos são locais à instância e voláteis.
+ * Um adaptador durável deve garantir atomicidade/idempotência de efeitos externos,
+ * inclusive em falhas de confirmação e entre reinicializações/instâncias.
  */
 export function createAssetInventoryEventConsumer(dependencies: Dependencies) {
+  // The projection and the audit are separate dependency calls. Remember the
+  // completed projection (or ignored decision) before attempting its audit.
+  // A retry can repair a failed primary audit without applying the projection
+  // again or falsely acknowledging it as a duplicate.
+  type PrimaryAudit = AuditEntry & { result: "processed" | "ignored" };
   const processed = new Set<string>();
+  const pendingAudits = new Map<string, PrimaryAudit>();
   // Reserve the event key synchronously before any I/O. Queued deliveries
   // re-check deduplication after the active delivery has completely settled.
   // Different tenant/event keys remain independent.
@@ -116,38 +123,42 @@ export function createAssetInventoryEventConsumer(dependencies: Dependencies) {
           return { status: "duplicate", eventId: event.eventId };
         }
 
-        if (!PROJECTION_EVENT_TYPES.has(event.eventType)) {
-          processed.add(deduplicationKey);
-          await dependencies.audit({
+        let primaryAudit = pendingAudits.get(deduplicationKey);
+        if (!primaryAudit) {
+          const result = PROJECTION_EVENT_TYPES.has(event.eventType) ? "processed" : "ignored";
+          primaryAudit = {
             tenantId: event.tenantId,
             assetId: event.assetId,
             eventId: event.eventId,
             eventType: event.eventType,
             correlationId: event.correlationId,
-            result: "ignored",
-          });
-          return { status: "ignored", eventId: event.eventId };
+            result,
+          };
+          if (result === "processed") {
+            await dependencies.upsertProjection({
+              tenantId: event.tenantId,
+              assetId: event.assetId,
+              assetVersion: event.assetVersion,
+              eventId: event.eventId,
+              eventType: event.eventType,
+              occurredAt: event.occurredAt,
+              payload: { ...event.payload },
+            });
+          }
+          // Only a successfully returned projection (or an ignored event) can
+          // advance to this phase. A failed audit must never erase this receipt.
+          pendingAudits.set(deduplicationKey, primaryAudit);
         }
 
-        await dependencies.upsertProjection({
-          tenantId: event.tenantId,
-          assetId: event.assetId,
-          assetVersion: event.assetVersion,
-          eventId: event.eventId,
-          eventType: event.eventType,
-          occurredAt: event.occurredAt,
-          payload: { ...event.payload },
-        });
+        // Repeat only the original audit, with its original identity and
+        // correlation. Do not report success until it has acknowledged.
+        // If a sink can commit then throw, it must be idempotent for this
+        // identity/result; these in-memory receipts do not make remote
+        // effects atomic or survive restarts.
+        await dependencies.audit({ ...primaryAudit });
         processed.add(deduplicationKey);
-        await dependencies.audit({
-          tenantId: event.tenantId,
-          assetId: event.assetId,
-          eventId: event.eventId,
-          eventType: event.eventType,
-          correlationId: event.correlationId,
-          result: "processed",
-        });
-        return { status: "processed", eventId: event.eventId };
+        pendingAudits.delete(deduplicationKey);
+        return { status: primaryAudit.result, eventId: primaryAudit.eventId };
       });
     },
   };

@@ -1,7 +1,7 @@
 import express from "express";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { registerAssetInventoryHomologationRoutes } from "./assetInventoryHomologation";
 
@@ -80,5 +80,43 @@ describe("concurrent HTTP inventory deliveries (F01)", () => {
       expect(results.map(r => r.status).sort()).toEqual(["duplicate", "processed"]);
       expect(projectionCount).toBe(1);
     });
+  });
+});
+
+
+describe("HTTP inventory audit recovery (F02)", () => {
+  it("returns 500 before the primary audit succeeds and repairs it on explicit resend", async () => {
+    const projections: unknown[] = [];
+    const audits: string[] = [];
+    let failPrimary = true;
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await withApp(app => registerAssetInventoryHomologationRoutes(app, {
+        enabled: true, isProduction: false, apiKey: "hml-secret",
+        upsertProjection: p => { projections.push(p); },
+        audit: entry => {
+          audits.push(entry.result);
+          if (entry.result === "processed" && failPrimary) {
+            failPrimary = false;
+            throw new Error("fixture audit unavailable");
+          }
+        },
+      }), async baseUrl => {
+        const send = () => fetch(`${baseUrl}/homologation/events`, {
+          method: "POST", headers: { "content-type": "application/json", authorization: "Bearer hml-secret" }, body: JSON.stringify(event),
+        });
+        const failure = await send();
+        expect(failure.status).toBe(500);
+        expect(await failure.json()).toEqual({ code: "asset_event.internal_error" });
+        const recovered = await send();
+        expect(recovered.status).toBe(200);
+        expect(await recovered.json()).toMatchObject({ status: "processed", eventId: event.eventId });
+        const duplicate = await send();
+        expect(duplicate.status).toBe(200);
+        expect(await duplicate.json()).toMatchObject({ status: "duplicate", eventId: event.eventId });
+        expect(projections).toHaveLength(1);
+        expect(audits).toEqual(["processed", "processed", "duplicate"]);
+      });
+    } finally { log.mockRestore(); }
   });
 });
