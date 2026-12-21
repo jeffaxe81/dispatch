@@ -1,7 +1,11 @@
 import { closeSync, constants, fstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { createRequire } from "node:module";
 import type { AssetEventState, PrimaryAudit, Receipt } from "./assetInventoryEventState";
+
+// Load the Node 24 builtin through the native loader: the Vite/Vitest resolver
+// otherwise resolves node:sqlite as a nonexistent userland package.
+const requireBuiltin = createRequire(import.meta.url);
 
 type ReceiptRow = { fingerprint: string; asset_key: string; stage: Receipt["stage"]; audit_json: string | null };
 
@@ -23,6 +27,7 @@ export function createSqliteAssetEventState(filename: string): AssetEventState &
     if (!info.isFile() || (info.mode & 0o077) !== 0) throw new Error("Inventory event state requires a private regular file");
   } finally { closeSync(fd); }
 
+  const { DatabaseSync } = requireBuiltin("node:sqlite") as typeof import("node:sqlite");
   const db = new DatabaseSync(filename);
   function transaction<T>(work: () => T): T {
     db.exec("BEGIN IMMEDIATE");
