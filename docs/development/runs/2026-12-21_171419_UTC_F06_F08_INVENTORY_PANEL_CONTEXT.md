@@ -26,3 +26,8 @@
 ## Próxima falha comprovada
 `server/assetInventoryEventConsumer.ts`: dedup testa Set antes de await upsertProjection, só registra eventId depois. Probe Node com fixture e duas chamadas concorrentes ao consumidor real no SHA base retornou `upsertCalls=2`, status processed/processed; esperado 1 projeção. Próximo lote: deduplicação concorrente, consistência de auditoria e ordenação de versões com testes; avaliar limites de persistência sem afirmar durabilidade distribuída (adaptador atual de homologação). 
 Gates institucionais permanecem NO_GO; cliente não cancela POST já recebido pelo Motor. Revert do candidato é rollback sem migration.
+
+
+### Homologação final do candidato 068e7d1 — 2026-12-21
+- [Qualidade 50855245084/job 156962376653](https://github.com/jeffaxe81/dispatch/actions/runs/50855245084/job/156962376653) SUCCESS integral no SHA exato `068e7d142f5eafd7e065f91030022b60bc36efe2`. Logs verificados: 440/440 suítes, 4965/4965 testes (+14). `AssetContextPanel.test.tsx` 10/10, `assetContextRequestScope.test.ts` 5/5, `IncidentAssetContext.test.tsx` 1/1. Segurança, TypeScript, build, Docker e proteção offline PASS; runner 156962377261 e recuperação isolada 156962377363 PASS; R7 opcional skipped. 
+- Sem deploy e sem alteração das branches protegidas; gates externos NO_GO. Próximo lote: dedup concorrente no consumidor de eventos (projeção duplicada comprovada), ordenação de versões e integridade da auditoria.
