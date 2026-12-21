@@ -11,6 +11,9 @@ import { createFormRepositoryDbAdapter } from "../../server/forms/formRepository
 import { createFormRepository } from "../../server/forms/formRepository";
 import { createFormService, type FormServicePorts } from "../../server/forms/formService";
 import { createFormAuditAdapter } from "../../server/forms/formAuditAdapter";
+import { createTransactionalFormsService, listFormAttachmentReconciliationCandidates } from "../../server/forms/formTransactionalService";
+import { lockFormWrite } from "../../server/forms/formWriteAuthorization";
+import { hashLocalSessionId } from "../../server/localAuthSessions";
 
 function guardedUrl(): string {
   const url = new URL(process.env.DATABASE_URL ?? "");
@@ -139,6 +142,71 @@ async function main() {
     await assert.rejects(rawB.finalizeSubmission({tenantId:foreign.insertId,submissionId:otherId,answers:{notes:"foreign"},submittedByUserId:userId,submittedAt:new Date(),expectedAttachmentIds:[]}),/não encontrada/);
     assert.deepEqual(await effectCounts(otherId),[0,0,0,0]);
     console.log("PASS: wrong-tenant attachment and finalization rejected without side effects.");
+    // Use the production transactional composition and a real durable session.
+    await poolA.execute("UPDATE users SET role='admin', operationalRole='administrador' WHERE id=?",[userId]);
+    const expected={id:userId,role:"admin" as const,operationalRole:"administrador" as const,teamId:null};
+    const identity={userId,jti:createHash("sha256").update(randomUUID()).digest("hex"),expiresAt:new Date(Math.floor(Date.now()/1000)*1000+600_000)};
+    const sessionHash=hashLocalSessionId(identity.jti);
+    await poolA.execute("INSERT INTO local_auth_sessions (session_hash,user_id,expires_at) VALUES (?,?,?)",[sessionHash,userId,identity.expiresAt]);
+    const transactional=(upload?:Parameters<typeof createTransactionalFormsService>[1]["upload"])=>createTransactionalFormsService(tenantId,{
+      ...providerA,authorize:(tx,method,input)=>lockFormWrite(tx,tenantId,expected,identity,method,input),upload,
+    });
+    const atomicId=await createSubmission(),atomicInput=submit(atomicId,"atomic");
+    const duplicateEventId=`submission.submitted:${tenantId}:${atomicId}:${atomicInput.now.getTime()}`;
+    // Force the real unique outbox constraint to fail after the submission
+    // update and audit INSERT. Both must roll back with the failed event.
+    await poolA.execute("INSERT INTO form_domain_events (event_id,tenant_id,event_type,aggregate_type,aggregate_id,actor_user_id,payload,occurred_at) VALUES (?,?,'submission.submitted','submission',?,?,?,?)",
+      [duplicateEventId,tenantId,String(atomicId),userId,"{}",atomicInput.now]);
+    await assert.rejects(transactional().submitForm(atomicInput));
+    assert.equal((await repoA.getSubmission(atomicId))?.status,"in_progress");
+    assert.deepEqual(await effectCounts(atomicId),[0,1,0,0]);
+    await poolA.execute("DELETE FROM form_domain_events WHERE event_id=?",[duplicateEventId]);
+    await transactional().submitForm(atomicInput);
+    assert.deepEqual(await effectCounts(atomicId),[1,1,0,0]);
+    console.log("PASS: real outbox constraint failure rolls back submission and audit; clean retry commits all three.");
+
+    const goodId=await createSubmission();
+    const uploadedKeys:string[]=[];
+    const good=transactional(async key=>{uploadedKeys.push(key);return {key,url:"synthetic"};});
+    await good.uploadAttachment({...attachmentInput,submissionId:goodId});
+    assert.deepEqual(await effectCounts(goodId),[0,0,1,1]);
+    const [goodAttempts]=await poolA.execute<RowDataPacket[]>("SELECT state, storage_key FROM form_attachment_upload_attempts WHERE submission_id=?",[goodId]);
+    assert.equal(goodAttempts[0]?.state,"committed");
+    assert.equal(goodAttempts[0]?.storage_key,uploadedKeys[0]);
+    assert.ok(!(await listFormAttachmentReconciliationCandidates({tenantId,limit:100},providerA)).some(x=>x.submissionId===goodId));
+    console.log("PASS: exact reserved storage key, attachment, audit and committed reservation agree; live reference excluded from inventory.");
+    const roleId=(await poolA.execute<ResultSetHeader>("INSERT INTO access_roles (code,name,default_scope) VALUES (?,?,'organizacao')",["FC"+suffix,"Synthetic form grant"]))[0].insertId;
+    await poolA.execute("INSERT INTO access_permissions (code,resource,action) VALUES ('forms.fill','forms','fill') ON DUPLICATE KEY UPDATE active=true");
+    await poolA.execute("INSERT INTO role_permissions (role_id,permission_id) SELECT ?,id FROM access_permissions WHERE code='forms.fill'",[roleId]);
+    const grantId=(await poolA.execute<ResultSetHeader>("INSERT INTO user_role_assignments (user_id,role_id,organization_id,active) VALUES (?,?,?,true)",[userId,roleId,foreign.insertId]))[0].insertId;
+    const scopedId=await createSubmission();
+    await assert.rejects(transactional().submitForm(submit(scopedId,"wrong grant")),/Escopo operacional/);
+    assert.deepEqual(await effectCounts(scopedId),[0,0,0,0]);
+    await poolA.execute("UPDATE user_role_assignments SET organization_id=? WHERE id=?",[tenantId,grantId]);
+    await transactional().submitForm(submit(scopedId,"right grant"));
+    assert.deepEqual(await effectCounts(scopedId),[1,1,0,0]);
+    console.log("PASS: permission from another tenant is insufficient; grant for actual tenant allows the same mutation.");
+
+
+    const revokedId=await createSubmission(),ioEntered=deferred(),ioRelease=deferred();
+    const suspended=transactional(async key=>{ioEntered.resolve();await ioRelease.promise;return{key,url:"synthetic"};});
+    const pending=suspended.uploadAttachment({...attachmentInput,submissionId:revokedId});
+    const denied=assert.rejects(pending,/revogada|expirada/);
+    await Promise.race([ioEntered.promise,pending.then(()=>{throw new Error("upload did not pause");})]);
+    try {
+      const [reserved]=await poolB.execute<RowDataPacket[]>("SELECT state FROM form_attachment_upload_attempts WHERE submission_id=?",[revokedId]);
+      assert.equal(reserved[0]?.state,"reserved");
+      await poolB.execute("UPDATE local_auth_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE session_hash=?",[sessionHash]);
+    }
+    finally {ioRelease.resolve();}
+    await denied;
+    assert.deepEqual(await effectCounts(revokedId),[0,0,0,0]);
+    const candidates=await listFormAttachmentReconciliationCandidates({tenantId,limit:100},providerA);
+    assert.ok(candidates.some(x=>x.submissionId===revokedId&&x.state==="cleanup_required"));
+    assert.ok(!(await listFormAttachmentReconciliationCandidates({tenantId:foreign.insertId,limit:100},providerA)).some(x=>x.submissionId===revokedId));
+    await assert.rejects(transactional().submitForm(submit(revokedId,"revoked")),/revogada|expirada/);
+    console.log("PASS: logout during provider I/O denies publication and subsequent submit; durable orphan candidate visible only in owning tenant.");
+
   } finally { await Promise.all([poolA.end(),poolB.end()]); }
 }
 main().catch(error=>{console.error(error instanceof Error?error.message:"Forms MySQL smoke failed");process.exitCode=1;});

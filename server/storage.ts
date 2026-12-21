@@ -73,6 +73,16 @@ export async function storagePutReservedProfilePhoto(
   return putAtKnownKey(key, data, contentType, signal);
 }
 
+/** Upload only a freshly reserved, immutable form-attachment key. */
+export async function storagePutReservedFormAttachment(
+  key: string, data: Buffer, contentType: string, signal: AbortSignal,
+): Promise<{ key: string; url: string }> {
+  if (!/^tenants\/[1-9]\d*\/forms\/submissions\/[1-9]\d*\/current\/[A-Za-z][A-Za-z0-9_]{0,119}\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-[A-Za-z0-9._-]{1,120}$/.test(key) ||
+      !["image/jpeg","image/png","image/webp","application/pdf"].includes(contentType))
+    throw new Error("Invalid reserved form attachment storage key or MIME type.");
+  return putAtKnownKey(key, data, contentType, signal);
+}
+
 async function putAtKnownKey(
   key: string,
   data: Buffer | Uint8Array | string,

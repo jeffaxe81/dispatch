@@ -7,6 +7,10 @@ import { getDb } from "../db";
 import { getIncidentForTenant, listAuthorizedTenants } from "../tenantOperational";
 import { evaluateFormPermission, type FormPermission } from "./formAccess";
 import { formsServiceFactory } from "./formsFactory";
+import { createTransactionalFormsService } from "./formTransactionalService";
+import { lockFormWrite } from "./formWriteAuthorization";
+import { requireOperationalSessionIdentity } from "../localAuth";
+import type { Request } from "express";
 import { resolveFormTenantId } from "./formTenantResolver";
 import { createFormsRequestContext, type FormsContextPorts } from "./formsTrpcContext";
 
@@ -21,6 +25,7 @@ export type FormsRuntimeDependencies = {
   assertFieldActivityScope(user: User, tenantId: number, fieldActivityId: string): Promise<void>;
   assertSubmissionScope(user: User, tenantId: number, submissionId: number): Promise<void>;
   createService: FormsContextPorts["createService"];
+  createRequestService?(tenantId:number,user:User,req?:FormsRuntimeRequest):ReturnType<FormsContextPorts["createService"]>;
 };
 
 type FormsRuntimeRequest = { headers?: Record<string, string | string[] | undefined> };
@@ -121,6 +126,15 @@ export function createFormsRuntimeContextFactory(
     assertFieldActivityScope,
     assertSubmissionScope,
     createService: tenantId => formsServiceFactory.createService(tenantId) as ReturnType<FormsContextPorts["createService"]>,
+    createRequestService: (tenantId,user,req) => createTransactionalFormsService(tenantId,{
+      getDb,
+      authorize: async(tx,method,input)=>{
+        if(!req)throw new Error("Sessão de operação obrigatória.");
+        const identity=await requireOperationalSessionIdentity(req as Request,user.id);
+        return lockFormWrite(tx,tenantId,user,identity,method,input);
+      },
+    }),
+
   },
 ) {
   return async function formsRuntimeContext(ctx: { user: User | null; req?: FormsRuntimeRequest }) {
@@ -134,7 +148,7 @@ export function createFormsRuntimeContextFactory(
             return authorizedOrganizationIds((await dependencies.getAccessSnapshot(userId)).assignments);
           },
         }),
-        createService: dependencies.createService,
+        createService: tenantId => ctx.user && dependencies.createRequestService ? dependencies.createRequestService(tenantId,ctx.user,ctx.req) : dependencies.createService(tenantId),
         assertIncidentScope: dependencies.assertIncidentScope,
         resolveIncidentStatus: dependencies.resolveIncidentStatus,
         resolveSubmissionIncidentStatus: dependencies.resolveSubmissionIncidentStatus,

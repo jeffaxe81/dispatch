@@ -1,3 +1,4 @@
+import { evaluateFormPermission, FORM_PERMISSIONS, type FormPermission } from "./forms/formAccess";
 import { and, eq, gt, isNull, or } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { accessPermissions, accessRoles, rolePermissions, teams, userRoleAssignments, type User } from "../drizzle/schema";
@@ -200,8 +201,9 @@ export async function getLockedMutationPermission(
     requiresManagedProfile({role:user.role,openId:user.openId,ownerOpenId:ENV.ownerOpenId,hasAssignmentHistory:history.length>0});
   const grants=selectPermissionGrants(rows.filter(row=>isCurrentGrant(row,now)),permission,
     process.env.AXE_DEPLOYMENT_STAGE,process.env.AXE_HOMOLOGATION_ENABLED);
-  if(!evaluatePermission({active:user.active,operationalRole:user.operationalRole,
-      hasDynamicAssignments:usesDynamicRoles,dynamicPermissions:grants.map(grant=>grant.code)},permission) ||
+  const permissionInput={active:user.active,operationalRole:user.operationalRole,hasDynamicAssignments:usesDynamicRoles,dynamicPermissions:grants.map(grant=>grant.code)};
+  const allowed=(FORM_PERMISSIONS as readonly string[]).includes(permission) ? evaluateFormPermission(permissionInput,permission as FormPermission) : evaluatePermission(permissionInput,permission);
+  if(!allowed ||
      (usesDynamicRoles&&grants.length===0))
     throw new TRPCError({code:"FORBIDDEN",message:"Permissão operacional revogada, expirada ou sem escopo válido."});
   // Optional QA route fence must be evaluated against the same locking read,

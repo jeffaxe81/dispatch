@@ -12,6 +12,7 @@ export default defineConfig({
     "./drizzle/localAuthSessionsSchema.ts",
     "./drizzle/incidentEvidenceUploadSchema.ts",
     "./drizzle/profilePhotoUploadSchema.ts",
+    "./drizzle/formAttachmentUploadSchema.ts",
     "./drizzle/workShiftSchema.ts",
     "./server/mobileAuthorizationCodeSchema.ts",
     "./server/mobileSessionSchema.ts",
