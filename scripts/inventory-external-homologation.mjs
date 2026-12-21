@@ -39,12 +39,12 @@ async function requestJson({ baseUrl, pathname, method = "GET", tenantId, userId
     }
 
     return { ok: response.ok, status: response.status, payload };
-  } catch (error) {
+  } catch {
     return {
       ok: false,
       status: 0,
       payload: null,
-      networkError: error instanceof Error ? error.message : String(error),
+      networkError: "request_failed",
     };
   } finally {
     clearTimeout(timer);
@@ -73,6 +73,48 @@ function isLocalTestFixture(options) {
   }
 }
 
+function nonEmpty(value, max = 300) {
+  return typeof value === "string" && value.length > 0 && value.length <= max &&
+    value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value);
+}
+function validAssetId(id) {
+  return nonEmpty(id, 128) && id !== "." && id !== "..";
+}
+function assetSummary(asset, tenantId, assetId) {
+  return asset && typeof asset === "object" && !Array.isArray(asset) &&
+    asset.tenantId === tenantId && validAssetId(asset.id) &&
+    (assetId === undefined || asset.id === assetId) &&
+    nonEmpty(asset.code) && nonEmpty(asset.name) &&
+    nonEmpty(asset.assetType) && nonEmpty(asset.status);
+}
+function validPage(payload, tenantId) {
+  return payload && Array.isArray(payload.items) && payload.items.length > 0 &&
+    payload.page === 1 && payload.pageSize === 10 &&
+    Number.isSafeInteger(payload.total) && payload.total >= payload.items.length &&
+    payload.totalPages === Math.ceil(payload.total / payload.pageSize) &&
+    payload.items.length <= payload.pageSize &&
+    payload.items.every(item => assetSummary(item, tenantId));
+}
+function validReference(payload, tenantId, assetId, input) {
+  return payload && nonEmpty(payload.id, 128) && payload.tenantId === tenantId &&
+    payload.assetId === assetId && payload.referenceType === input.referenceType &&
+    payload.referenceId === input.referenceId && payload.source === input.source &&
+    payload.idempotencyKey === input.idempotencyKey;
+}
+function motorDenial(response, correlationId) {
+  const payload = response.payload;
+  const code = response.status === 403 ? "authorization.forbidden"
+    : response.status === 404 ? "asset.not_found" : undefined;
+  // 401 alone only establishes missing/invalid authentication, not tenant denial.
+  // Accept the Motor's own correlated, fail-closed error envelope, not a proxy
+  // 404, redirect, or an error body carrying extra asset metadata.
+  return Boolean(code && payload && Object.keys(payload).length === 3 &&
+    payload.envelopeVersion === "1" && payload.correlationId === correlationId &&
+    payload.error && Object.keys(payload.error).length === 3 &&
+    payload.error.code === code && payload.error.message === (response.status === 403 ? "Operation not permitted" : "Asset not found") &&
+    payload.error.retryable === false);
+}
+
 export async function runInventoryExternalHomologation(options) {
   const {
     assetMotorBaseUrl,
@@ -86,166 +128,138 @@ export async function runInventoryExternalHomologation(options) {
   } = options;
 
   if (!isLocalTestFixture(options)) validateInventoryHomologationConfig(options);
+  if (!nonEmpty(tenantA, 128) || !nonEmpty(tenantB, 128) || tenantA === tenantB ||
+      !nonEmpty(userId, 128) || !nonEmpty(incidentReference, 100)) {
+    throw new Error("INVENTORY_PREFLIGHT_IDENTITY_INVALID");
+  }
   const checks = [];
   const correlationIds = [];
+  let assetId;
   const correlation = () => {
     const id = newCorrelationId();
     correlationIds.push(id);
     return id;
   };
-
-  const search = await requestJson({
-    baseUrl: assetMotorBaseUrl,
-    pathname: "/api/v1/assets?query=PST&page=1&pageSize=10",
-    tenantId: tenantA,
-    userId,
-    correlationId: correlation(),
-    timeoutMs,
-    authToken,
+  const report = () => ({
+    status: checks.every(check => check.status === "PASS") ? "PASS" : "FAIL",
+    generatedAt: new Date().toISOString(),
+    ...(assetId ? { assetId, incidentReference } : {}),
+    checks,
+    correlationIds: [...new Set(correlationIds)],
+  });
+  const motor = (pathname, extra = {}) => requestJson({
+    baseUrl: assetMotorBaseUrl, pathname, tenantId: tenantA, userId,
+    correlationId: correlation(), timeoutMs, authToken, ...extra,
   });
 
-  const assetId = search.payload?.items?.[0]?.id;
-  pushCheck(checks, "asset-search", search.ok && Boolean(assetId), { httpStatus: search.status });
-
-  if (!search.ok || !assetId) {
-    pushCheck(checks, "motor-unavailable", search.status === 0, { error: search.networkError || null });
-    return {
-      status: "FAIL",
-      generatedAt: new Date().toISOString(),
-      checks,
-      correlationIds,
-    };
+  const search = await motor("/api/v1/assets?query=PST&page=1&pageSize=10");
+  const searchValid = search.ok && validPage(search.payload, tenantA);
+  pushCheck(checks, "asset-search", searchValid, { httpStatus: search.status });
+  if (!searchValid) {
+    if (search.status === 0) pushCheck(checks, "motor-unavailable", true, { error: "request_failed" });
+    return report();
   }
 
-  const detail = await requestJson({
-    baseUrl: assetMotorBaseUrl,
-    pathname: `/api/v1/assets/${encodeURIComponent(assetId)}`,
-    tenantId: tenantA,
-    userId,
-    correlationId: correlation(),
-    timeoutMs,
-    authToken,
-  });
-  pushCheck(checks, "asset-detail", detail.ok && detail.payload?.id === assetId, { httpStatus: detail.status });
+  assetId = search.payload.items[0].id;
+  const assetPath = `/api/v1/assets/${encodeURIComponent(assetId)}`;
+  const detail = await motor(assetPath);
+  const version = detail.payload?.version;
+  const detailValid = detail.ok && assetSummary(detail.payload, tenantA, assetId) &&
+    Number.isSafeInteger(version) && version > 0 && version <= 2147483647;
+  pushCheck(checks, "asset-detail", detailValid, { httpStatus: detail.status });
+  if (!detailValid) return report();
 
-  const location = await requestJson({
-    baseUrl: assetMotorBaseUrl,
-    pathname: `/api/v1/assets/${encodeURIComponent(assetId)}/location`,
-    tenantId: tenantA,
-    userId,
-    correlationId: correlation(),
-    timeoutMs,
-    authToken,
-  });
-  pushCheck(
-    checks,
-    "asset-location",
-    location.ok && Number.isFinite(location.payload?.latitude) && Number.isFinite(location.payload?.longitude),
-    { httpStatus: location.status },
-  );
+  const location = await motor(assetPath + "/location");
+  const point = location.payload;
+  const locationValid = location.ok && point?.tenantId === tenantA && point?.assetId === assetId &&
+    Number.isFinite(point.latitude) && Math.abs(point.latitude) <= 90 &&
+    Number.isFinite(point.longitude) && Math.abs(point.longitude) <= 180;
+  pushCheck(checks, "asset-location", locationValid, { httpStatus: location.status });
+  if (!locationValid) return report();
 
-  const link = await requestJson({
-    baseUrl: assetMotorBaseUrl,
-    pathname: `/api/v1/assets/${encodeURIComponent(assetId)}/dispatch-references`,
-    method: "POST",
-    tenantId: tenantA,
-    userId,
-    correlationId: correlation(),
-    timeoutMs,
-    authToken,
-    body: {
-      referenceType: "occurrence",
-      externalReference: incidentReference,
-      source: "dispatch-homologation",
-      idempotencyKey: `${tenantA}:occurrence:${incidentReference}`,
-    },
-  });
-  pushCheck(checks, "dispatch-reference-link", link.ok, { httpStatus: link.status });
-
+  // All read identity and negative isolation gates must pass BEFORE any write.
+  const crossCorrelation = correlation();
   const crossTenant = await requestJson({
-    baseUrl: assetMotorBaseUrl,
-    pathname: `/api/v1/assets/${encodeURIComponent(assetId)}`,
-    tenantId: tenantB,
-    userId,
-    correlationId: correlation(),
-    timeoutMs,
-    authToken,
+    baseUrl: assetMotorBaseUrl, pathname: assetPath, tenantId: tenantB, userId,
+    correlationId: crossCorrelation, timeoutMs, authToken,
   });
-  pushCheck(checks, "tenant-isolation", [401, 403, 404].includes(crossTenant.status), { httpStatus: crossTenant.status });
+  const denied = motorDenial(crossTenant, crossCorrelation);
+  pushCheck(checks, "tenant-isolation", denied, { httpStatus: crossTenant.status });
+  if (!denied) return report();
 
-  const eventId = `homologation:${tenantA}:${assetId}:${randomUUID()}`;
+  const reference = {
+    referenceType: "occurrence",
+    referenceId: incidentReference,
+    source: "dispatch",
+    idempotencyKey: `${tenantA}:occurrence:${incidentReference}`,
+  };
+  const referencePath = assetPath + "/dispatch-references";
+  const link = await motor(referencePath, { method: "POST", body: reference });
+  const linked = link.ok && validReference(link.payload, tenantA, assetId, reference);
+  pushCheck(checks, "dispatch-reference-link", linked, { httpStatus: link.status });
+  if (!linked) return report();
+
+  // Deliberate, explicit replay only after a validated acknowledgement.
+  // Never repeat a failed or ambiguous POST.
+  const linkReplay = await motor(referencePath, { method: "POST", body: reference });
+  const sameReference = linkReplay.ok && validReference(linkReplay.payload, tenantA, assetId, reference) &&
+    linkReplay.payload.id === link.payload.id;
+  pushCheck(checks, "dispatch-reference-replay", sameReference, { httpStatus: linkReplay.status });
+  if (!sameReference) return report();
+
+  const listed = await motor(referencePath);
+  const references = listed.payload;
+  const readback = listed.ok && Array.isArray(references) &&
+    references.every(item => item && item.tenantId === tenantA && item.assetId === assetId) &&
+    references.filter(item => item.idempotencyKey === reference.idempotencyKey).length === 1 &&
+    references.some(item => validReference(item, tenantA, assetId, reference) && item.id === link.payload.id);
+  pushCheck(checks, "dispatch-reference-readback", readback, { httpStatus: listed.status });
+  if (!readback) return report();
+
+  // Fixed length avoids exceeding the M15 eventId limit for long tenant/asset IDs.
+  const eventId = `homologation:${randomUUID()}`;
   const baseEvent = {
     eventId,
     eventType: "asset.updated",
     eventVersion: "1",
     tenantId: tenantA,
     assetId,
-    assetVersion: Number(detail.payload?.version ?? detail.payload?.assetVersion ?? 1),
+    assetVersion: version,
     correlationId: correlation(),
     occurredAt: new Date().toISOString(),
-    payload: { code: detail.payload?.code || null, status: detail.payload?.status || null },
+    payload: { code: detail.payload.code, status: detail.payload.status },
   };
 
-  const eventProcessed = await requestJson({
-    baseUrl: dispatchBaseUrl,
-    pathname: "/homologation/events",
-    method: "POST",
-    tenantId: tenantA,
-    userId,
-    correlationId: baseEvent.correlationId,
-    timeoutMs,
-    authToken,
-    body: baseEvent,
+  const deliver = (body, correlationId) => requestJson({
+    baseUrl: dispatchBaseUrl, pathname: "/homologation/events", method: "POST",
+    tenantId: tenantA, userId, correlationId, timeoutMs, authToken, body,
   });
-  // A repeated homologation against the same real asset version should not
-  // force a new projection. Accept an explicit watermark rejection only.
+  const eventProcessed = await deliver(baseEvent, baseEvent.correlationId);
   const primaryEventStatus = eventProcessed.payload?.status;
   const staleVersion = primaryEventStatus === "ignored" && eventProcessed.payload?.reason === "stale_version";
-  pushCheck(checks, "event-processed",
-    eventProcessed.ok && eventProcessed.payload?.eventId === eventId &&
-      (primaryEventStatus === "processed" || staleVersion),
-    { httpStatus: eventProcessed.status, eventStatus: primaryEventStatus ?? null, ...(staleVersion ? { reason: "stale_version" } : {}) });
-
-  const eventReplay = await requestJson({
-    baseUrl: dispatchBaseUrl,
-    pathname: "/homologation/events",
-    method: "POST",
-    tenantId: tenantA,
-    userId,
-    correlationId: baseEvent.correlationId,
-    timeoutMs,
-    authToken,
-    body: baseEvent,
+  const processed = eventProcessed.ok && eventProcessed.payload?.eventId === eventId &&
+    (primaryEventStatus === "processed" || staleVersion);
+  pushCheck(checks, "event-processed", processed, {
+    httpStatus: eventProcessed.status,
+    eventStatus: ["processed", "ignored", "duplicate"].includes(primaryEventStatus) ? primaryEventStatus : null,
+    ...(staleVersion ? { reason: "stale_version" } : {}),
   });
-  pushCheck(checks, "event-replay-idempotent", eventReplay.ok && eventReplay.payload?.status === "duplicate" && eventReplay.payload?.eventId === eventId, { httpStatus: eventReplay.status });
+  if (!processed) return report();
+
+  const eventReplay = await deliver(baseEvent, baseEvent.correlationId);
+  const duplicated = eventReplay.ok && eventReplay.payload?.status === "duplicate" &&
+    eventReplay.payload?.eventId === eventId;
+  pushCheck(checks, "event-replay-idempotent", duplicated, { httpStatus: eventReplay.status });
+  if (!duplicated) return report();
 
   const incompatibleCorrelation = correlation();
-  const incompatible = await requestJson({
-    baseUrl: dispatchBaseUrl,
-    pathname: "/homologation/events",
-    method: "POST",
-    tenantId: tenantA,
-    userId,
-    correlationId: incompatibleCorrelation,
-    timeoutMs,
-    authToken,
-    body: { ...baseEvent, eventId: `${eventId}:v999`, eventVersion: "999", correlationId: incompatibleCorrelation },
-  });
-  pushCheck(
-    checks,
-    "event-unsupported-version-fail-closed",
-    !incompatible.ok && incompatible.payload?.code === "asset_event.unsupported_version",
-    { httpStatus: incompatible.status },
-  );
-
-  return {
-    status: checks.every(check => check.status === "PASS") ? "PASS" : "FAIL",
-    generatedAt: new Date().toISOString(),
-    assetId,
-    incidentReference,
-    checks,
-    correlationIds: [...new Set(correlationIds)],
-  };
+  const incompatible = await deliver({
+    ...baseEvent, eventId: `${eventId}:v999`, eventVersion: "999", correlationId: incompatibleCorrelation,
+  }, incompatibleCorrelation);
+  pushCheck(checks, "event-unsupported-version-fail-closed",
+    incompatible.status === 422 && incompatible.payload?.code === "asset_event.unsupported_version",
+    { httpStatus: incompatible.status });
+  return report();
 }
 
 export function formatMarkdownReport(report) {
@@ -304,3 +318,4 @@ if (isDirectExecution) {
     process.exitCode = 1;
   });
 }
+

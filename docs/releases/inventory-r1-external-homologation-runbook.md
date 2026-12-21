@@ -74,8 +74,8 @@ O harness executa a seguinte sequência:
 1. Pesquisa de ativo no Motor.
 2. Leitura do detalhe do ativo.
 3. Leitura da localização.
-4. Criação idempotente do vínculo com a ocorrência de homologação.
-5. Tentativa de leitura do mesmo ativo pelo tenant B.
+4. Tentativa de leitura do mesmo ativo pelo tenant B, antes de qualquer mutação.
+5. Criação do vínculo com a ocorrência de homologação, replay idempotente e leitura das referências para confirmar uma única gravação.
 6. Envio de evento `asset.updated` versão `1` para o Despacho.
 7. Replay do mesmo evento.
 8. Envio de evento com versão incompatível (`999`).
@@ -85,34 +85,39 @@ O harness executa a seguinte sequência:
 
 ### `asset-search`
 
-**PASS:** pesquisa retorna ao menos um ativo válido do tenant A.  
-**FAIL:** erro HTTP, retorno vazio ou ativo sem identificador.
+**PASS:** página válida e todos os ativos pertencem ao tenant A, com identificadores válidos.  
+**FAIL:** erro HTTP, página inválida, retorno vazio, ID inválido ou qualquer ativo de outro tenant.
 
 ### `asset-detail`
 
-**PASS:** detalhe retorna o mesmo ativo pesquisado.  
-**FAIL:** divergência de ID, autorização inesperada ou erro HTTP.
+**PASS:** detalhe retorna o mesmo tenant e ativo pesquisado com versão inteira positiva compatível com M15.  
+**FAIL:** divergência de identidade/versão, autorização inesperada ou erro HTTP.
 
 ### `asset-location`
 
-**PASS:** latitude e longitude numéricas válidas.  
-**FAIL:** ausência ou formato inválido.
+**PASS:** localização pertence ao mesmo tenant/ativo, com latitude e longitude numéricas dentro dos limites geográficos.  
+**FAIL:** ausência, identidade divergente ou coordenadas inválidas.
 
 ### `dispatch-reference-link`
 
-**PASS:** vínculo é aceito pelo Motor e permanece limitado ao contexto externo da ocorrência.  
-**FAIL:** erro HTTP ou necessidade de acesso direto ao banco do Despacho.
+**PASS:** resposta confirma tenant, ativo, ID do vínculo, referenceType, referenceId, source=dispatch e idempotencyKey enviados segundo o contrato do Motor.  
+**FAIL:** erro HTTP, confirmação incompleta/divergente ou necessidade de acesso direto ao banco do Despacho.
+
+### `dispatch-reference-replay` e `dispatch-reference-readback`
+
+**PASS:** somente após confirmação válida, repetir a mesma solicitação retorna o mesmo ID; leitura das referências confirma exatamente uma com a chave esperada.
+**FAIL:** ID divergente, duplicidade, dado de outro tenant/ativo ou falha de leitura. Não realizar POST após confirmação incerta.
 
 ### `tenant-isolation`
 
-**PASS:** tenant B recebe `401`, `403` ou `404` ao tentar acessar o ativo do tenant A.  
-**FAIL CRÍTICO:** tenant B recebe o ativo ou metadados protegidos.
+**PASS:** antes de qualquer escrita, o pedido cruzado recebe `403 authorization.forbidden` ou `404 asset.not_found` no envelope do Motor, com correlationId correto e mensagem canônica sem metadados adicionais.  
+**FAIL:** HTTP 401 não comprova isolamento; erros genéricos de proxy, divergência de correlação ou retorno de dados protegidos também reprovam o gate. Esse teste demonstra negação do pedido cruzado, não substitui homologação com identidades institucionais distintas.
 
 Qualquer falha de isolamento implica **NO-GO imediato**.
 
 ### `event-processed`
 
-**PASS:** primeira entrega do evento retorna status `processed`.  
+**PASS:** a primeira entrega confirma o eventId com `processed` ou com `ignored` e razão explícita `stale_version` quando a versão já consta no ledger.  
 **FAIL:** contrato rejeitado sem motivo previsto ou processamento inconsistente.
 
 ### `event-replay-idempotent`
@@ -122,12 +127,12 @@ Qualquer falha de isolamento implica **NO-GO imediato**.
 
 ### `event-unsupported-version-fail-closed`
 
-**PASS:** versão não suportada é rejeitada com código `asset_event.unsupported_version`.  
+**PASS:** versão não suportada retorna HTTP 422 com código `asset_event.unsupported_version`.  
 **FAIL CRÍTICO:** versão incompatível é processada como válida.
 
 ## 8. Teste controlado de indisponibilidade do Motor
 
-O workflow principal valida o caminho normal. A degradação deve ser verificada separadamente em homologação, sem alterar produção.
+O workflow principal valida o caminho normal. A execução é interrompida na primeira etapa reprovada; não envia vínculo/evento/replay a partir de resposta inválida ou incerta. O relatório PASS não substitui login institucional nem a validação de efeitos operacionais reais. A degradação deve ser verificada separadamente em homologação, sem alterar produção.
 
 Procedimento recomendado:
 
@@ -306,3 +311,4 @@ somente contra schema descartável de loopback com opt-in. O ambiente
 institucional externo, a implantação, a migração de ledgers existentes e
 uma transação com sistemas externos continuam gates separados. Produção
 permanece NO-GO.
+

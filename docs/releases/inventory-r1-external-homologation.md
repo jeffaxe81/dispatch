@@ -59,8 +59,8 @@ O harness executa os seguintes checks:
 1. pesquisa de ativo no tenant A;
 2. detalhe do ativo;
 3. localização do ativo;
-4. vínculo de referência de ocorrência;
-5. tentativa de leitura do mesmo ativo pelo tenant B, esperando negação por `401`, `403` ou `404`;
+4. tentativa de leitura do mesmo ativo pelo tenant B, esperando negação correlacionada pelo Motor por `403 authorization.forbidden` ou `404 asset.not_found` (HTTP 401 não é evidência suficiente);
+5. vínculo de referência de ocorrência com contrato `referenceId`, `source=dispatch`, replay confirmando o mesmo ID e leitura confirmando uma única referência;
 6. consumo de evento `asset.updated` versão `1`;
 7. replay do mesmo envelope/eventId esperando `duplicate`;
 8. versão incompatível `999`, esperando `asset_event.unsupported_version`;
@@ -74,7 +74,7 @@ Por padrão são gerados:
 - `artifacts/homologation/inventory-external-homologation.json`;
 - `artifacts/homologation/inventory-external-homologation.md`.
 
-O processo termina com código diferente de zero quando o relatório final for `FAIL`.
+O processo termina com código diferente de zero quando o relatório final for `FAIL`. O harness interrompe o fluxo ao primeiro check reprovado: nunca escreve após falha de identidade/isolamento e não repete POST com confirmação ambígua. Respostas de erro e tokens não são copiados para evidências.
 
 ## Contrato do endpoint de eventos de homologação
 
@@ -113,3 +113,4 @@ A sessão pode ser considerada tecnicamente aprovada quando:
 ## CI
 
 A suíte automatizada usa servidor HTTP local/mocks e valida apenas o comportamento do harness e do adaptador. O CI não realiza chamadas ao Motor real nem ao Despacho externo.
+
