@@ -23,3 +23,8 @@ Base registrava evento como processado antes de confirmar auditoria; se audit re
 - Exclusão mútua, dedup e recibos são voláteis e por instância. Não garantem atomicidade distribuída, persistência após restart nem exatamente uma vez se dependências persistirem e então perderem confirmação (F06/F07/F08). Sink durável/idempotente por identidade canônica é necessário para essa garantia; o adapter M15 é exclusivamente de homologação, não produtivo.
 - F03 (versões atrasadas), F04 (envelopes inválidos), F05 (eventId conflitante) continuam abertas nesta lista; não foram alteradas. Próximo lote proposto F03/F04, depois F05 e durabilidade, com evidências específicas.
 - Homologação externa institucional e gate produção NO_GO. Rollback via revert dos dois commits em ordem inversa, sem migration.
+
+
+### Homologação final combinada F01/F02 — 2026-12-21
+- [Qualidade 50857201842/job 156969182679](https://github.com/jeffaxe81/dispatch/actions/runs/50857201842/job/156969182679) SUCCESS integral para SHA `941dbc3ced4682adf406e766f59595356ebd9878`, cujo pai direto é o F01 `e486d1055acdb320969aa8bb46da19429cc81821`. Logs verificados: 440/440 suítes, 4978/4978 testes (+13). Consumidor `assetInventoryEventConsumer.test.ts` 15/15, adapter HTTP `assetInventoryHomologation.test.ts` 5/5. Segurança, TypeScript, build, Docker e proteções offline PASS; runner 156969182710 e recuperação isolada 156969182023 PASS; R7 opcional skipped.
+- F01/F02 PASS no escopo da instância de homologação. F03/F04/F05 e limites F06/F07/F08 mantidos abertos, NO_GO institucional/produtivo. Próximo lote F03/F04, sem repetir os aprovados.
