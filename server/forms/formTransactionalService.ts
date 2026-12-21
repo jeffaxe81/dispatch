@@ -9,7 +9,7 @@ import { createFormAuditAdapter } from "./formAuditAdapter";
 import { createFormsComposition, type FormAttachmentStoreInput } from "./formComposition";
 import { prepareFormAttachment } from "./formAttachments";
 import type { StoredFormAttachment, FormServicePorts } from "./formService";
-import type { FormDb, FormTx, FormWriteAuthorizer, FormWriteMethod } from "./formWriteAuthorization";
+import type { FormDb, FormTx, FormWriteAuthorizer, FormWriteMethod, FormReadMethod, FormWriteCheck } from "./formWriteAuthorization";
 
 type Dependencies = {
   getDb: typeof getDb;
@@ -46,6 +46,20 @@ export function createTransactionalFormsService(tenantId:number,deps:Dependencie
       auth.check();
       return result;
     },{isolationLevel:"read committed"});
+  }
+  /** Hold the same actor, session, grant and target locks until the
+   * tenant-bound read finishes. Never return data on failed revalidation. */
+  async function authorizedRead<T>(method:FormReadMethod,input:{actorUserId:number},query:(service:typeof base,auth:FormWriteCheck)=>Promise<T>):Promise<T>{
+    const d=await db();
+    return d.transaction(async tx=>{
+      const auth=await deps.authorize(tx,method,input);
+      // Snapshot reads use the same connection and avoid taking unnecessary
+      // write locks on template/version rows already protected by tenant scope.
+      const service=composition({getDb:async()=>tx as unknown as FormDb}).service;
+      const result=await query(service,auth);
+      auth.check();
+      return result;
+    },{isolationLevel:"repeatable read"});
   }
   async function uploadAttachment(input:Parameters<typeof base.uploadAttachment>[0]) {
     const d=await db();
@@ -97,6 +111,12 @@ export function createTransactionalFormsService(tenantId:number,deps:Dependencie
   }
   return {
     ...base,
+    list:(input:{actorUserId:number})=>authorizedRead("readCatalog",input,service=>service.list()),
+    get:(input:Parameters<typeof base.get>[0]&{actorUserId:number})=>authorizedRead("readCatalog",input,service=>service.get(input)),
+    forIncident:(input:Parameters<typeof base.forIncident>[0]&{actorUserId:number})=>
+      authorizedRead("readIncident",input,(service,auth)=>service.forIncident({
+        incidentId:input.incidentId,incidentCategory:auth.incidentCategory,
+      })),
     createDraft:(input:Parameters<typeof base.createDraft>[0])=>atomic("createDraft",input),
     updateDraft:(input:Parameters<typeof base.updateDraft>[0])=>atomic("updateDraft",input),
     createNewVersion:(input:Parameters<typeof base.createNewVersion>[0])=>atomic("createNewVersion",input),

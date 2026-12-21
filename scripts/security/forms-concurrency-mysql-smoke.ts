@@ -14,7 +14,9 @@ import { createFormAuditAdapter } from "../../server/forms/formAuditAdapter";
 import { createTransactionalFormsService, listFormAttachmentReconciliationCandidates } from "../../server/forms/formTransactionalService";
 import { lockFormWrite } from "../../server/forms/formWriteAuthorization";
 import { hashLocalSessionId } from "../../server/localAuthSessions";
-import { accessRoles, accessPermissions, rolePermissions, userRoleAssignments } from "../../drizzle/schema";
+import { accessRoles, accessPermissions, rolePermissions, userRoleAssignments, teams, incidents } from "../../drizzle/schema";
+import { incidentTenantScopes } from "../../drizzle/tenantScopeSchema";
+import { formBindings, formSubmissions } from "../../drizzle/formsSchema";
 import { eq } from "drizzle-orm";
 
 function guardedUrl(): string {
@@ -183,6 +185,41 @@ async function main() {
     const [permission]=await fixtureDb.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,"forms.fill"));
     await fixtureDb.insert(rolePermissions).values({roleId:role.id,permissionId:permission.id});
     const [grant]=await fixtureDb.insert(userRoleAssignments).values({userId,roleId:role.id,organizationId:foreign.insertId,active:true}).$returningId();
+    // Actual read boundary: the same actor has a valid tenant selection but
+    // a forms permission from another organization. No catalog or answer data
+    // may be returned on the basis of that unrelated grant.
+    await fixtureDb.insert(accessPermissions).values({code:"forms.view",resource:"forms",action:"view"}).onDuplicateKeyUpdate({set:{active:true}});
+    const [viewPermission]=await fixtureDb.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,"forms.view"));
+    await fixtureDb.insert(rolePermissions).values({roleId:role.id,permissionId:viewPermission.id});
+    const makeTeam=async(code:string,organizationId:number)=>{
+      const [row]=await fixtureDb.insert(teams).values({code:code+suffix,name:"Synthetic team",agency:"CI",organizationId}).$returningId();
+      return row.id;
+    };
+    const teamA=await makeTeam("FA",tenantId),teamB=await makeTeam("FB",tenantId),teamC=await makeTeam("FC",tenantId);
+    const foreignTeam=await makeTeam("FX",foreign.insertId);
+    const makeIncident=async(code:string,organizationId:number,assignedTeamId:number|null)=>{
+      const [row]=await fixtureDb.insert(incidents).values({
+        code:code+suffix,category:"synthetic-category",description:"CI",address:"CI",latitude:"0",longitude:"0",createdByUserId:userId,assignedTeamId,
+      }).$returningId();
+      await fixtureDb.insert(incidentTenantScopes).values({incidentId:row.id,organizationId});
+      return row.id;
+    };
+    const incidentA=await makeIncident("IA",tenantId,teamA),incidentB=await makeIncident("IB",tenantId,teamB),
+      incidentC=await makeIncident("IC",tenantId,teamC),teamless=await makeIncident("IN",tenantId,null),
+      foreignIncident=await makeIncident("IX",foreign.insertId,foreignTeam);
+    const [binding]=await fixtureDb.insert(formBindings).values({tenantId,formId,formVersionId,contextType:"incident_category",
+      contextId:"synthetic-category",createdByUserId:userId}).$returningId();
+    const [spoofBinding]=await fixtureDb.insert(formBindings).values({tenantId,formId,formVersionId,contextType:"incident_category",
+      contextId:"spoofed-category",createdByUserId:userId}).$returningId();
+    for(const [incidentId,notes] of [[incidentA,"A"],[incidentB,"B"],[incidentC,"C"],[teamless,"N"]] as const)
+      await fixtureDb.insert(formSubmissions).values({tenantId,formId,formVersionId,contextType:"incident",contextId:String(incidentId),
+        status:"submitted",answers:{notes},createdByUserId:userId});
+    const readInput=(incidentId:number)=>({incidentId:String(incidentId),actorUserId:userId,incidentCategory:"spoofed-category"});
+    await assert.rejects(transactional().list({actorUserId:userId}),/autorização|escopo/i);
+    await assert.rejects(transactional().get({actorUserId:userId,formId}),/autorização|escopo/i);
+    await assert.rejects(transactional().forIncident(readInput(incidentA)),/autorização|escopo/i);
+    console.log("PASS: catalog and incident response reads reject permission grants belonging only to another tenant.");
+
     const scopedId=await createSubmission();
     await assert.rejects(transactional().submitForm(submit(scopedId,"wrong grant")),/Escopo operacional/);
     assert.deepEqual(await effectCounts(scopedId),[0,0,0,0]);
@@ -190,6 +227,58 @@ async function main() {
     await transactional().submitForm(submit(scopedId,"right grant"));
     assert.deepEqual(await effectCounts(scopedId),[1,1,0,0]);
     console.log("PASS: permission from another tenant is insufficient; grant for actual tenant allows the same mutation.");
+    const ownCatalog=await transactional().list({actorUserId:userId});
+    assert.ok(ownCatalog.some(form=>form.id===formId));
+    assert.equal((await transactional().get({actorUserId:userId,formId})).id,formId);
+    const ownIncident=await transactional().forIncident(readInput(incidentA));
+    assert.deepEqual(ownIncident.submissions.map(row=>row.answers.notes),["A"]);
+    assert.deepEqual(ownIncident.bindings.map(row=>row.id),[binding.id]);
+    assert.ok(!ownIncident.bindings.some(row=>row.id===spoofBinding.id));
+    await assert.rejects(transactional().forIncident(readInput(foreignIncident)),/autorização|escopo/i);
+    console.log("PASS: correct tenant read returns its data and locked incident category; foreign incident and supplied category cannot expand access.");
+
+    // Give forms.fill and forms.view for team A, but responses.view for team B.
+    // A different permission's scope must not deny a valid alternative, nor
+    // authorize an unrelated team or an unassigned incident.
+    await fixtureDb.update(accessRoles).set({defaultScope:"equipe"}).where(eq(accessRoles.id,role.id));
+    await fixtureDb.update(userRoleAssignments).set({teamId:teamA}).where(eq(userRoleAssignments.id,grant.id));
+    const [readRole]=await fixtureDb.insert(accessRoles).values({code:"FR"+suffix,name:"Synthetic response grant",defaultScope:"equipe"}).$returningId();
+    await fixtureDb.insert(accessPermissions).values({code:"forms.responses.view",resource:"forms",action:"responses.view"}).onDuplicateKeyUpdate({set:{active:true}});
+    const [readPermission]=await fixtureDb.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,"forms.responses.view"));
+    await fixtureDb.insert(rolePermissions).values({roleId:readRole.id,permissionId:readPermission.id});
+    await fixtureDb.insert(userRoleAssignments).values({userId,roleId:readRole.id,organizationId:tenantId,teamId:teamB,active:true});
+    assert.ok((await transactional().list({actorUserId:userId})).some(form=>form.id===formId));
+    assert.deepEqual((await transactional().forIncident(readInput(incidentA))).submissions.map(row=>row.answers.notes),["A"]);
+    assert.deepEqual((await transactional().forIncident(readInput(incidentB))).submissions.map(row=>row.answers.notes),["B"]);
+    await assert.rejects(transactional().forIncident(readInput(incidentC)),/autorização|escopo/i);
+    await assert.rejects(transactional().forIncident(readInput(teamless)),/autorização|escopo/i);
+    console.log("PASS: permission alternatives retain their own team grants; third team and unassigned incident denied.");
+
+    // Observe the actual MySQL lock on the target while an authorized read
+    // is paused. A concurrent reassign cannot slide between check and read.
+    const readEntered=deferred(), readRelease=deferred();
+    const pausedReader=createTransactionalFormsService(tenantId,{
+      ...providerA,authorize:async(tx,method,input)=>{
+        const auth=await lockFormWrite(tx,tenantId,expected,identity,method,input);
+        readEntered.resolve();await readRelease.promise;return auth;
+      },
+    });
+    const pendingRead=pausedReader.forIncident(readInput(incidentA));
+    const readComplete=assert.doesNotReject(pendingRead);
+    await Promise.race([readEntered.promise,pendingRead.then(()=>{throw new Error("read did not pause");})]);
+    try{
+      await assert.rejects(poolB.query("SELECT id FROM incidents WHERE id=? FOR UPDATE NOWAIT",[incidentA]),
+        (error:unknown)=>(error as {code?:string}).code==="ER_LOCK_NOWAIT");
+    }finally{readRelease.resolve();}
+    await readComplete;
+    await fixtureDb.update(incidents).set({assignedTeamId:teamC}).where(eq(incidents.id,incidentA));
+    await assert.rejects(transactional().forIncident(readInput(incidentA)),/autorização|escopo/i);
+    console.log("PASS: real target lock serializes incident reassignment; new team scope is checked on the next read.");
+
+    // Restore an organization-wide fill grant for the existing context-free
+    // upload test below; keep the separate response-view role active.
+    await fixtureDb.update(accessRoles).set({defaultScope:"organizacao"}).where(eq(accessRoles.id,role.id));
+    await fixtureDb.update(userRoleAssignments).set({teamId:null}).where(eq(userRoleAssignments.id,grant.id));
 
 
     const revokedId=await createSubmission(),ioEntered=deferred(),ioRelease=deferred();
@@ -209,6 +298,8 @@ async function main() {
     assert.ok(candidates.some(x=>x.submissionId===revokedId&&x.state==="cleanup_required"));
     assert.ok(!(await listFormAttachmentReconciliationCandidates({tenantId:foreign.insertId,limit:100},providerA)).some(x=>x.submissionId===revokedId));
     await assert.rejects(transactional().submitForm(submit(revokedId,"revoked")),/revogada|expirada/);
+    await assert.rejects(transactional().forIncident(readInput(incidentB)),/revogada|expirada/);
+    await assert.rejects(transactional().list({actorUserId:userId}),/revogada|expirada/);
     console.log("PASS: logout during provider I/O denies publication and subsequent submit; durable orphan candidate visible only in owning tenant.");
 
   } finally { await Promise.all([poolA.end(),poolB.end()]); }

@@ -19,6 +19,7 @@ on:
       - 'server/tenantOperational.ts'
       - 'server/accessControl.ts'
       - 'server/accessPolicies.ts'
+      - 'server/forms/**'
       - 'server/_core/trpcCsrf.ts'
       - 'server/_core/cookies.ts'
       - 'shared/const.ts'
@@ -46,6 +47,7 @@ on:
       - 'server/tenantOperational.ts'
       - 'server/accessControl.ts'
       - 'server/accessPolicies.ts'
+      - 'server/forms/**'
       - 'server/_core/trpcCsrf.ts'
       - 'server/_core/cookies.ts'
       - 'shared/const.ts'
@@ -85,7 +87,7 @@ jobs:
       AXE_RUNTIME_ENV: homologation
       AXE_R004_MYSQL_TESTS: 'true'
       # One reviewed Mobile SHA for checkout, build guard and final PWA evidence.
-      EXPECTED_MOBILE_SHA: 4bb59db32c5cd1746b4412184dd2f2d8e4ff1756
+      EXPECTED_MOBILE_SHA: 9bc548c46fa0902734a3f7d08b170f8765581216
       JWT_SECRET: r004-ci-disposable-session-secret-only
       LOCAL_AUTH_BOOTSTRAP_USERNAME: r004_ci_not_used
       LOCAL_AUTH_BOOTSTRAP_PASSWORD: r004-ci-disposable-bootstrap-only
