@@ -273,3 +273,22 @@ describe("Android authorization request parity", () => {
     }
   });
 });
+
+describe("Android text fields at runtime", () => {
+  it("rejects binary and array PKCE values without throwing during verification", () => {
+    for (const value of [[verifier], Buffer.from(verifier)]) {
+      expect(verifyPkceS256(value as unknown as string, challenge)).toBe(false);
+      expect(() => pkceS256Challenge(value as unknown as string)).toThrow();
+    }
+    expect(verifyPkceS256(verifier, Buffer.from(challenge) as unknown as string)).toBe(false);
+  });
+
+  it("requires text for callback state and both device identifiers", () => {
+    expect(() => validateMobileCallback(callback(), {
+      ...config, state: Buffer.from(state) as unknown as string,
+    })).toThrow();
+    const deviceId = Buffer.from(binding.deviceId) as unknown as string;
+    expect(() => validateNativeSessionScope({...binding, deviceId}, principal, now)).toThrow();
+    expect(() => validateNativeSessionScope(binding, {...principal, deviceId}, now)).toThrow();
+  });
+});
