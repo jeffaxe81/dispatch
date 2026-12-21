@@ -173,7 +173,7 @@ export async function runInventoryExternalHomologation(options) {
   });
   pushCheck(checks, "tenant-isolation", [401, 403, 404].includes(crossTenant.status), { httpStatus: crossTenant.status });
 
-  const eventId = `homologation:${tenantA}:${assetId}:${Date.now()}`;
+  const eventId = `homologation:${tenantA}:${assetId}:${randomUUID()}`;
   const baseEvent = {
     eventId,
     eventType: "asset.updated",
@@ -197,7 +197,14 @@ export async function runInventoryExternalHomologation(options) {
     authToken,
     body: baseEvent,
   });
-  pushCheck(checks, "event-processed", eventProcessed.ok && eventProcessed.payload?.status === "processed", { httpStatus: eventProcessed.status });
+  // A repeated homologation against the same real asset version should not
+  // force a new projection. Accept an explicit watermark rejection only.
+  const primaryEventStatus = eventProcessed.payload?.status;
+  const staleVersion = primaryEventStatus === "ignored" && eventProcessed.payload?.reason === "stale_version";
+  pushCheck(checks, "event-processed",
+    eventProcessed.ok && eventProcessed.payload?.eventId === eventId &&
+      (primaryEventStatus === "processed" || staleVersion),
+    { httpStatus: eventProcessed.status, eventStatus: primaryEventStatus ?? null, ...(staleVersion ? { reason: "stale_version" } : {}) });
 
   const eventReplay = await requestJson({
     baseUrl: dispatchBaseUrl,
@@ -210,7 +217,7 @@ export async function runInventoryExternalHomologation(options) {
     authToken,
     body: baseEvent,
   });
-  pushCheck(checks, "event-replay-idempotent", eventReplay.ok && eventReplay.payload?.status === "duplicate", { httpStatus: eventReplay.status });
+  pushCheck(checks, "event-replay-idempotent", eventReplay.ok && eventReplay.payload?.status === "duplicate" && eventReplay.payload?.eventId === eventId, { httpStatus: eventReplay.status });
 
   const incompatibleCorrelation = correlation();
   const incompatible = await requestJson({

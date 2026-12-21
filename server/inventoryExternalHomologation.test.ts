@@ -36,7 +36,7 @@ describe("inventory external homologation harness", () => {
     })).rejects.toThrow("INVENTORY_PREFLIGHT_EXPLICIT_APPROVAL_MISSING");
   });
 
-  it("valida fluxo feliz, tenant isolation, replay e fail-closed", async () => {
+  it.each([false, true])("valida tenant isolation, replay e fail-closed (versão já aplicada: %s)", async alreadyProjected => {
     const { runInventoryExternalHomologation } = await loadHarness();
     const calls: Array<{ url?: string; tenant?: string | string[]; correlation?: string | string[] }> = [];
     const seenEventIds = new Set<string>();
@@ -78,7 +78,7 @@ describe("inventory external homologation harness", () => {
           }
           const duplicate = seenEventIds.has(event.eventId);
           seenEventIds.add(event.eventId);
-          res.end(JSON.stringify({ status: duplicate ? "duplicate" : "processed", eventId: event.eventId }));
+          res.end(JSON.stringify({ status: duplicate ? "duplicate" : alreadyProjected ? "ignored" : "processed", eventId: event.eventId, ...(!duplicate && alreadyProjected ? { reason: "stale_version" } : {}) }));
         });
         return;
       }
@@ -98,6 +98,7 @@ describe("inventory external homologation harness", () => {
       expect(report.status).toBe("PASS");
       expect(report.checks.every((check: { status: string }) => check.status === "PASS")).toBe(true);
       expect(report.correlationIds.length).toBeGreaterThan(0);
+      expect(report.checks.find((check: { name: string }) => check.name === "event-processed")).toMatchObject({ eventStatus: alreadyProjected ? "ignored" : "processed", ...(alreadyProjected ? { reason: "stale_version" } : {}) });
       expect(calls.some(call => call.tenant === "tenant-a")).toBe(true);
       expect(calls.some(call => call.tenant === "tenant-b")).toBe(true);
     });

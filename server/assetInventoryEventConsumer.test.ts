@@ -108,7 +108,7 @@ describe("M15 concurrent event delivery (F01)", () => {
     const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit: vi.fn() });
     const first = consumer.consume(validEvent);
     await expect(consumer.consume({ ...validEvent, tenantId: "tenant-b" })).resolves.toMatchObject({ status: "processed" });
-    await expect(consumer.consume({ ...validEvent, eventId: "fixture-other-event" })).resolves.toMatchObject({ status: "processed" });
+    await expect(consumer.consume({ ...validEvent, eventId: "fixture-other-event", assetId: "fixture-other-asset" })).resolves.toMatchObject({ status: "processed" });
     gate.resolve(undefined);
     await expect(first).resolves.toMatchObject({ status: "processed" });
     expect(upsertProjection).toHaveBeenCalledTimes(3);
@@ -226,5 +226,112 @@ describe("M15 audit recovery after projection (F02)", () => {
     expect(audit.mock.calls.map(([entry]) => [entry.tenantId, entry.result])).toEqual([
       ["tenant-a", "processed"], ["tenant-b", "processed"], ["tenant-a", "processed"],
     ]);
+  });
+});
+
+
+describe("M15 event ordering and validation (F03–F05)", () => {
+  it("ignores an earlier or equal version after applying a newer one", async () => {
+    const writes: number[] = [];
+    const audit = vi.fn();
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection: p => { writes.push(p.assetVersion); }, audit });
+    await consumer.consume({ ...validEvent, eventId: "new-v3", assetVersion: 3 });
+    await expect(consumer.consume(validEvent)).resolves.toMatchObject({ status: "ignored", reason: "stale_version" });
+    await expect(consumer.consume({ ...validEvent, eventId: "same-v3", assetVersion: 3 })).resolves.toMatchObject({ status: "ignored", reason: "stale_version" });
+    await expect(consumer.consume(validEvent)).resolves.toMatchObject({ status: "duplicate" });
+    expect(writes).toEqual([3]);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ result: "ignored", reason: "stale_version" }));
+  });
+
+  it("serializes same-asset versions and ignores the older delivery after the newer projection settles", async () => {
+    const gate = deferred<void>();
+    const writes: number[] = [];
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection: async p => { writes.push(p.assetVersion); if (p.assetVersion === 3) await gate.promise; }, audit: vi.fn() });
+    const newest = consumer.consume({ ...validEvent, eventId: "new-v3", assetVersion: 3 });
+    const old = consumer.consume(validEvent);
+    await Promise.resolve();
+    expect(writes).toEqual([3]);
+    gate.resolve(undefined);
+    await expect(newest).resolves.toMatchObject({ status: "processed" });
+    await expect(old).resolves.toMatchObject({ status: "ignored", reason: "stale_version" });
+    expect(writes).toEqual([3]);
+  });
+
+  it("does not regress a watermark while the primary audit awaits retry", async () => {
+    const writes: number[] = [];
+    const audit = vi.fn().mockRejectedValueOnce(new Error("audit unavailable")).mockResolvedValue(undefined);
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection: p => { writes.push(p.assetVersion); }, audit });
+    const newer = { ...validEvent, eventId: "new-v3", assetVersion: 3 };
+    await expect(consumer.consume(newer)).rejects.toThrow("audit unavailable");
+    await expect(consumer.consume(validEvent)).resolves.toMatchObject({ status: "ignored", reason: "stale_version" });
+    await expect(consumer.consume(newer)).resolves.toMatchObject({ status: "processed" });
+    expect(writes).toEqual([3]);
+  });
+
+  it("does not advance a watermark if the higher projection failed", async () => {
+    const upsertProjection = vi.fn().mockRejectedValueOnce(new Error("failed before commit")).mockResolvedValue(undefined);
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit: vi.fn() });
+    await expect(consumer.consume({ ...validEvent, eventId: "new-v3", assetVersion: 3 })).rejects.toThrow("failed before commit");
+    await expect(consumer.consume(validEvent)).resolves.toMatchObject({ status: "processed" });
+    expect(upsertProjection).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    null, [], { ...validEvent, tenantId: 123 }, { ...validEvent, eventId: " " },
+    { ...validEvent, assetVersion: 0 }, { ...validEvent, assetVersion: 1.5 },
+    { ...validEvent, assetVersion: 2147483648 }, { ...validEvent, occurredAt: "not-date" },
+    { ...validEvent, occurredAt: "2026-02-30T00:00:00Z" }, { ...validEvent, payload: [] },
+    { ...validEvent, payload: { n: Infinity } }, { ...validEvent, payload: { assetId: "other" } },
+    { ...validEvent, payload: { version: 99 } }, { ...validEvent, extra: "unexpected" },
+    { ...validEvent, correlationId: "x" }, { ...validEvent, eventId: "x\u0000y" },
+  ])("rejects invalid input %# before projection or audit", async input => {
+    const upsertProjection = vi.fn();
+    const audit = vi.fn();
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit });
+    await expect(consumer.consume(input)).rejects.toMatchObject({ code: "asset_event.invalid" });
+    expect(upsertProjection).not.toHaveBeenCalled();
+    expect(audit).not.toHaveBeenCalled();
+  });
+
+  it("accepts actual Motor-style payload and JSON key reordering with a new delivery correlation", async () => {
+    const upsertProjection = vi.fn();
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit: vi.fn() });
+    const payload = { assetId: validEvent.assetId, version: 2, technicalData: { b: [1, 2], a: "x" } };
+    await expect(consumer.consume({ ...validEvent, payload })).resolves.toMatchObject({ status: "processed" });
+    await expect(consumer.consume({ ...validEvent, correlationId: "fixture-new-correlation", payload: { technicalData: { a: "x", b: [1, 2] }, version: 2, assetId: validEvent.assetId } })).resolves.toMatchObject({ status: "duplicate" });
+    expect(upsertProjection).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { assetId: "other" }, { assetVersion: 3 }, { eventType: "asset.created" },
+    { occurredAt: "2026-09-12T18:31:00.000Z" }, { payload: { code: "changed" } },
+  ])("rejects conflicting reuse of event identity %#", async mutation => {
+    const upsertProjection = vi.fn();
+    const audit = vi.fn();
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit });
+    await consumer.consume(validEvent);
+    await expect(consumer.consume({ ...validEvent, ...mutation })).rejects.toMatchObject({ code: "asset_event.conflict" });
+    expect(upsertProjection).toHaveBeenCalledTimes(1);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ result: "rejected" }));
+  });
+
+  it("does not hijack a pending original audit with conflicting content", async () => {
+    const audit = vi.fn().mockRejectedValueOnce(new Error("audit unavailable")).mockResolvedValue(undefined);
+    const upsertProjection = vi.fn();
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit });
+    await expect(consumer.consume(validEvent)).rejects.toThrow("audit unavailable");
+    await expect(consumer.consume({ ...validEvent, assetId: "other" })).rejects.toMatchObject({ code: "asset_event.conflict" });
+    await expect(consumer.consume(validEvent)).resolves.toMatchObject({ status: "processed" });
+    expect(audit.mock.calls[2]?.[0]).toMatchObject({ assetId: validEvent.assetId, result: "processed" });
+    expect(upsertProjection).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains the original identity binding after a projection failure", async () => {
+    const upsertProjection = vi.fn().mockRejectedValueOnce(new Error("projection unavailable")).mockResolvedValue(undefined);
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit: vi.fn() });
+    await expect(consumer.consume(validEvent)).rejects.toThrow("projection unavailable");
+    await expect(consumer.consume({ ...validEvent, assetVersion: 3 })).rejects.toMatchObject({ code: "asset_event.conflict" });
+    await expect(consumer.consume(validEvent)).resolves.toMatchObject({ status: "processed" });
+    expect(upsertProjection).toHaveBeenCalledTimes(2);
   });
 });

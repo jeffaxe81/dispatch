@@ -2,8 +2,8 @@ import type { Express, Request } from "express";
 import { timingSafeEqual } from "node:crypto";
 import {
   createAssetInventoryEventConsumer,
-  type AssetInventoryEvent,
 } from "./assetInventoryEventConsumer";
+import type { AssetEventState } from "./assetInventoryEventState";
 
 type Projection = Parameters<Parameters<typeof createAssetInventoryEventConsumer>[0]["upsertProjection"]>[0];
 type AuditEntry = Parameters<Parameters<typeof createAssetInventoryEventConsumer>[0]["audit"]>[0];
@@ -14,6 +14,7 @@ type HomologationOptions = {
   apiKey: string;
   upsertProjection?: (projection: Projection) => Promise<void> | void;
   audit?: (entry: AuditEntry) => Promise<void> | void;
+  state?: AssetEventState;
 };
 
 function safeSecretEquals(expected: string, supplied: string) {
@@ -47,6 +48,7 @@ export function registerAssetInventoryHomologationRoutes(
   if (!options.enabled || options.isProduction || !options.apiKey) return false;
 
   const consumer = createAssetInventoryEventConsumer({
+    state: options.state,
     upsertProjection: options.upsertProjection ?? (() => undefined),
     audit: options.audit ?? (() => undefined),
   });
@@ -58,7 +60,7 @@ export function registerAssetInventoryHomologationRoutes(
     }
 
     try {
-      const result = await consumer.consume(req.body as AssetInventoryEvent);
+      const result = await consumer.consume(req.body);
       res.status(200).json(result);
     } catch (error) {
       const code = errorCode(error);
@@ -70,10 +72,16 @@ export function registerAssetInventoryHomologationRoutes(
         res.status(400).json({ code });
         return;
       }
-      console.error("Asset inventory homologation adapter failure", {
-        code,
-        correlationId: req.body?.correlationId ?? null,
-      });
+      if (code === "asset_event.conflict") {
+        res.status(409).json({ code });
+        return;
+      }
+      if (code === "asset_event.reconciliation_required") {
+        res.status(503).json({ code });
+        return;
+      }
+      // Never log unvalidated envelope contents or dependency error details.
+      console.error("Asset inventory homologation adapter failure", { code: "asset_event.internal_error" });
       res.status(500).json({ code: "asset_event.internal_error" });
     }
   });

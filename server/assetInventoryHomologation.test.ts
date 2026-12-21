@@ -120,3 +120,28 @@ describe("HTTP inventory audit recovery (F02)", () => {
     } finally { log.mockRestore(); }
   });
 });
+
+
+describe("HTTP event validation and ordering (F03–F05)", () => {
+  it("rejects invalid input, conflicting event IDs, and ignores late versions with explicit reason", async () => {
+    const upsertProjection = vi.fn();
+    await withApp(app => registerAssetInventoryHomologationRoutes(app, {
+      enabled: true, isProduction: false, apiKey: "hml-secret", upsertProjection,
+    }), async baseUrl => {
+      const send = (body: unknown) => fetch(`${baseUrl}/homologation/events`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer hml-secret" }, body: JSON.stringify(body) });
+      const invalid = await send({ ...event, occurredAt: "invalid", payload: [] });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toEqual({ code: "asset_event.invalid" });
+      const accepted = await send(event);
+      expect(accepted.status).toBe(200);
+      const conflict = await send({ ...event, assetVersion: 3 });
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toEqual({ code: "asset_event.conflict" });
+      const late = await send({ ...event, eventId: "hml:older-event", assetVersion: 1 });
+      expect(late.status).toBe(200);
+      expect(await late.json()).toMatchObject({ status: "ignored", reason: "stale_version" });
+      expect(upsertProjection).toHaveBeenCalledTimes(1);
+    });
+  });
+
+});
