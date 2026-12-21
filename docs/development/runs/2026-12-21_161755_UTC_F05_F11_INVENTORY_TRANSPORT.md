@@ -14,3 +14,7 @@ A rota de Inventário registrada em rootRouter usa assetInventoryClient. O clien
 ## CI e gate
 - [Qualidade 50844057101/job 156923493368](https://github.com/jeffaxe81/dispatch/actions/runs/50844057101/job/156923493368): segurança e TypeScript PASS; testes/build em execução/pendente. Runner PASS. Recuperação em execução. R7 opcional skipped.
 - Não executar novamente a matriz Android e MySQL histórica sem necessidade; o candidato anterior foi homologado integralmente no seu escopo. Nenhuma alteração Mobile, main ou deploy. Gates externos Central 0/3, Mobile 0/4 e aceite/revisão pendentes. Produção NO_GO. Próxima ação: verificar os testes/build do SHA corretivo e revisar escopo de autorização do Inventário em lote separado, somente falhas comprovadas.
+
+
+### 2026-12-21 16:21 UTC — conclusão do workflow corretivo
+[Qualidade 50844057101/job 156923493368](https://github.com/jeffaxe81/dispatch/actions/runs/50844057101/job/156923493368) SUCCESS no SHA `df2ba7c0cdb9d27df4bf48db55dec5bf16192939`: 437/437 suítes e 4907/4907 testes (logs 16:19:58 UTC), incluindo 7/7 assetInventoryClient.test.ts; segurança, TypeScript, build, empacotamento Docker PASS. Recuperação isolada job 156923493840 e diagnóstico runner 156923493925 PASS; R7 opcional skipped. Homologado o escopo do cliente HTTP contra fixtures, não o provedor real. Sem repetição da matriz Android ou R004 aprovadas; gates externos e produção NO_GO. Próxima prioridade: revisão de autorização e escopo efetivo do Inventário, somente correções comprovadas.
