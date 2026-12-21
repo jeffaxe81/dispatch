@@ -257,3 +257,52 @@ Rollback: desabilitar a homologação, preservar o arquivo e evidências,
 reverter o código na branch autorizada; não reutilizar o estado com uma
 versão incompatível ou apagar o arquivo para simular sucesso. Não há
 migration MySQL ou acesso direto à base do Motor neste lote.
+
+
+## F07/F08 — modo compartilhado MySQL (laboratório)
+
+O backend SQLite mantém o suporte a laboratório **único** e agora retém
+lock exclusivo do arquivo enquanto aberto. Uma segunda instância com o
+mesmo arquivo falha na abertura; use MySQL para concorrência entre
+instâncias. Não compartilhe SQLite por rede nem use arquivos independentes
+para simular um inbox distribuído.
+
+Para o modo compartilhado, provisionar apenas em banco **novo, exclusivo de
+homologação do Despacho**, chamado `dispatch_m15_homologation`, as três
+tabelas InnoDB de [dispatch-m15-homologation.sql](sql/dispatch-m15-homologation.sql).
+Não é migration automática da base principal, nem acesso ao banco do Motor.
+O usuário exclusivo `dispatch_m15_hml` precisa somente de SELECT, INSERT e
+UPDATE nessas tabelas em runtime; a criação é administrativa e separada.
+Configurar `DISPATCH_M15_HOMOLOGATION_MYSQL_URL` no secret manager do
+laboratório, com a mesma base em todas as instâncias (TLS com verificação
+de identidade para hosts não loopback), e deixar
+`ASSET_INVENTORY_HOMOLOGATION_STATE_PATH` vazio. Nunca usar credenciais
+ou DSN de produção. Os dois modos são mutuamente exclusivos.
+
+O modo compartilhado persiste apenas metadados: hash do par tenant/evento,
+fingerprint imutável, watermark monotônico tenant/ativo e auditoria
+sanitizada da entrega. Não armazena payload do ativo nem altera estado de
+ocorrência; não executa callbacks externos. Recibo, versão e auditoria
+primária são confirmados na mesma transação MySQL. A repetição do envelope
+original após perda do ACK da transação retorna duplicado se o commit
+ocorreu, ou aplica uma única vez se foi revertido. Resposta 503 não autoriza
+um novo identificador; reenvie com o mesmo conteúdo e ID. Falhas de
+conexão/lock/commit não provocam retry interno.
+
+Não alternar de SQLite para MySQL sobre entregas em andamento nem iniciar
+uma base vazia como se preservasse os recibos anteriores: interromper
+ingresso, preservar ledger original e reconciliar o histórico antes de
+qualquer mudança; o ensaio automatizado usa um schema descartável novo.
+Em callbacks externos personalizados do consumidor local, somente
+`ProjectionNotAppliedError` representa prova explícita de ausência de
+efeito (por exemplo rollback confirmado). Qualquer outro erro deixa o
+ativo em estado applying/reconciliação, inclusive após reinício. Não há
+reconciliação automática de efeitos de sistemas externos arbitrários.
+
+O workflow isolado `Inventory M15 concurrency MySQL 8.4 (isolated)` testa
+dois pools independentes, concorrência, isolamento, commit confirmado com
+ACK sinteticamente perdido e rollback real antes do commit. O teste roda
+somente contra schema descartável de loopback com opt-in. O ambiente
+institucional externo, a implantação, a migração de ledgers existentes e
+uma transação com sistemas externos continuam gates separados. Produção
+permanece NO-GO.

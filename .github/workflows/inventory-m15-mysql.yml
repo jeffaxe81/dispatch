@@ -1,0 +1,53 @@
+name: Inventory M15 concurrency MySQL 8.4 (isolated)
+on:
+  push:
+    branches: ["integration/master-30-frentes"]
+    paths:
+      - 'server/assetInventoryMysqlHomologation.ts'
+      - 'scripts/security/inventory-m15-mysql-smoke.ts'
+      - 'docs/releases/sql/dispatch-m15-homologation.sql'
+      - '.github/workflows/inventory-m15-mysql.yml'
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: inventory-m15-mysql-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  m15-mysql:
+    if: github.ref == 'refs/heads/integration/master-30-frentes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: "true"
+      NODE_ENV: test
+      AXE_M15_MYSQL_TESTS: "true"
+      DISPATCH_M15_HOMOLOGATION_MYSQL_URL: mysql://dispatch_m15_hml:ci-only-disposable-m15@127.0.0.1:3306/dispatch_m15_homologation
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-disposable-m15-root
+          MYSQL_DATABASE: dispatch_m15_homologation
+          MYSQL_USER: dispatch_m15_hml
+          MYSQL_PASSWORD: ci-only-disposable-m15
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci-only-disposable-m15-root --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: corepack enable
+      - run: corepack pnpm install --frozen-lockfile
+      - name: Exercise real concurrent and ambiguous commits
+        run: corepack pnpm exec tsx scripts/security/inventory-m15-mysql-smoke.ts

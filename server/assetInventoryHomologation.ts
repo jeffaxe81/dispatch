@@ -5,6 +5,7 @@ import {
 } from "./assetInventoryEventConsumer";
 import type { AssetEventState } from "./assetInventoryEventState";
 import { createSqliteAssetEventState } from "./assetInventorySqliteState";
+import { createM15HomologationPool, createMysqlAssetInventoryConsumer } from "./assetInventoryMysqlHomologation";
 
 type Projection = Parameters<Parameters<typeof createAssetInventoryEventConsumer>[0]["upsertProjection"]>[0];
 type AuditEntry = Parameters<Parameters<typeof createAssetInventoryEventConsumer>[0]["audit"]>[0];
@@ -17,6 +18,7 @@ type HomologationOptions = {
   audit?: (entry: AuditEntry) => Promise<void> | void;
   state?: AssetEventState;
   statePath?: string;
+  mysqlUrl?: string;
 };
 
 function safeSecretEquals(expected: string, supplied: string) {
@@ -51,12 +53,16 @@ export function registerAssetInventoryHomologationRoutes(
 
   // The application supplies an explicit durable path. Programmatic test fixtures
   // may inject a state or use the in-memory default. Do not open files if disabled.
-  const state = options.state ?? (options.statePath !== undefined ? createSqliteAssetEventState(options.statePath) : undefined);
-  const consumer = createAssetInventoryEventConsumer({
-    state,
-    upsertProjection: options.upsertProjection ?? (() => undefined),
-    audit: options.audit ?? (() => undefined),
-  });
+  if (options.mysqlUrl && (options.statePath || options.state || options.upsertProjection || options.audit)) {
+    throw new Error("M15 MySQL mode cannot be combined with SQLite or external sinks");
+  }
+  const consumer = options.mysqlUrl
+    ? createMysqlAssetInventoryConsumer(createM15HomologationPool(options.mysqlUrl))
+    : createAssetInventoryEventConsumer({
+      state: options.state ?? (options.statePath !== undefined ? createSqliteAssetEventState(options.statePath) : undefined),
+      upsertProjection: options.upsertProjection ?? (() => undefined),
+      audit: options.audit ?? (() => undefined),
+    });
 
   app.post("/homologation/events", async (req, res) => {
     if (!safeSecretEquals(options.apiKey, homologationKey(req))) {
@@ -93,3 +99,4 @@ export function registerAssetInventoryHomologationRoutes(
 
   return true;
 }
+

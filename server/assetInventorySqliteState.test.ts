@@ -80,8 +80,20 @@ describe("durable M15 state (F06)", () => {
     });
   });
 
+  it("rejects a second SQLite runtime while the first owns the ledger", async () => {
+    await withFile(async file => {
+      const first = createSqliteAssetEventState(file);
+      try {
+        expect(() => createSqliteAssetEventState(file)).toThrow();
+      } finally { first.close(); }
+      const reopened = createSqliteAssetEventState(file);
+      reopened.close();
+    });
+  }, 12000);
+
   it("rejects empty or relative state paths", () => {
     expect(() => createSqliteAssetEventState("")).toThrow("absolute");
     expect(() => createSqliteAssetEventState("relative.sqlite")).toThrow("absolute");
   });
 });
+

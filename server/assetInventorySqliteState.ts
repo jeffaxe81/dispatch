@@ -41,7 +41,10 @@ export function createSqliteAssetEventState(filename: string): AssetEventState &
     }
   }
   try {
-    db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
+    // A SQLite ledger is for ONE process only. Hold the database lock until
+    // close/crash so two runtimes cannot concurrently recover one audit.
+    // Multiple Central instances must select the shared MySQL mode.
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
     transaction(() => {
       const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
       if (version === 0) {
@@ -110,3 +113,4 @@ export function createSqliteAssetEventState(filename: string): AssetEventState &
     throw error;
   }
 }
+

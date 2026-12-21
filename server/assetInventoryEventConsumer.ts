@@ -26,6 +26,10 @@ export type AssetInventoryEventResult = {
   reason?: "stale_version";
 };
 
+/** Only raise this when the sink has authoritative proof no effect committed.
+ * A timeout, disconnect, or ordinary Error is NOT such proof. */
+export class ProjectionNotAppliedError extends Error {}
+
 const SUPPORTED_ENVELOPE_VERSION = "1";
 const PROJECTION_EVENT_TYPES = new Set(["asset.created", "asset.updated"]);
 
@@ -45,6 +49,18 @@ function keyedLock() {
   };
 }
 
+// Consumers using the very same state object must share locks. Distinct
+// processes use the dedicated MySQL transaction or the exclusive local file.
+const locksByState = new WeakMap<AssetEventState, { lockEvent: ReturnType<typeof keyedLock>; lockAsset: ReturnType<typeof keyedLock> }>();
+function stateLocks(state: AssetEventState) {
+  let locks = locksByState.get(state);
+  if (!locks) {
+    locks = { lockEvent: keyedLock(), lockAsset: keyedLock() };
+    locksByState.set(state, locks);
+  }
+  return locks;
+}
+
 function auditEntry(event: AssetInventoryEvent, result: AuditEntry["result"]): AuditEntry {
   return { tenantId: event.tenantId, assetId: event.assetId, eventId: event.eventId,
     eventType: event.eventType, correlationId: event.correlationId, result };
@@ -53,13 +69,12 @@ function auditEntry(event: AssetInventoryEvent, result: AuditEntry["result"]): A
 /**
  * M15 keeps only integration receipts and version metadata. The caller must
  * supply an idempotent projection/audit sink for lost external acknowledgements.
- * Local locks are per consumer; a durable state survives restart but is not
+ * Local locks are per state object; a durable state survives restart but is not
  * a distributed transaction with an external sink.
  */
 export function createAssetInventoryEventConsumer(dependencies: Dependencies) {
   const state = dependencies.state ?? createMemoryAssetEventState();
-  const lockEvent = keyedLock();
-  const lockAsset = keyedLock();
+  const { lockEvent, lockAsset } = stateLocks(state);
 
   return {
     async consume(input: unknown): Promise<AssetInventoryEventResult> {
@@ -110,11 +125,13 @@ export function createAssetInventoryEventConsumer(dependencies: Dependencies) {
                   payload: event.payload,
                 });
               } catch (error) {
-                // An explicit retry is still allowed for a reported failure.
-                // A lost acknowledgement from an external sink needs its own
-                // idempotency contract; do not retry automatically.
-                state.projectionFailed(key);
-                throw error;
+                if (error instanceof ProjectionNotAppliedError) {
+                  state.projectionFailed(key);
+                  throw error;
+                }
+                // The sink may have committed and lost its acknowledgement.
+                // Preserve applying across retries/restarts; never blind replay.
+                throw eventError("asset_event.reconciliation_required", "Resultado da projeção não confirmado");
               }
               state.recordPending(key, { ...auditEntry(event, "processed"), result: "processed" }, event.assetVersion);
             });
@@ -131,3 +148,4 @@ export function createAssetInventoryEventConsumer(dependencies: Dependencies) {
     },
   };
 }
+

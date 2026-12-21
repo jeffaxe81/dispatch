@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { createAssetInventoryEventConsumer } from "./assetInventoryEventConsumer";
+import { ProjectionNotAppliedError, createAssetInventoryEventConsumer } from "./assetInventoryEventConsumer";
+
+import { createMemoryAssetEventState } from "./assetInventoryEventState";
 
 const validEvent = {
   eventId: "asset:tenant-a:asset-1:v2:asset.updated",
@@ -122,7 +124,7 @@ describe("M15 concurrent event delivery (F01)", () => {
     const initial = consumer.consume(validEvent);
     const firstFailure = expect(initial).rejects.toThrow("projection unavailable");
     const retry = consumer.consume(validEvent);
-    gate.reject(new Error("projection unavailable"));
+    gate.reject(new ProjectionNotAppliedError("projection unavailable"));
     await firstFailure;
     await expect(retry).resolves.toMatchObject({ status: "processed" });
     expect(upsertProjection).toHaveBeenCalledTimes(2);
@@ -269,7 +271,7 @@ describe("M15 event ordering and validation (F03–F05)", () => {
   });
 
   it("does not advance a watermark if the higher projection failed", async () => {
-    const upsertProjection = vi.fn().mockRejectedValueOnce(new Error("failed before commit")).mockResolvedValue(undefined);
+    const upsertProjection = vi.fn().mockRejectedValueOnce(new ProjectionNotAppliedError("failed before commit")).mockResolvedValue(undefined);
     const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit: vi.fn() });
     await expect(consumer.consume({ ...validEvent, eventId: "new-v3", assetVersion: 3 })).rejects.toThrow("failed before commit");
     await expect(consumer.consume(validEvent)).resolves.toMatchObject({ status: "processed" });
@@ -327,11 +329,50 @@ describe("M15 event ordering and validation (F03–F05)", () => {
   });
 
   it("retains the original identity binding after a projection failure", async () => {
-    const upsertProjection = vi.fn().mockRejectedValueOnce(new Error("projection unavailable")).mockResolvedValue(undefined);
+    const upsertProjection = vi.fn().mockRejectedValueOnce(new ProjectionNotAppliedError("projection unavailable")).mockResolvedValue(undefined);
     const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit: vi.fn() });
     await expect(consumer.consume(validEvent)).rejects.toThrow("projection unavailable");
     await expect(consumer.consume({ ...validEvent, assetVersion: 3 })).rejects.toMatchObject({ code: "asset_event.conflict" });
     await expect(consumer.consume(validEvent)).resolves.toMatchObject({ status: "processed" });
     expect(upsertProjection).toHaveBeenCalledTimes(2);
+  });
+});
+
+
+describe("F08 ambiguous projection acknowledgement", () => {
+  it("never calls an external projection again after a commit with lost acknowledgement", async () => {
+    const effects: string[] = [];
+    const upsertProjection = vi.fn(async (p: { eventId: string }) => {
+      effects.push(p.eventId);
+      throw new Error("connection lost after commit");
+    });
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit: vi.fn() });
+    await expect(consumer.consume(validEvent)).rejects.toMatchObject({ code: "asset_event.reconciliation_required" });
+    await expect(consumer.consume(validEvent)).rejects.toMatchObject({ code: "asset_event.reconciliation_required" });
+    await expect(consumer.consume({ ...validEvent, eventId: "newer", assetVersion: 3 })).rejects.toMatchObject({ code: "asset_event.reconciliation_required" });
+    expect(effects).toEqual([validEvent.eventId]);
+    expect(upsertProjection).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("F07 shared state consumers", () => {
+  it("serializes primary audit across consumers sharing one state object", async () => {
+    const state = createMemoryAssetEventState();
+    const gate = deferred<void>();
+    const entered = deferred<void>();
+    const projection = vi.fn();
+    const audit = vi.fn().mockImplementationOnce(async () => { entered.resolve(); await gate.promise; });
+    const first = createAssetInventoryEventConsumer({ state, upsertProjection: projection, audit });
+    const second = createAssetInventoryEventConsumer({ state, upsertProjection: projection, audit });
+    const initial = first.consume(validEvent);
+    await entered.promise;
+    const replay = second.consume(validEvent);
+    await Promise.resolve();
+    expect(audit).toHaveBeenCalledTimes(1);
+    gate.resolve();
+    await expect(initial).resolves.toMatchObject({ status: "processed" });
+    await expect(replay).resolves.toMatchObject({ status: "duplicate" });
+    expect(projection).toHaveBeenCalledTimes(1);
+    expect(audit.mock.calls.map(([e]) => e.result)).toEqual(["processed", "duplicate"]);
   });
 });

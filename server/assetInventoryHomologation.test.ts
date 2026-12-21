@@ -150,3 +150,19 @@ describe("HTTP event validation and ordering (F03–F05)", () => {
     expect(registerAssetInventoryHomologationRoutes(express(), { enabled: true, isProduction: true, apiKey: "hml-secret", statePath: "" })).toBe(false);
   });
 });
+
+
+describe("M15 shared MySQL configuration", () => {
+  it("rejects overlapping persistence modes and arbitrary database URLs without connecting", () => {
+    const options = { enabled: true, isProduction: false, apiKey: "hml-secret" };
+    expect(() => registerAssetInventoryHomologationRoutes(express(), {
+      ...options, statePath: "/tmp/ledger.sqlite", mysqlUrl: "mysql://example/invalid",
+    })).toThrow("cannot be combined");
+    expect(() => registerAssetInventoryHomologationRoutes(express(), {
+      ...options, mysqlUrl: "mysql://example/invalid",
+    })).toThrow("dedicated Dispatch homologation");
+    expect(registerAssetInventoryHomologationRoutes(express(), {
+      ...options, isProduction: true, mysqlUrl: "mysql://example/invalid",
+    })).toBe(false);
+  });
+});

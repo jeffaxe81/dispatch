@@ -78,6 +78,7 @@ async function startServer() {
     isProduction: ENV.isProduction,
     apiKey: ENV.assetInventoryHomologationApiKey,
     statePath: ENV.assetInventoryHomologationStatePath,
+    mysqlUrl: ENV.assetInventoryHomologationMysqlUrl,
   });
   registerStorageProxy(app);
   app.use(alrtIngressJsonErrorHandler);
@@ -118,3 +119,4 @@ startServer().catch(error => {
   console.error(error);
   process.exitCode = 1;
 });
+
