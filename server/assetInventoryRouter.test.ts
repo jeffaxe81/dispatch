@@ -182,4 +182,29 @@ describe("Inventory router tenant and occurrence authorization", () => {
     await expect(caller().search({ query: "fixture" })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     expect(mocks.search).not.toHaveBeenCalled();
   });
+
+  it("does not swallow an invalid location response as a missing location", async () => {
+    mocks.getLocation.mockRejectedValue({ code: "asset_inventory.invalid_response", status: 502, retryable: false, message: "private fixture" });
+    await expect(caller().detail({ assetId: "asset-1" })).rejects.toMatchObject({
+      code: "SERVICE_UNAVAILABLE", message: "Resposta inválida do Inventário.",
+    });
+  });
+
+  it("reports an invalid remote write acknowledgement without replaying the command", async () => {
+    mocks.linkDispatchReference.mockRejectedValue({ code: "asset_inventory.invalid_response", status: 502, retryable: false });
+    await expect(caller().linkOccurrence({ assetId: "asset-1", incidentReference: "OCC-22" })).rejects.toMatchObject({
+      code: "SERVICE_UNAVAILABLE", message: "Resposta inválida do Inventário.",
+    });
+    expect(mocks.linkDispatchReference).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves the existing key for links to different assets in the same occurrence", async () => {
+    await caller().linkOccurrence({ assetId: "asset-1", incidentReference: "OCC-22" });
+    await caller().linkOccurrence({ assetId: "asset-2", incidentReference: "OCC-22" });
+    for (const assetId of ["asset-1", "asset-2"]) {
+      expect(mocks.linkDispatchReference).toHaveBeenCalledWith(expect.objectContaining({ tenantId: "22" }), assetId, {
+        referenceType: "occurrence", referenceId: "OCC-22", idempotencyKey: "22:occurrence:OCC-22",
+      });
+    }
+  });
 });

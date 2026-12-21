@@ -5,6 +5,7 @@ export interface AssetInventoryIdentity {
 }
 
 export interface AssetInventorySummary {
+  tenantId: string;
   id: string;
   code: string;
   name: string;
@@ -66,6 +67,75 @@ function clientError(code: string, message: string, retryable: boolean, status?:
   return error;
 }
 
+function invalidResponse(): never {
+  // Never include remote data, identifiers or parser errors in public errors.
+  throw clientError("asset_inventory.invalid_response", "Asset Inventory returned an invalid response", false, 502);
+}
+
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) invalidResponse();
+  return value as Record<string, unknown>;
+}
+
+function nonEmpty(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) invalidResponse();
+  return value;
+}
+
+function integer(value: unknown, min: number): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) invalidResponse();
+  return value;
+}
+
+function coordinate(value: unknown, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > max) invalidResponse();
+  return value;
+}
+
+function assetSummary(value: unknown, tenantId: string, assetId?: string): AssetInventorySummary {
+  const asset = record(value);
+  if (asset.tenantId !== tenantId || (assetId !== undefined && asset.id !== assetId)) invalidResponse();
+  // Only expose the Dispatch context; geography must come from the separately
+  // validated location endpoint, never arbitrary fields on the asset document.
+  return {
+    tenantId, id: nonEmpty(asset.id), code: nonEmpty(asset.code),
+    name: nonEmpty(asset.name), assetType: nonEmpty(asset.assetType), status: nonEmpty(asset.status),
+  };
+}
+
+function searchResult(value: unknown, tenantId: string, query: { page?: number; pageSize?: number }): AssetInventorySearchResult {
+  const result = record(value);
+  if (!Array.isArray(result.items)) invalidResponse();
+  const page = integer(result.page, 1);
+  const pageSize = integer(result.pageSize, 1);
+  const total = integer(result.total, 0);
+  const totalPages = integer(result.totalPages, 0);
+  if ((query.page !== undefined && query.page !== page) ||
+      (query.pageSize !== undefined && query.pageSize !== pageSize) ||
+      result.items.length > pageSize || totalPages !== Math.ceil(total / pageSize)) invalidResponse();
+  // Reject the whole page if any item is outside the requested tenant.
+  return { items: result.items.map(item => assetSummary(item, tenantId)), page, pageSize, total, totalPages };
+}
+
+function assetLocation(value: unknown, tenantId: string, assetId: string): AssetInventoryLocation {
+  const location = record(value);
+  if (location.tenantId !== tenantId || location.assetId !== assetId) invalidResponse();
+  return {
+    tenantId, assetId, latitude: coordinate(location.latitude, 90), longitude: coordinate(location.longitude, 180),
+    ...(location.source === undefined ? {} : { source: nonEmpty(location.source) }),
+  };
+}
+
+function dispatchReference(value: unknown, tenantId: string, assetId: string, input: DispatchReferenceInput): Record<string, unknown> {
+  const reference = record(value);
+  if (reference.tenantId !== tenantId || reference.assetId !== assetId ||
+      reference.referenceType !== input.referenceType || reference.referenceId !== input.referenceId ||
+      reference.idempotencyKey !== input.idempotencyKey || reference.source !== "dispatch") invalidResponse();
+  return { id: nonEmpty(reference.id), tenantId, assetId,
+    referenceType: input.referenceType, referenceId: input.referenceId,
+    idempotencyKey: input.idempotencyKey, source: "dispatch" };
+}
+
 function headers(identity: AssetInventoryIdentity): Headers {
   return new Headers({
     accept: "application/json",
@@ -90,7 +160,7 @@ export function createAssetInventoryClient(options: CreateAssetInventoryClientOp
   const fetcher = options.fetcher ?? fetch;
   const timeoutMs = options.timeoutMs ?? 3000;
 
-  async function request<T>(identity: AssetInventoryIdentity, path: string, init: RequestInit = {}): Promise<T> {
+  async function request(identity: AssetInventoryIdentity, path: string, init: RequestInit = {}): Promise<unknown> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
@@ -115,7 +185,12 @@ export function createAssetInventoryClient(options: CreateAssetInventoryClientOp
             throw clientError("asset_inventory.request_failed", "Asset Inventory request failed", false, response.status);
           }
           // Keep the same deadline through JSON consumption, not just headers.
-          return await response.json() as T;
+          try {
+            return await response.json() as unknown;
+          } catch (error) {
+            if (error instanceof SyntaxError) invalidResponse();
+            throw error;
+          }
         })(),
         deadline,
       ]);
@@ -137,19 +212,20 @@ export function createAssetInventoryClient(options: CreateAssetInventoryClientOp
       if (query.page) params.set("page", String(query.page));
       if (query.pageSize) params.set("pageSize", String(query.pageSize));
       const suffix = params.size ? `?${params.toString()}` : "";
-      return request<AssetInventorySearchResult>(identity, `/api/v1/assets${suffix}`);
+      return searchResult(await request(identity, `/api/v1/assets${suffix}`), identity.tenantId, query);
     },
     async getById(identity, assetId) {
-      return request<AssetInventorySummary>(identity, `/api/v1/assets/${assetPathSegment(assetId)}`);
+      return assetSummary(await request(identity, `/api/v1/assets/${assetPathSegment(assetId)}`), identity.tenantId, assetId);
     },
     async getLocation(identity, assetId) {
-      return request<AssetInventoryLocation>(identity, `/api/v1/assets/${assetPathSegment(assetId)}/location`);
+      return assetLocation(await request(identity, `/api/v1/assets/${assetPathSegment(assetId)}/location`), identity.tenantId, assetId);
     },
     async linkDispatchReference(identity, assetId, input) {
-      return request<Record<string, unknown>>(identity, `/api/v1/assets/${assetPathSegment(assetId)}/dispatch-references`, {
+      const result = await request(identity, `/api/v1/assets/${assetPathSegment(assetId)}/dispatch-references`, {
         method: "POST",
         body: JSON.stringify({ ...input, source: "dispatch" }),
       });
+      return dispatchReference(result, identity.tenantId, assetId, input);
     },
   };
 }

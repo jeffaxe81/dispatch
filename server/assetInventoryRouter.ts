@@ -81,6 +81,9 @@ async function revalidate(ctx: AssetContext, identity: AssetInventoryIdentity,
 
 function translateClientError(error: unknown): never {
   const candidate = error as Partial<AssetInventoryClientError>;
+  if (candidate.code === "asset_inventory.invalid_response") {
+    throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Resposta inválida do Inventário." });
+  }
   if (candidate.code === "asset_inventory.unavailable") {
     throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Inventário indisponível no momento." });
   }
