@@ -260,3 +260,14 @@ Pendente verificar perda de resposta após a gravação, sem reenvio automático
 ### Homologação final F03–F06 — 2026-12-21
 - Ajuste do loader nativo SQLite: `fd2c227a2437aa68a1be721bee59d19eb4183905`; 11/11 probe repetido PASS. [Qualidade 50860572888/job 156981033462](https://github.com/jeffaxe81/dispatch/actions/runs/50860572888/job/156981033462) SUCCESS integral, 441/441 suítes, 5013/5013 testes (+35); consumidor 43/43, adapter HTTP 7/7, SQLite 4/4, harness 5/5. Segurança, TypeScript, proteção offline, build e Docker PASS; diagnóstico runner 156981036294 e recuperação isolada 156981033942 PASS; R7 opcional skipped.
 - F03/F04/F05/F06 PASS no escopo da homologação local de instância única. F07/F08, homologação externa real e upstream de assinatura permanecem pendentes; NO_GO produtivo. Nenhum deploy, alteração main/Mobile/Motor, migration MySQL ou força de ref.
+
+
+### F09 — inventário F07/F08 — 2026-12-21
+- [Relatório](./runs/2026-12-21_184059_UTC_F09_INVENTORY_EVENT_F07_F08.md); candidato `6b7633ff849a0ef5a254be98915e4ed1888f2ed7`. F07/F08 reproduzidas na base; modo compartilhado MySQL 8.4 de homologação com transação única recibo/metadata/auditoria, SQLite exclusivo, confirmação externa ambígua bloqueada; 6/6 probes locais, 10/10 parses TS. [Qualidade 50871652182](https://github.com/jeffaxe81/dispatch/actions/runs/50871652182) e [MySQL 50871652172](https://github.com/jeffaxe81/dispatch/actions/runs/50871652172) em execução.
+- F07/F08 código publicado, homologação real PENDING; configuração explícita de schema dedicado; sem migração automática, produção, main ou Mobile alterados. NO_GO institucional/produtivo.
+
+
+### Homologação final F07/F08 — 2026-12-21
+- [MySQL 50871652172/job 157019813470](https://github.com/jeffaxe81/dispatch/actions/runs/50871652172/job/157019813470) SUCCESS MySQL 8.4.13, schema fresco descartável, marcador M15_MYSQL_PASS 9/9. 24 concorrentes em dois pools: 1 projeção e auditoria primária; ordenação monotônica, conflito, tenant, rejeições, commit com ACK perdido, rollback, reabertura e ausência de reservas incompletas PASS.
+- [Qualidade 50871652182/job 157019814222](https://github.com/jeffaxe81/dispatch/actions/runs/50871652182/job/157019814222) SUCCESS integral no SHA `6b7633ff849a0ef5a254be98915e4ed1888f2ed7`: 441/441 suítes, 5017/5017 testes (+4), consumidor 45/45, adapter HTTP 8/8, SQLite 5/5, harness 5/5; segurança, TypeScript, proteção offline, build e Docker PASS; recuperação isolada e runner PASS, R7 opcional skipped.
+- F07/F08 PASS no escopo da homologação dedicada MySQL e proteção SQLite single-instance. F01–F08 do consumidor completos nesse escopo. Homologação externa institucional, conciliação de ledgers preexistentes, efeitos externos arbitrários e upstream de assinatura permanecem gates separados. NO_GO produtivo.
