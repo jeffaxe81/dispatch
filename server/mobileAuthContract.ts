@@ -96,12 +96,13 @@ function exactEqual(a: string, b: string): boolean {
 
 /** RFC 7636 S256 challenge, with an RFC 7636-compatible verifier. */
 export function pkceS256Challenge(verifier: string): string {
-  if (!VERIFIER_RE.test(verifier)) return deny();
+  if (typeof verifier !== "string" || !VERIFIER_RE.test(verifier)) return deny();
   return createHash("sha256").update(verifier, "ascii").digest("base64url");
 }
 
 export function verifyPkceS256(verifier: string, challenge: string): boolean {
-  if (!VERIFIER_RE.test(verifier) || !CHALLENGE_RE.test(challenge)) return false;
+  if (typeof verifier !== "string" || !VERIFIER_RE.test(verifier) ||
+      typeof challenge !== "string" || !CHALLENGE_RE.test(challenge)) return false;
   return exactEqual(pkceS256Challenge(verifier), challenge);
 }
 
@@ -138,7 +139,8 @@ export function validateMobileCallback(
   const issuer = secureIssuer(expected.issuer);
   if (typeof callbackUri !== "string" || callbackUri.length > MAX_CALLBACK_CHARS ||
       /[\r\n]/.test(callbackUri) || !callbackUri.startsWith(redirect.href + "?") ||
-      callbackUri.includes("#") || !STATE_RE.test(expected.state)) return deny();
+      callbackUri.includes("#") || typeof expected.state !== "string" ||
+      !STATE_RE.test(expected.state)) return deny();
 
   // Match the raw redirect and parameter names before URL normalization.
   // Reject duplicate, encoded or unknown names and malformed percent escapes.
@@ -181,14 +183,14 @@ export function validateNativeSessionScope(
   now = Date.now(),
 ): void {
   if (!positiveSafe(binding.userId) || !positiveSafe(binding.organizationId) ||
-      !positiveSafe(binding.teamId) || !DEVICE_RE.test(binding.deviceId) ||
+      !positiveSafe(binding.teamId) || typeof binding.deviceId !== "string" || !DEVICE_RE.test(binding.deviceId) ||
       !Number.isSafeInteger(binding.issuedAtMs) || binding.issuedAtMs < 0 ||
       !Number.isSafeInteger(binding.expiresAtMs) ||
       !Number.isSafeInteger(now) ||
       binding.issuedAtMs > now || binding.expiresAtMs <= now ||
       binding.expiresAtMs - binding.issuedAtMs > 15 * 60_000 ||
       !positiveSafe(request.userId) || !positiveSafe(request.organizationId) ||
-      !positiveSafe(request.teamId) || !DEVICE_RE.test(request.deviceId) ||
+      !positiveSafe(request.teamId) || typeof request.deviceId !== "string" || !DEVICE_RE.test(request.deviceId) ||
       request.userActive !== true || request.role !== "agente" ||
       request.serverAuthorizesOrganization !== true || request.serverAuthorizesTeam !== true ||
       binding.userId !== request.userId ||
