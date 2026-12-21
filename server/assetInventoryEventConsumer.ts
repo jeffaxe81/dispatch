@@ -67,6 +67,24 @@ function validateEnvelope(event: AssetInventoryEvent) {
  */
 export function createAssetInventoryEventConsumer(dependencies: Dependencies) {
   const processed = new Set<string>();
+  // Reserve the event key synchronously before any I/O. Queued deliveries
+  // re-check deduplication after the active delivery has completely settled.
+  // Different tenant/event keys remain independent.
+  const inFlight = new Map<string, Promise<void>>();
+
+  async function withEventLock<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const previous = inFlight.get(key);
+    let release!: () => void;
+    const current = new Promise<void>(resolve => { release = resolve; });
+    inFlight.set(key, current);
+    if (previous) await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+      if (inFlight.get(key) === current) inFlight.delete(key);
+    }
+  }
 
   return {
     async consume(event: AssetInventoryEvent): Promise<AssetInventoryEventResult> {
@@ -84,20 +102,42 @@ export function createAssetInventoryEventConsumer(dependencies: Dependencies) {
         throw eventError("asset_event.unsupported_version", `Versão de envelope não suportada: ${event.eventVersion}`);
       }
 
-      const deduplicationKey = `${event.tenantId}\u0000${event.eventId}`;
-      if (processed.has(deduplicationKey)) {
-        await dependencies.audit({
+      const deduplicationKey = JSON.stringify([event.tenantId, event.eventId]);
+      return withEventLock<AssetInventoryEventResult>(deduplicationKey, async () => {
+        if (processed.has(deduplicationKey)) {
+          await dependencies.audit({
+            tenantId: event.tenantId,
+            assetId: event.assetId,
+            eventId: event.eventId,
+            eventType: event.eventType,
+            correlationId: event.correlationId,
+            result: "duplicate",
+          });
+          return { status: "duplicate", eventId: event.eventId };
+        }
+
+        if (!PROJECTION_EVENT_TYPES.has(event.eventType)) {
+          processed.add(deduplicationKey);
+          await dependencies.audit({
+            tenantId: event.tenantId,
+            assetId: event.assetId,
+            eventId: event.eventId,
+            eventType: event.eventType,
+            correlationId: event.correlationId,
+            result: "ignored",
+          });
+          return { status: "ignored", eventId: event.eventId };
+        }
+
+        await dependencies.upsertProjection({
           tenantId: event.tenantId,
           assetId: event.assetId,
+          assetVersion: event.assetVersion,
           eventId: event.eventId,
           eventType: event.eventType,
-          correlationId: event.correlationId,
-          result: "duplicate",
+          occurredAt: event.occurredAt,
+          payload: { ...event.payload },
         });
-        return { status: "duplicate", eventId: event.eventId };
-      }
-
-      if (!PROJECTION_EVENT_TYPES.has(event.eventType)) {
         processed.add(deduplicationKey);
         await dependencies.audit({
           tenantId: event.tenantId,
@@ -105,30 +145,10 @@ export function createAssetInventoryEventConsumer(dependencies: Dependencies) {
           eventId: event.eventId,
           eventType: event.eventType,
           correlationId: event.correlationId,
-          result: "ignored",
+          result: "processed",
         });
-        return { status: "ignored", eventId: event.eventId };
-      }
-
-      await dependencies.upsertProjection({
-        tenantId: event.tenantId,
-        assetId: event.assetId,
-        assetVersion: event.assetVersion,
-        eventId: event.eventId,
-        eventType: event.eventType,
-        occurredAt: event.occurredAt,
-        payload: { ...event.payload },
+        return { status: "processed", eventId: event.eventId };
       });
-      processed.add(deduplicationKey);
-      await dependencies.audit({
-        tenantId: event.tenantId,
-        assetId: event.assetId,
-        eventId: event.eventId,
-        eventType: event.eventType,
-        correlationId: event.correlationId,
-        result: "processed",
-      });
-      return { status: "processed", eventId: event.eventId };
     },
   };
 }

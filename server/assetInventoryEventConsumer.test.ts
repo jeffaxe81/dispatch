@@ -59,3 +59,88 @@ describe("M15 AssetInventoryEventConsumer", () => {
     expect(upsertProjection).toHaveBeenCalledTimes(2);
   });
 });
+
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+describe("M15 concurrent event delivery (F01)", () => {
+  it("serializes simultaneous deliveries of the same tenant/event and projects only once", async () => {
+    const gate = deferred<void>();
+    const upsertProjection = vi.fn(() => gate.promise);
+    const audit = vi.fn();
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit });
+    const deliveries = Array.from({ length: 16 }, () => consumer.consume(validEvent));
+    expect(upsertProjection).toHaveBeenCalledTimes(1);
+    gate.resolve(undefined);
+    const results = await Promise.all(deliveries);
+    expect(results.filter(r => r.status === "processed")).toHaveLength(1);
+    expect(results.filter(r => r.status === "duplicate")).toHaveLength(15);
+    expect(upsertProjection).toHaveBeenCalledTimes(1);
+    expect(audit.mock.calls.map(([entry]) => entry.result)).toEqual(["processed", ...Array(15).fill("duplicate")]);
+  });
+
+  it("waits for the primary audit before acknowledging an overlapping duplicate", async () => {
+    const entered = deferred<void>();
+    const gate = deferred<void>();
+    const upsertProjection = vi.fn();
+    const audit = vi.fn(async entry => {
+      if (entry.result === "processed") { entered.resolve(undefined); await gate.promise; }
+    });
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit });
+    const first = consumer.consume(validEvent);
+    await entered.promise;
+    const replay = consumer.consume(validEvent);
+    expect(audit).toHaveBeenCalledTimes(1);
+    gate.resolve(undefined);
+    await expect(first).resolves.toMatchObject({ status: "processed" });
+    await expect(replay).resolves.toMatchObject({ status: "duplicate" });
+    expect(upsertProjection).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not serialize unrelated event or tenant keys behind a blocked projection", async () => {
+    const gate = deferred<void>();
+    const upsertProjection = vi.fn(projection => projection.tenantId === validEvent.tenantId && projection.eventId === validEvent.eventId ? gate.promise : undefined);
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit: vi.fn() });
+    const first = consumer.consume(validEvent);
+    await expect(consumer.consume({ ...validEvent, tenantId: "tenant-b" })).resolves.toMatchObject({ status: "processed" });
+    await expect(consumer.consume({ ...validEvent, eventId: "fixture-other-event" })).resolves.toMatchObject({ status: "processed" });
+    gate.resolve(undefined);
+    await expect(first).resolves.toMatchObject({ status: "processed" });
+    expect(upsertProjection).toHaveBeenCalledTimes(3);
+  });
+
+  it("releases the key after a projection failure and permits a separately delivered retry", async () => {
+    const gate = deferred<void>();
+    const upsertProjection = vi.fn().mockReturnValueOnce(gate.promise).mockResolvedValueOnce(undefined);
+    const audit = vi.fn();
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit });
+    const initial = consumer.consume(validEvent);
+    const firstFailure = expect(initial).rejects.toThrow("projection unavailable");
+    const retry = consumer.consume(validEvent);
+    gate.reject(new Error("projection unavailable"));
+    await firstFailure;
+    await expect(retry).resolves.toMatchObject({ status: "processed" });
+    expect(upsertProjection).toHaveBeenCalledTimes(2);
+    expect(audit).toHaveBeenCalledTimes(1);
+  });
+
+  it("serializes ignored deliveries until the primary ignored audit completes", async () => {
+    const gate = deferred<void>();
+    const event = { ...validEvent, eventType: "asset.future.experimental" };
+    const audit = vi.fn().mockReturnValueOnce(gate.promise).mockResolvedValue(undefined);
+    const upsertProjection = vi.fn();
+    const consumer = createAssetInventoryEventConsumer({ upsertProjection, audit });
+    const first = consumer.consume(event);
+    const retry = consumer.consume(event);
+    expect(audit).toHaveBeenCalledTimes(1);
+    gate.resolve(undefined);
+    await expect(first).resolves.toMatchObject({ status: "ignored" });
+    await expect(retry).resolves.toMatchObject({ status: "duplicate" });
+    expect(upsertProjection).not.toHaveBeenCalled();
+  });
+});

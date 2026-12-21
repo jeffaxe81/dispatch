@@ -51,3 +51,34 @@ describe("asset inventory homologation adapter", () => {
     });
   });
 });
+
+
+describe("concurrent HTTP inventory deliveries (F01)", () => {
+  it("responds to overlapping deliveries with one processed result and one duplicate", async () => {
+    let projectionCount = 0;
+    let received = 0;
+    let release!: () => void;
+    const bothArrived = new Promise<void>(resolve => { release = resolve; });
+    await withApp(app => {
+      app.use("/homologation/events", (_req, _res, next) => {
+        received++;
+        next();
+        if (received === 2) release();
+      });
+      registerAssetInventoryHomologationRoutes(app, {
+        enabled: true, isProduction: false, apiKey: "hml-secret",
+        upsertProjection: async () => {
+          projectionCount++;
+          await bothArrived;
+        },
+      });
+    }, async baseUrl => {
+      const send = () => fetch(`${baseUrl}/homologation/events`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer hml-secret" }, body: JSON.stringify(event) });
+      const responses = await Promise.all([send(), send()]);
+      expect(responses.map(r => r.status)).toEqual([200, 200]);
+      const results = await Promise.all(responses.map(r => r.json()));
+      expect(results.map(r => r.status).sort()).toEqual(["duplicate", "processed"]);
+      expect(projectionCount).toBe(1);
+    });
+  });
+});
