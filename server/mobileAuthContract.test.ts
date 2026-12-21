@@ -254,3 +254,22 @@ describe("native per-request tenant/team/device scope validation (not yet wired)
     }
   });
 });
+
+describe("Android authorization request parity", () => {
+  it("matches the native client ID alphabet and length", () => {
+    for (const clientId of ["bad client", "app/1", "a".repeat(101)]) {
+      expect(() => validateMobileAuthorizationRequest(
+        {...request, clientId}, {...config, clientId}
+      )).toThrow();
+    }
+    const clientId = "A._-" + "9".repeat(96);
+    validateMobileAuthorizationRequest({...request, clientId}, {...config, clientId});
+  });
+
+  it("rejects non-string fields before implicit conversion", () => {
+    for (const key of ["state", "codeChallenge", "clientId"] as const) {
+      const malformed = {...request, [key]: [request[key]]};
+      expect(() => validateMobileAuthorizationRequest(malformed, config)).toThrow();
+    }
+  });
+});
