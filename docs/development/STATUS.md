@@ -249,3 +249,8 @@ AXD-TEST-000007 · Mobile 6c3906a8b7735363ee5b1057cf05413a03ca9c81 · [GPS Andro
 ### Homologação final combinada F01/F02 — 2026-12-21
 - [Qualidade 50857201842/job 156969182679](https://github.com/jeffaxe81/dispatch/actions/runs/50857201842/job/156969182679) SUCCESS integral para SHA `941dbc3ced4682adf406e766f59595356ebd9878`, cujo pai direto é o F01 `e486d1055acdb320969aa8bb46da19429cc81821`. Logs verificados: 440/440 suítes, 4978/4978 testes (+13). Consumidor `assetInventoryEventConsumer.test.ts` 15/15, adapter HTTP `assetInventoryHomologation.test.ts` 5/5. Segurança, TypeScript, build, Docker e proteções offline PASS; runner 156969182710 e recuperação isolada 156969182023 PASS; R7 opcional skipped.
 - F01/F02 PASS no escopo da instância de homologação. F03/F04/F05 e limites F06/F07/F08 mantidos abertos, NO_GO institucional/produtivo. Próximo lote F03/F04, sem repetir os aprovados.
+
+
+### F09 — F03–F06 — 2026-12-21
+- Código publicado: `521add7dfaac1ce0646493c7d9c1b36828b4e157` F03/F04/F05; `3aec0a9ff16def408b01b777e67b89ce44d9c54f` F06. 11/11 cenários de probe Node 24/SQLite PASS, inclusive reinicialização em processos independentes. CI [50859843869](https://github.com/jeffaxe81/dispatch/actions/runs/50859843869) em execução; [evidência e limites](./runs/2026-12-21_173716_F09_INVENTORY_EVENT_F03_F06.md).
+- F03–F06 implementadas, aguardando CI integral; ledger SQLite exclusivo da homologação exige caminho persistente privado. F07/F08 e homologação externa continuam abertos; NO_GO produtivo. Workflow opcional de assinatura falhou por acesso ao upstream, sem mudança de credenciais.
