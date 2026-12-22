@@ -19,6 +19,7 @@ import {executeNativeLabIncidentCommand} from "../../server/mobileNativeIncident
 import {recordNativeLabPosition} from "../../server/mobileNativeGpsLab";
 import {readAuthenticatedLabFieldIdentity} from "../../server/mobileFieldIdentity";
 import { readCandidateFieldSnapshot,readAuthenticatedLabFieldSnapshot } from "../../server/mobileFieldSnapshot";
+import { listIncidentsForTenantSnapshotCandidate } from "../../server/tenantOperational";
 import { issueAtomicProofBoundLabSession } from "../../server/mobileAtomicProofExchange";
 import { createMySqlDeviceProofStore } from "../../server/mobileDeviceProofMySqlStore";
 import { deviceProofCodeHash, deviceProofMessage, issueDeviceProofChallenge, verifyAndConsumeDeviceProof } from "../../server/mobileDeviceProof";
@@ -660,6 +661,47 @@ async function checkFieldSnapshot(conn:Connection,now:number){
       await conn.execute("DELETE FROM mobile_authorization_codes WHERE device_hash=?",[fixtureHash]);
       await conn.execute("DELETE FROM mobile_registered_devices WHERE device_hash=?",[fixtureHash]);
     }
+    phase="cursor-snapshot-concurrent-inserts";
+    const scope={userId:binding.userId,tenantId:binding.organizationId,teamId:binding.teamId,
+      sessionHash:createHash("sha256").update(prefix).digest("hex")};
+    const pageInput={pageSize:10,sortOrder:"newest" as const};
+    const [originalRows]=await conn.execute<RowDataPacket[]>(
+      "SELECT i.id FROM incidents i INNER JOIN incident_tenant_scopes s ON s.incident_id=i.id WHERE s.organization_id=? AND i.assigned_team_id=? ORDER BY i.created_at DESC,i.id ASC",
+      [scope.tenantId,scope.teamId]);
+    const expectedIds=originalRows.map(row=>Number(row.id));
+    assert.ok(expectedIds.length>10);
+    let page=await listIncidentsForTenantSnapshotCandidate(pageInput,async()=>scope);
+    assert.deepEqual(page.rows.map(row=>row.incident.id),expectedIds.slice(0,10));
+    assert.equal(page.total,expectedIds.length);
+    assert.ok(page.nextCursor);
+    const writers:Connection[]=[];
+    try{
+      for(let n=0;n<4;n++)writers.push(await mysql.createConnection(isolatedUrl()));
+      const outcomes=await Promise.allSettled(writers.map(async(writer,n)=>{
+        for(let i=n;i<101;i+=writers.length){
+          const [created]=await writer.execute<ResultSetHeader>(
+            "INSERT INTO incidents (code,incident_status,category,address,description,latitude,longitude,assigned_team_id,created_by_user_id,created_at) VALUES (?,'concluida',?,?,?,0,0,?,?,DATE_ADD(NOW(), INTERVAL 1 DAY))",
+            [prefix+"-cursor-"+i,"Synthetic category","Synthetic address","Synthetic description",scope.teamId,scope.userId]);
+          incidentIds.push(created.insertId);
+          await writer.execute("INSERT INTO incident_tenant_scopes (incident_id,organization_id) VALUES (?,?)",
+            [created.insertId,scope.tenantId]);
+        }
+      }));
+      for(const outcome of outcomes)if(outcome.status==="rejected")throw outcome.reason;
+    }finally{
+      await Promise.all(writers.map(writer=>writer.end()));
+    }
+    await assert.rejects(listIncidentsForTenantSnapshotCandidate(pageInput,async()=>({...scope,tenantId:orgs[1]}),page.nextCursor!));
+    await assert.rejects(listIncidentsForTenantSnapshotCandidate({...pageInput,search:"changed"},async()=>scope,page.nextCursor!));
+    const seen=page.rows.map(row=>row.incident.id);
+    while(page.nextCursor){
+      page=await listIncidentsForTenantSnapshotCandidate(pageInput,async()=>scope,page.nextCursor);
+      assert.equal(page.total,expectedIds.length);
+      seen.push(...page.rows.map(row=>row.incident.id));
+    }
+    assert.deepEqual(seen,expectedIds);
+    assert.equal(new Set(seen).size,expectedIds.length);
+    console.log("PASS: frozen incident membership/order across 101 concurrent MySQL inserts, tenant and filter cursor mismatch denied.");
     phase="inactive-team";
     await conn.execute("UPDATE teams SET active=false WHERE id=?",[teamIds[0]]);
     assert.deepEqual(await readCandidateFieldSnapshot(binding),{rows:[],total:0,activeCount:0});
