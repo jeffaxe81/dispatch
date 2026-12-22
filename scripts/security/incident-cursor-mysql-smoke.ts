@@ -39,7 +39,7 @@ async function main(){
     const crossTeam=await insert("INSERT INTO teams(code,name,agency,organization_id) VALUES (?,?,?,?)",["X-"+suffix,"Cross team","CI",otherOrg]);
     phase="fixture-user";
     const hash=await hashLocalPassword("synthetic-only-"+randomUUID());
-    const userId=await insert("INSERT INTO users(openId,username,password_hash,role,operationalRole) VALUES (?,?,?,'admin','administrador')",["local:cursor-"+suffix,"cursor_"+suffix,hash]);
+    const userId=await insert("INSERT INTO users(openId,username,password_hash,role,operational_role) VALUES (?,?,?,'admin','administrador')",["local:cursor-"+suffix,"cursor_"+suffix,hash]);
     phase="session";
     const token=await createLocalSessionToken(userId,hash);
     const req={headers:{cookie:COOKIE_NAME+"="+token,"x-organization-id":String(org)}} as Request;
