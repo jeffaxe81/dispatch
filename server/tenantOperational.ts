@@ -1,5 +1,7 @@
 import { and, count, desc, eq, gte, inArray, isNotNull, like, lt, lte, or, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
+import { createHash } from "node:crypto";
+import { createIncidentSnapshotPager, MAX_INCIDENT_SNAPSHOT_IDS } from "./incidentSnapshotPager";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidents, organizations, teams, users, vehicles, type User } from "../drizzle/schema";
 import type { IncidentPriority, IncidentStatus } from "../shared/operations";
@@ -94,8 +96,7 @@ export async function assertVehicleTenant(tenantId: number, vehicleId: number) {
   if (!row) throw new TRPCError({ code: "FORBIDDEN", message: "A viatura pertence a outra empresa ou ainda não possui tenant mapeado." });
 }
 
-export async function listIncidentsForTenant(tenantId: number, input: IncidentListInput) {
-  const db = await requireDb();
+function incidentListWhereForTenant(tenantId: number, input: Omit<IncidentListInput, "page" | "pageSize">) {
   const filters = [eq(incidentTenantScopes.organizationId, tenantId)];
   if (input.search) {
     const pattern = incidentLiteralSearchPattern(input.search);
@@ -110,7 +111,12 @@ export async function listIncidentsForTenant(tenantId: number, input: IncidentLi
   if (input.teamId) filters.push(eq(incidents.assignedTeamId, input.teamId));
   if (input.openedFrom) filters.push(gte(incidents.createdAt, input.openedFrom));
   if (input.openedBefore) filters.push(lt(incidents.createdAt, input.openedBefore));
-  const where = and(...filters);
+  return and(...filters);
+}
+
+export async function listIncidentsForTenant(tenantId: number, input: IncidentListInput) {
+  const db = await requireDb();
+  const where = incidentListWhereForTenant(tenantId, input);
   const [rows, totalRows, stageSummary] = await Promise.all([
     db.select({ incident: incidents, teamCode: teams.code, teamName: teams.name, vehiclePrefix: vehicles.prefix })
       .from(incidents)
@@ -125,6 +131,65 @@ export async function listIncidentsForTenant(tenantId: number, input: IncidentLi
     input.status ? fetchIncidentStageSummary(db, where, tenantId) : Promise.resolve(null),
   ]);
   return { rows: await withIncidentStageEntry(db, rows), total: Number(totalRows[0]?.total ?? 0), stageSummary };
+}
+
+/** #265: server-internal candidate; the existing offset endpoint is unchanged.
+ * Authorization must resolve a fresh active local session and effective tenant/team
+ * on every invocation. The callback is supplied by trusted server code only.
+ * No route, operational feature flag, or Mobile migration is enabled here.
+ */
+type SnapshotAuthorization = {
+  userId: number;
+  tenantId: number;
+  teamId: number | undefined;
+  sessionHash: string;
+};
+type SnapshotInput = Omit<IncidentListInput, "page" | "teamId">;
+type SnapshotRow = Awaited<ReturnType<typeof listIncidentsForTenant>>["rows"][number];
+const incidentSnapshotPager = createIncidentSnapshotPager<SnapshotRow>(row => row.incident.id);
+
+export async function listIncidentsForTenantSnapshotCandidate(
+  input: SnapshotInput,
+  authorize: () => Promise<SnapshotAuthorization>,
+  cursor?: string,
+) {
+  const initial = await authorize();
+  function scopeKey(scope: SnapshotAuthorization) {
+    if (![scope.userId, scope.tenantId].every(id => Number.isSafeInteger(id) && id > 0) ||
+      (scope.teamId !== undefined && (!Number.isSafeInteger(scope.teamId) || scope.teamId <= 0)) ||
+      !/^[a-f0-9]{64}$/.test(scope.sessionHash)) {
+      throw new TRPCError({ code: "FORBIDDEN", message: "Escopo de paginação inválido." });
+    }
+    return createHash("sha256").update(JSON.stringify([
+      scope.userId, scope.tenantId, scope.teamId ?? null, scope.sessionHash,
+      input.search ?? null, input.status ?? null, input.priority ?? null,
+      input.sortOrder ?? "newest", input.openedFrom?.toISOString() ?? null,
+      input.openedBefore?.toISOString() ?? null,
+    ])).digest("hex");
+  }
+  const expected = scopeKey(initial);
+  const db = await requireDb();
+  const where = incidentListWhereForTenant(initial.tenantId, { ...input, teamId: initial.teamId });
+  return incidentSnapshotPager.page({
+    authorize: async () => {
+      const key = scopeKey(await authorize());
+      if (key !== expected) throw new TRPCError({ code: "FORBIDDEN", message: "Escopo de paginação alterado." });
+      return key;
+    },
+    selectIds: async () => (await db.select({ id: incidents.id }).from(incidents)
+      .innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
+      .where(where).orderBy(...incidentListOrder(input.sortOrder))
+      .limit(MAX_INCIDENT_SNAPSHOT_IDS + 1)).map(row => row.id),
+    selectRows: async ids => {
+      const rows = await db.select({ incident: incidents, teamCode: teams.code, teamName: teams.name, vehiclePrefix: vehicles.prefix })
+        .from(incidents)
+        .innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
+        .leftJoin(teams, eq(incidents.assignedTeamId, teams.id))
+        .leftJoin(vehicles, eq(incidents.assignedVehicleId, vehicles.id))
+        .where(and(where, inArray(incidents.id, [...ids])));
+      return withIncidentStageEntry(db, rows);
+    },
+  }, input.pageSize, cursor);
 }
 
 export async function getIncidentForTenant(tenantId: number, incidentId: number) {
