@@ -116,7 +116,21 @@ function incidentListWhereForTenant(tenantId: number, input: Omit<IncidentListIn
 
 export async function listIncidentsForTenant(tenantId: number, input: IncidentListInput) {
   const db = await requireDb();
-  const where = incidentListWhereForTenant(tenantId, input);
+  const filters = [eq(incidentTenantScopes.organizationId, tenantId)];
+  if (input.search) {
+    const pattern = incidentLiteralSearchPattern(input.search);
+    filters.push(or(
+      sql`${incidents.code} LIKE ${pattern} ESCAPE '!'`,
+      sql`${incidents.category} LIKE ${pattern} ESCAPE '!'`,
+      sql`${incidents.address} LIKE ${pattern} ESCAPE '!'`,
+    )!);
+  }
+  if (input.status) filters.push(eq(incidents.status, input.status));
+  if (input.priority) filters.push(eq(incidents.priority, input.priority));
+  if (input.teamId) filters.push(eq(incidents.assignedTeamId, input.teamId));
+  if (input.openedFrom) filters.push(gte(incidents.createdAt, input.openedFrom));
+  if (input.openedBefore) filters.push(lt(incidents.createdAt, input.openedBefore));
+  const where = and(...filters);
   const [rows, totalRows, stageSummary] = await Promise.all([
     db.select({ incident: incidents, teamCode: teams.code, teamName: teams.name, vehiclePrefix: vehicles.prefix })
       .from(incidents)
