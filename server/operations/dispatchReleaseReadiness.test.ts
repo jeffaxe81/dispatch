@@ -20,7 +20,7 @@ function withEvidence(m: any) {
 }
 describe("Gate passivo de release AXE Dispatch", () => {
   it("mantém NO_GO para o manifesto atual com três pendências", () => {
-    expect(evaluateDispatchReadiness(original(), now)).toMatchObject({
+    expect(evaluateDispatchReadiness(original(), new Date())).toMatchObject({
       decision: "NO_GO", production_approved: false, ci_not_assessed: true,
       manifest_valid: true, evidenced_gates: 0, real_environment_progress_percent: 0, required_gates: 3,
       pending_gate_ids: ["DISPATCH-REAL-01", "DISPATCH-REAL-02", "DISPATCH-REAL-03"],
@@ -71,7 +71,7 @@ describe("Gate passivo de release AXE Dispatch", () => {
     expect(evaluateDispatchReadiness(m, now).real_environment_progress_percent).toBe(100);
   });
   it("gera sumário seguro e impede GO automático visual", () => {
-    const report = evaluateDispatchReadiness(original(), now);
+    const report = evaluateDispatchReadiness(original(), new Date());
     const summary = formatDispatchReadinessSummary(report);
     expect(summary).toContain("0% (0/3 gates)");
     expect(summary).toContain("NO_GO");
