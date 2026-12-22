@@ -1,4 +1,5 @@
 import { incidentListInputSchema } from "./incidentListValidation";
+import { listIncidentCursorForUser } from "./incidentCursorLab";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { COOKIE_NAME } from "@shared/const";
@@ -437,6 +438,7 @@ export const appRouter = router({
     list: operationalProcedure
       .input(incidentListInputSchema)
       .query(async ({ ctx, input }) => {
+        if(input.cursor!==undefined)return listIncidentCursorForUser(ctx.user,ctx.req,{...input,cursor:input.cursor});
         // Never broaden a scoped user's incident list when the team filter
         // is missing. A legacy role cannot bypass the effective RBAC scope.
         const teamId = await resolveAuthorizedTeamFilter(ctx.user, input.teamId, "occurrences.view");

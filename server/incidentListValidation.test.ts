@@ -30,6 +30,13 @@ describe("AXED-F014: intervalo de abertura de ocorrências", () => {
     }
   });
 
+  it("keeps cursor optional and denies mixing cursor with OFFSET or mutable sort orders",()=>{
+    expect(incidentListInputSchema.parse({cursor:null})).toMatchObject({page:1,pageSize:25,cursor:null});
+    expect(incidentListInputSchema.parse({cursor:"signed-token",sortOrder:"oldest"}).cursor).toBe("signed-token");
+    for(const input of [{cursor:null,page:2},{cursor:null,sortOrder:"priority"},{cursor:null,sortOrder:"stage-oldest"},{cursor:""},{cursor:"x".repeat(161)}])
+      expect(incidentListInputSchema.safeParse(input).success).toBe(false);
+  });
+
   it("nega intervalo invertido, vazio, data inválida e página inválida", () => {
     const from = new Date("2026-11-01T00:00:00Z");
     const before = new Date("2026-10-01T00:00:00Z");
@@ -63,7 +70,7 @@ describe("AXED-F013/F014/F018: contrato de listagem tenant-aware", () => {
   it("data de abertura é filtrada na consulta SQL, antes da contagem/paginação", () => {
     for (const [file, method] of [
       ["server/dbLegacy.ts", "export async function listIncidents("],
-      ["server/tenantOperational.ts", "export async function listIncidentsForTenant("],
+      ["server/tenantOperational.ts", "export function incidentTenantListWhere("],
     ] as const) {
       const source = read(file);
       const snippet = source.slice(source.indexOf(method), source.indexOf(method) + 2400);
@@ -77,8 +84,13 @@ describe("AXED-F013/F014/F018: contrato de listagem tenant-aware", () => {
   it("tenant read model preserva isolamento na mesma cláusula WHERE do período", () => {
     const s = read("server/tenantOperational.ts");
     const part = s.slice(s.indexOf("export async function listIncidentsForTenant("), s.indexOf("export async function getIncidentForTenant("));
-    expect(part).toContain("eq(incidentTenantScopes.organizationId, tenantId)");
-    expect(part).toContain("const where = and(...filters)");
+    const filter=s.slice(s.indexOf("export function incidentTenantListWhere("),s.indexOf("export async function listIncidentsForTenant("));
+    expect(filter).toContain("eq(incidentTenantScopes.organizationId, tenantId)");
+    expect(filter).toContain("return and(...filters)");
+    expect(part).toContain("const where = incidentTenantListWhere(tenantId,input)");
+    const cursor=read("server/incidentCursorLab.ts");
+    expect(cursor).toContain("incidentTenantListWhere(before.tenantId,{...input,teamId:before.teamId})");
+    expect(cursor).toContain(".where(and(where,inArray(incidents.id,page.ids)))");
     expect(part).toContain(".where(where)");
     expect(part).toContain(".limit(input.pageSize)");
     expect(part).toContain(".offset((input.page - 1) * input.pageSize)");

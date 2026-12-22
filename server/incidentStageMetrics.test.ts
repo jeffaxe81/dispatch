@@ -53,7 +53,9 @@ describe("AXED-F011 — estágio de ocorrência é derivado de histórico audita
     expect(stage).toContain("STAGE_ENTRY_EVENTS");
     expect(stage).not.toContain("stageEnteredAt: row.incident.createdAt");
     const narrowed = tenant.slice(tenant.indexOf("export async function listIncidentsForTenant"), tenant.indexOf("export async function getIncidentForTenant"));
-    expect(narrowed).toContain("eq(incidentTenantScopes.organizationId, tenantId)");
+    const filter=tenant.slice(tenant.indexOf("export function incidentTenantListWhere"),tenant.indexOf("export async function listIncidentsForTenant"));
+    expect(filter).toContain("eq(incidentTenantScopes.organizationId, tenantId)");
+    expect(narrowed).toContain("const where = incidentTenantListWhere(tenantId,input)");
     expect(narrowed.indexOf(".limit(input.pageSize)")).toBeLessThan(narrowed.indexOf("withIncidentStageEntry(db, rows)"));
     expect(legacy.slice(legacy.indexOf("export async function listIncidents("), legacy.indexOf("export async function getIncidentById("))).toContain("withIncidentStageEntry(db, rows)");
   });

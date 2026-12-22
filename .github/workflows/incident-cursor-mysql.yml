@@ -1,0 +1,56 @@
+name: Incident cursor MySQL 8.4 (isolated)
+on:
+  push:
+    branches: ["feat/d012j-central-265-cursor-20261222"]
+  pull_request:
+    branches: ["fix/android-oauth-contract-20261221"]
+    paths:
+      - 'server/incidentCursor*'
+      - 'server/incidentListValidation.ts'
+      - 'server/tenantOperational.ts'
+      - 'server/tenantAwareAppRouter.ts'
+      - 'server/routers.ts'
+      - 'scripts/security/incident-cursor-mysql-smoke.ts'
+      - '.github/workflows/incident-cursor-mysql.yml'
+permissions:
+  contents: read
+concurrency:
+  group: incident-cursor-mysql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  cursor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: "true"
+      NODE_ENV: test
+      AXE_INCIDENT_CURSOR_LAB_ENABLED: "true"
+      JWT_SECRET: ci-only-incident-cursor-session-secret-2026
+      DATABASE_URL: mysql://incident_cursor_ci:ci-only-cursor@127.0.0.1:3306/dispatch_incident_cursor_ci
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: dispatch_incident_cursor_ci
+          MYSQL_USER: incident_cursor_ci
+          MYSQL_PASSWORD: ci-only-cursor
+          MYSQL_ROOT_PASSWORD: ci-only-cursor-root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: corepack enable
+      - run: corepack pnpm install --frozen-lockfile
+      - run: corepack pnpm db:migrate
+      - name: Frozen pages and scope with concurrent MySQL inserts
+        run: corepack pnpm exec tsx scripts/security/incident-cursor-mysql-smoke.ts

@@ -1,4 +1,5 @@
 import { incidentListInputSchema } from "./incidentListValidation";
+import { listIncidentCursorForUser } from "./incidentCursorLab";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import { TRPCError } from "@trpc/server";
@@ -122,6 +123,7 @@ const tenantOverrides = router({
     list: operationalProcedure
       .input(incidentListInputSchema)
       .query(async ({ ctx, input }) => {
+        if(input.cursor!==undefined)return listIncidentCursorForUser(ctx.user,ctx.req,{...input,cursor:input.cursor});
         const tenantId = await tenantFor(ctx);
         // Tenant and team restrictions must both hold: the database filter
         // is applied before counting and paginating incident records.

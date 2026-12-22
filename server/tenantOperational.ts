@@ -94,8 +94,7 @@ export async function assertVehicleTenant(tenantId: number, vehicleId: number) {
   if (!row) throw new TRPCError({ code: "FORBIDDEN", message: "A viatura pertence a outra empresa ou ainda não possui tenant mapeado." });
 }
 
-export async function listIncidentsForTenant(tenantId: number, input: IncidentListInput) {
-  const db = await requireDb();
+export function incidentTenantListWhere(tenantId: number, input: IncidentListInput) {
   const filters = [eq(incidentTenantScopes.organizationId, tenantId)];
   if (input.search) {
     const pattern = incidentLiteralSearchPattern(input.search);
@@ -110,7 +109,12 @@ export async function listIncidentsForTenant(tenantId: number, input: IncidentLi
   if (input.teamId) filters.push(eq(incidents.assignedTeamId, input.teamId));
   if (input.openedFrom) filters.push(gte(incidents.createdAt, input.openedFrom));
   if (input.openedBefore) filters.push(lt(incidents.createdAt, input.openedBefore));
-  const where = and(...filters);
+  return and(...filters);
+}
+
+export async function listIncidentsForTenant(tenantId: number, input: IncidentListInput) {
+  const db = await requireDb();
+  const where = incidentTenantListWhere(tenantId,input);
   const [rows, totalRows, stageSummary] = await Promise.all([
     db.select({ incident: incidents, teamCode: teams.code, teamName: teams.name, vehiclePrefix: vehicles.prefix })
       .from(incidents)
