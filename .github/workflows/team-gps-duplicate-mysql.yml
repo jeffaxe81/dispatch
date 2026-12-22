@@ -1,0 +1,52 @@
+name: PWA GPS duplicate MySQL 8.4 (isolated)
+on:
+  push:
+    branches: ["feat/d012j-central-266-gps-20261222"]
+  pull_request:
+    branches: ["fix/android-oauth-contract-20261221"]
+    paths:
+      - 'server/dbLegacy.ts'
+      - 'server/teamLocation*'
+      - 'scripts/security/team-gps-duplicate-mysql-smoke.ts'
+      - '.github/workflows/team-gps-duplicate-mysql.yml'
+permissions:
+  contents: read
+concurrency:
+  group: team-gps-mysql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  gps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: "true"
+      NODE_ENV: test
+      JWT_SECRET: ci-only-team-gps-session-secret-2026
+      DATABASE_URL: mysql://team_gps_ci:ci-only-gps@127.0.0.1:3306/dispatch_team_gps_ci
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: dispatch_team_gps_ci
+          MYSQL_USER: team_gps_ci
+          MYSQL_PASSWORD: ci-only-gps
+          MYSQL_ROOT_PASSWORD: ci-only-gps-root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: corepack enable
+      - run: corepack pnpm install --frozen-lockfile
+      - run: corepack pnpm db:migrate
+      - name: PWA GPS duplicate and timestamp regression
+        run: corepack pnpm exec tsx scripts/security/team-gps-duplicate-mysql-smoke.ts
