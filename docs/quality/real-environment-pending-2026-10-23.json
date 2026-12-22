@@ -10,7 +10,7 @@
     "do_not_disable_technical_security_gates": true
   },
   "release_status": "NOT_APPROVED_FOR_PRODUCTION",
-  "risk_note": "Probes/replay externos e alterações em sistemas externos não estão habilitados pela pilha J31-J33. Escopo V1.0: homologação dos adapters NEO e CRM é não impeditiva por decisão do mantenedor de 22/12/2026; mantê-los desativados operacionalmente até homologação específica. Inventário permanece no gate obrigatório.",
+  "risk_note": "Probes/replay externos e alterações em sistemas externos não estão habilitados pela pilha J31-J33. Escopo V1.0 aprovado pelo mantenedor em 22/12/2026: NEO, CRM e Motor de Inventário (produto separado jeffaxe81/motor) são integrações opcionais, sem homologação externa impeditiva para o Despacho. Permanecem desativadas até aprovação específica; verificar funcionamento do core sem dependências externas.",
   "external_environment_tests": [
     {
       "id": "DISPATCH-REAL-01",
@@ -25,11 +25,11 @@
     },
     {
       "id": "DISPATCH-REAL-02",
-      "area": "Integração Inventário (NEO e CRM não impeditivos para V1.0)",
+      "area": "Independência operacional das integrações externas (NEO, CRM, Inventário opcionais)",
       "status": "PENDING_REAL_ENVIRONMENT",
       "gate": "PRODUCTION_GO",
-      "procedure": "Testar adapter real Inventário somente em homologação opt-in e sob credenciais limitadas; confirmar resultado de probe one-shot sem replay indevido. Verificar que NEO e CRM não são necessários para o fluxo essencial da V1.0 e não executar operações externas nesses adapters antes de homologação própria.",
-      "evidence_required": "grant/auditoria sanitizados, comparação com Inventário externo e comprovação de que NEO/CRM permanecem inativos sem bloquear o fluxo essencial",
+      "procedure": "Validar no ambiente de homologação do Despacho que o candidato opera sem NEO, CRM e Motor de Inventário, com integrações desativadas, nenhuma chamada ou mutação externa indevida e degradação controlada quando o Motor estiver indisponível. Homologação externa de cada adapter fica em entrega independente, antes de sua ativação.",
+      "evidence_required": "evidência sanitizada do fluxo essencial de ocorrências, autenticação, mapa e despacho sem integração externa, ausência de chamadas/mutações indevidas, indicadores e auditoria; não declarar homologação específica dos adapters",
       "owner": "to_be_assigned",
       "executed_at": null,
       "evidence_url": null

@@ -101,3 +101,8 @@ Checklist inicial não representa reprovação; exige evidência atual. Gate té
 - Integrações NEO e CRM: **não impeditivas** para V1.0; homologação específica postergada. Não habilitar operações externas nesses adapters sem evidência própria; preservar implementação existente e controles de segurança.
 - DISPATCH-REAL-02 permanece PENDING e obrigatório para Inventário e para confirmar que o fluxo essencial funciona sem NEO/CRM. Nenhuma aprovação de teste externo inferida.
 - DISPATCH-REAL-01/03 e gates Mobile permanecem inalterados. Produção NO_GO até os gates aplicáveis e revisão humana.
+
+## 2026-12-22 — Inventário como produto separado
+- O Motor de Ativos/Inventário é um produto independente: [jeffaxe81/motor](https://github.com/jeffaxe81/motor), banco PostgreSQL próprio, integração REST/eventos. A entrega do Despacho V1.0 não depende da conclusão do Motor nem da sua homologação externa.
+- NEO, CRM e Inventário são opcionais e não impeditivos como integrações externas da V1.0. Preservar código e manter integrações desativadas até suas homologações próprias; desenvolver Motor em projeto separado sem acesso SQL cruzado.
+- DISPATCH-REAL-02 permanece PENDING como prova obrigatória de independência do core do Despacho e operação segura sem as três integrações. Nenhum resultado externo foi declarado PASS. Demais gates e NO_GO produtivo preservados.
