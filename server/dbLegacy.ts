@@ -738,8 +738,22 @@ export function teamLocationAdvancePredicate(teamId: number, capturedAt: Date) {
 }
 
 export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date }) {
+  // Both MySQL location timestamps have second precision; use exactly the
+  // same value for the persisted watermark, history and audit receipt.
+  const capturedAtMs = input.capturedAt.getTime();
+  if (!Number.isFinite(capturedAtMs)) throw new Error("Horário de localização inválido.");
+  input = { ...input, capturedAt: new Date(Math.floor(capturedAtMs / 1000) * 1000) };
   const db = await requireDb();
   await db.transaction(async tx => {
+    // The conditional UPDATE locks the team row and atomically elects the
+    // newer sample. A replay or late sample must not write history or audit.
+    const [advance] = await tx.update(teams).set({ lastLatitude: input.latitude.toFixed(7), lastLongitude: input.longitude.toFixed(7), lastLocationAt: input.capturedAt }).where(teamLocationAdvancePredicate(input.teamId, input.capturedAt));
+    if (advance.affectedRows === 0) {
+      const team = (await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, input.teamId)).limit(1))[0];
+      if (!team) throw new Error("Equipe não encontrada.");
+      return;
+    }
+    if (advance.affectedRows !== 1) throw new Error("Falha ao confirmar avanço da localização.");
     await tx.insert(teamLocations).values({
       teamId: input.teamId,
       userId: input.userId,
@@ -750,7 +764,6 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
       headingDegrees: input.headingDegrees?.toFixed(2) ?? null,
       capturedAt: input.capturedAt,
     });
-    await tx.update(teams).set({ lastLatitude: input.latitude.toFixed(7), lastLongitude: input.longitude.toFixed(7), lastLocationAt: input.capturedAt }).where(teamLocationAdvancePredicate(input.teamId, input.capturedAt));
     await tx.insert(auditLogs).values({ resourceType: "team", resourceId: input.teamId, action: "location_received", actorUserId: input.userId, beforeData: null, afterData: { locationStored: true, capturedAt: input.capturedAt.toISOString() } });
   });
 }
