@@ -12,11 +12,11 @@ import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {readNativeExchangeBody,runNativeExchangeStreamLab,NATIVE_EXCHANGE_PATH,NATIVE_EXCHANGE_CONTENT_TYPE} from "../../server/mobileExchangeWire";
-import { randomUUID, generateKeyPairSync, sign, createHash } from "node:crypto";
+import { randomUUID, randomBytes, generateKeyPairSync, sign, createHash } from "node:crypto";
 import {MOBILE_JAVA_SOURCES,MOBILE_JAVA_SOURCE_COMMIT} from "./mobile-native-java-fixture";
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
 import {executeNativeLabIncidentCommand} from "../../server/mobileNativeIncidentLab";
-import {recordNativeLabPosition} from "../../server/mobileNativeGpsLab";
+import {recordNativeLabPosition,recordSequencedNativeLabPosition} from "../../server/mobileNativeGpsLab";
 import {recordTeamLocation} from "../../server/dbLegacy";
 import {readAuthenticatedLabFieldIdentity} from "../../server/mobileFieldIdentity";
 import { readCandidateFieldSnapshot,readAuthenticatedLabFieldSnapshot } from "../../server/mobileFieldSnapshot";
@@ -38,7 +38,7 @@ import {
   revokeRegisteredMobileDeviceHash,
 } from "../../server/mobileDeviceMySqlRegistry";
 import {
-  issueSessionAfterCodeRedemption,
+  issueSessionAfterCodeRedemption,MOBILE_SESSION_TTL_MS,
   verifyMobileSession,revokeMobileSession,
 } from "../../server/mobileSessionService";
 
@@ -787,6 +787,152 @@ async function checkLegacyGpsDedup(conn:Connection,now:number){
   }
 }
 
+/** #266: durable sequenced GPS candidate, using disposable real MySQL only. */
+async function checkSequencedGps(conn:Connection,now:number){
+  const prefix="GS"+randomUUID().replaceAll("-","").slice(0,12);
+  const orgIds:number[]=[],teamIds:number[]=[],userIds:number[]=[],deviceHashes:string[]=[];
+  const base=Math.floor(now/1000)*1000;
+  const store=createMySqlMobileSessionStore();
+  const newKey=()=>randomBytes(32).toString("base64url");
+  const hash=(value:string)=>createHash("sha256").update(value,"ascii").digest("hex");
+  let constraint=false;
+  try{
+    for(let n=0;n<2;n++){
+      const [org]=await conn.execute<ResultSetHeader>("INSERT INTO organizations (code,name) VALUES (?,?)",
+        [prefix+n,"Synthetic sequenced GPS tenant"]);
+      orgIds.push(org.insertId);
+      const [team]=await conn.execute<ResultSetHeader>(
+        "INSERT INTO teams (code,name,agency,organization_id) VALUES (?,?,?,?)",
+        [prefix+n,"Synthetic sequenced GPS team","CI",org.insertId]);
+      teamIds.push(team.insertId);
+      const [user]=await conn.execute<ResultSetHeader>(
+        "INSERT INTO users (openId,operational_role,teamId,active) VALUES (?,'agente',?,true)",
+        [prefix+n,team.insertId]);
+      userIds.push(user.insertId);
+    }
+    async function newDevice(n:number){
+      const deviceId="CI_GPS_"+randomUUID().replaceAll("-","");
+      const principal={...actor(deviceId),userId:userIds[n],organizationId:orgIds[n],teamId:teamIds[n]};
+      const deviceHash=hashMobileDeviceIdentifier(deviceId);
+      deviceHashes.push(deviceHash);
+      await registerApprovedMobileDevice({deviceHash,userId:principal.userId,
+        organizationId:principal.organizationId,teamId:principal.teamId,registeredAtMs:base-2000,revokedAtMs:null});
+      return {principal,deviceHash};
+    }
+    async function newSession(device:Awaited<ReturnType<typeof newDevice>>,issuedAtMs:number){
+      const handle=newKey();
+      const sessionHash=hash(handle);
+      await store.create({sessionHash,deviceHash:device.deviceHash,userId:device.principal.userId,
+        organizationId:device.principal.organizationId,teamId:device.principal.teamId,
+        issuedAtMs,expiresAtMs:issuedAtMs+MOBILE_SESSION_TTL_MS,revokedAtMs:null});
+      return {...device,handle,sessionHash,issuedAtMs};
+    }
+    const firstDevice=await newDevice(0);
+    const first=await newSession(firstDevice,base-1000);
+    const otherTenant=await newSession(await newDevice(1),base-1000);
+    const otherDevice=await newSession(await newDevice(0),base-1000);
+    const captured=(sequence:number,idempotencyKey:string,capturedAtMs:number)=>({
+      sequence,idempotencyKey,latitude:0.01,longitude:0.02,accuracyMeters:10,capturedAtMs});
+    const send=(scope:typeof first,raw:unknown,at:number)=>
+      recordSequencedNativeLabPosition(scope.handle,scope.principal,raw,at);
+    const key1=newKey();
+    const firstFix=captured(1,key1,base);
+    const secondFix=captured(3,newKey(),base+20_000);
+    const failedFix=captured(4,newKey(),base+60_000);
+    const count=async(teamId:number,expected:number)=>{
+      const [rows]=await conn.execute<RowDataPacket[]>(
+        "SELECT COUNT(*) AS total FROM team_locations WHERE team_id=?",[teamId]);
+      const [audits]=await conn.execute<RowDataPacket[]>(
+        "SELECT COUNT(*) AS total, SUM(JSON_CONTAINS_PATH(after_data,'one','$.latitude','$.longitude','$.idempotencyKey')) AS privateData FROM audit_logs WHERE resource_type='team' AND resource_id=? AND action='location_received'",[teamId]);
+      const [receipts]=await conn.execute<RowDataPacket[]>(
+        "SELECT COUNT(*) AS total FROM mobile_gps_receipts WHERE team_id=?",[teamId]);
+      assert.equal(Number(rows[0]?.total),expected);
+      assert.equal(Number(audits[0]?.total),expected);
+      assert.equal(Number(audits[0]?.privateData??0),0);
+      assert.equal(Number(receipts[0]?.total),expected);
+    };
+    const ok={success:true};
+    // First request and 15 identical concurrent retries all receive the same
+    // receipt; an independent observer connection sees exactly one committed write.
+    const responses=await Promise.allSettled(Array.from({length:16},()=>send(first,firstFix,base)));
+    for(const response of responses){
+      assert.equal(response.status,"fulfilled");
+      if(response.status==="fulfilled")assert.deepEqual(response.value,ok);
+    }
+    await count(teamIds[0],1);
+    await assert.rejects(send(first,{...firstFix,sequence:0},base));
+    await assert.rejects(send(first,{...firstFix,sequence:1.5},base));
+    await assert.rejects(send(first,{...firstFix,idempotencyKey:"invalid"},base));
+    await assert.rejects(send(first,{...firstFix,latitude:0.03},base));
+    await assert.rejects(send(first,{...firstFix,sequence:2},base));
+    await assert.rejects(send(first,{...firstFix,idempotencyKey:newKey()},base));
+    await assert.rejects(recordSequencedNativeLabPosition(first.handle,otherTenant.principal,firstFix,base));
+    await assert.rejects(recordSequencedNativeLabPosition(first.handle,otherDevice.principal,firstFix,base));
+    assert.deepEqual(await send(otherTenant,firstFix,base),ok);
+    await count(teamIds[1],1);
+    assert.deepEqual(await send(first,secondFix,base+20_000),ok);
+    // Lost acknowledgement after a newer fix: old exact receipt can be
+    // acknowledged within the authorized session, but cannot persist again.
+    assert.deepEqual(await send(first,firstFix,base+45_000),ok);
+    await assert.rejects(send(first,captured(2,newKey(),base+45_000),base+45_000));
+    await assert.rejects(send(first,captured(3,newKey(),base+45_000),base+45_000));
+    await assert.rejects(send(first,captured(5,newKey(),base+19_000),base+45_000));
+    // Once this session opts into sequencing, the legacy four-field lab API
+    // cannot bypass its ledger, even when the team timing would allow a write.
+    await assert.rejects(recordNativeLabPosition(first.handle,first.principal,
+      {latitude:0.01,longitude:0.02,accuracyMeters:10,capturedAtMs:base+45_000},base+45_000));
+    await count(teamIds[0],2);
+    // Force the final receipt INSERT to fail after history/watermark/audit.
+    // Only the throwaway schema is changed; retry after rollback must work.
+    await conn.query("ALTER TABLE mobile_gps_receipts ADD CONSTRAINT ci_gps_fail_four CHECK (sequence_no <> 4)");
+    constraint=true;
+    await assert.rejects(send(first,failedFix,base+60_000));
+    await count(teamIds[0],2);
+    const [watermark]=await conn.execute<RowDataPacket[]>(
+      "SELECT UNIX_TIMESTAMP(last_location_at) AS lastSeconds FROM teams WHERE id=?",[teamIds[0]]);
+    assert.equal(Number(watermark[0]?.lastSeconds),base/1000+20);
+    await conn.query("ALTER TABLE mobile_gps_receipts DROP CHECK ci_gps_fail_four");
+    constraint=false;
+    assert.deepEqual(await send(first,failedFix,base+60_000),ok);
+    await count(teamIds[0],3);
+    // Another device in the same team has an independent sequence but cannot
+    // evade the existing shared team cadence/watermark.
+    await assert.rejects(send(otherDevice,captured(1,key1,base+60_000),base+60_000));
+    assert.deepEqual(await send(otherDevice,captured(1,key1,base+80_000),base+80_000),ok);
+    await count(teamIds[0],4);
+    await revokeMobileSession(store,first.handle,base+90_000);
+    await assert.rejects(send(first,failedFix,base+90_001));
+    const renewed=await newSession(firstDevice,base+90_001);
+    assert.deepEqual(await send(renewed,captured(1,key1,base+100_000),base+100_000),ok);
+    await count(teamIds[0],5);
+    await count(teamIds[1],1);
+    await assert.rejects(send(otherTenant,firstFix,base+MOBILE_SESSION_TTL_MS));
+    const [ledger]=await conn.execute<RowDataPacket[]>(
+      "SELECT sequence_no,idempotency_hash,payload_hash FROM mobile_gps_receipts WHERE session_hash=? ORDER BY sequence_no",[first.sessionHash]);
+    assert.deepEqual(ledger.map(row=>Number(row.sequence_no)),[1,3,4]);
+    for(const row of ledger){
+      assert.match(String(row.idempotency_hash),/^[a-f0-9]{64}$/);
+      assert.match(String(row.payload_hash),/^[a-f0-9]{64}$/);
+      assert.notEqual(row.idempotency_hash,key1);
+    }
+    console.log("PASS: sequenced GPS MySQL receipt; 16 identical concurrent requests/one write, payload/key/sequence conflicts, delayed exact ACK, no downgrade, rollback, device/team/session isolation, revocation and expiry.");
+  }finally{
+    if(constraint)await conn.query("ALTER TABLE mobile_gps_receipts DROP CHECK ci_gps_fail_four").catch(()=>{});
+    for(const id of teamIds){
+      await conn.execute("DELETE FROM mobile_gps_receipts WHERE team_id=?",[id]);
+      await conn.execute("DELETE FROM audit_logs WHERE resource_type='team' AND resource_id=? AND action='location_received'",[id]);
+      await conn.execute("DELETE FROM team_locations WHERE team_id=?",[id]);
+    }
+    for(const hash of deviceHashes){
+      await conn.execute("DELETE FROM mobile_sessions WHERE device_hash=?",[hash]);
+      await conn.execute("DELETE FROM mobile_registered_devices WHERE device_hash=?",[hash]);
+    }
+    for(const id of userIds)await conn.execute("DELETE FROM users WHERE id=?",[id]);
+    for(const id of teamIds)await conn.execute("DELETE FROM teams WHERE id=?",[id]);
+    for(const id of orgIds)await conn.execute("DELETE FROM organizations WHERE id=?",[id]);
+  }
+}
+
 async function main():Promise<void> {
   const url=isolatedUrl();
   const observer=await mysql.createConnection(url);
@@ -820,7 +966,18 @@ async function main():Promise<void> {
       key_hash varchar(64) NOT NULL UNIQUE,
       enrolled_at_ms bigint NOT NULL
     ) ENGINE=InnoDB`);
+    // #266 receipt table is a reviewed candidate, applied ONLY here in disposable CI.
+    await observer.query(`CREATE TABLE mobile_gps_receipts (
+      session_hash varchar(64) NOT NULL, device_hash varchar(64) NOT NULL,
+      organization_id int NOT NULL, team_id int NOT NULL, sequence_no int NOT NULL,
+      idempotency_hash varchar(64) NOT NULL, payload_hash varchar(64) NOT NULL,
+      expires_at_ms bigint NOT NULL,
+      PRIMARY KEY (session_hash,device_hash,organization_id,team_id,sequence_no),
+      UNIQUE KEY mobile_gps_receipts_key_unique (session_hash,device_hash,organization_id,team_id,idempotency_hash),
+      KEY mobile_gps_receipts_expiry_idx (expires_at_ms)
+    ) ENGINE=InnoDB`);
     await checkFieldSnapshot(observer,now);
+    await checkSequencedGps(observer,now);
     await checkLegacyGpsDedup(observer,now);
 
     for(const deviceHash of hashes) {
@@ -1056,6 +1213,7 @@ async function main():Promise<void> {
   } finally {
     if(transactionOpen)await locker.rollback().catch(()=>{});
     // All mutation is confined to the per-run throwaway CI database.
+    await observer.execute("DROP TABLE IF EXISTS mobile_gps_receipts").catch(()=>{});
     await observer.execute("DROP TABLE IF EXISTS mobile_device_proof_challenges").catch(()=>{});
     await observer.execute("DROP TABLE IF EXISTS mobile_device_keys").catch(()=>{});
     for(const hash of hashes){
