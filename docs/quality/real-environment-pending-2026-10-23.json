@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "AXE Dispatch",
-  "review_date": "2026-10-23",
+  "review_date": "2026-12-22",
   "policy": {
     "development_may_continue_without_external_environment": true,
     "automated_code_security_tests_required": true,
@@ -10,7 +10,7 @@
     "do_not_disable_technical_security_gates": true
   },
   "release_status": "NOT_APPROVED_FOR_PRODUCTION",
-  "risk_note": "Probes/replay externos e alterações em sistemas externos não estão habilitados pela pilha J31-J33.",
+  "risk_note": "Probes/replay externos e alterações em sistemas externos não estão habilitados pela pilha J31-J33. Escopo V1.0: homologação dos adapters NEO e CRM é não impeditiva por decisão do mantenedor de 22/12/2026; mantê-los desativados operacionalmente até homologação específica. Inventário permanece no gate obrigatório.",
   "external_environment_tests": [
     {
       "id": "DISPATCH-REAL-01",
@@ -25,11 +25,11 @@
     },
     {
       "id": "DISPATCH-REAL-02",
-      "area": "Integrações",
+      "area": "Integração Inventário (NEO e CRM não impeditivos para V1.0)",
       "status": "PENDING_REAL_ENVIRONMENT",
       "gate": "PRODUCTION_GO",
-      "procedure": "Testar adapters reais NEO/CRM/Inventário somente em homologação opt-in e sob credenciais limitadas; confirmar resultado de probe one-shot sem replay indevido.",
-      "evidence_required": "grant/auditoria sanitizados e comparação com sistema externo",
+      "procedure": "Testar adapter real Inventário somente em homologação opt-in e sob credenciais limitadas; confirmar resultado de probe one-shot sem replay indevido. Verificar que NEO e CRM não são necessários para o fluxo essencial da V1.0 e não executar operações externas nesses adapters antes de homologação própria.",
+      "evidence_required": "grant/auditoria sanitizados, comparação com Inventário externo e comprovação de que NEO/CRM permanecem inativos sem bloquear o fluxo essencial",
       "owner": "to_be_assigned",
       "executed_at": null,
       "evidence_url": null

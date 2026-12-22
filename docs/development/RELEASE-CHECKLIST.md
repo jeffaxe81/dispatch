@@ -96,3 +96,8 @@ Checklist inicial não representa reprovação; exige evidência atual. Gate té
 
 ### 2026-12-21 16:21 UTC — conclusão do workflow corretivo
 [Qualidade 50844057101/job 156923493368](https://github.com/jeffaxe81/dispatch/actions/runs/50844057101/job/156923493368) SUCCESS no SHA `df2ba7c0cdb9d27df4bf48db55dec5bf16192939`: 437/437 suítes e 4907/4907 testes (logs 16:19:58 UTC), incluindo 7/7 assetInventoryClient.test.ts; segurança, TypeScript, build, empacotamento Docker PASS. Recuperação isolada job 156923493840 e diagnóstico runner 156923493925 PASS; R7 opcional skipped. Homologado o escopo do cliente HTTP contra fixtures, não o provedor real. Sem repetição da matriz Android ou R004 aprovadas; gates externos e produção NO_GO. Próxima prioridade: revisão de autorização e escopo efetivo do Inventário, somente correções comprovadas.
+
+## 2026-12-22 — escopo da V1.0 (decisão do mantenedor)
+- Integrações NEO e CRM: **não impeditivas** para V1.0; homologação específica postergada. Não habilitar operações externas nesses adapters sem evidência própria; preservar implementação existente e controles de segurança.
+- DISPATCH-REAL-02 permanece PENDING e obrigatório para Inventário e para confirmar que o fluxo essencial funciona sem NEO/CRM. Nenhuma aprovação de teste externo inferida.
+- DISPATCH-REAL-01/03 e gates Mobile permanecem inalterados. Produção NO_GO até os gates aplicáveis e revisão humana.
