@@ -8,13 +8,20 @@ describe("AXE Dispatch — six-front incremental integration regression",()=>{
     const tenant=source("server/tenantOperational.ts");
     const legacy=source("server/dbLegacy.ts");
     const tenantStart=tenant.indexOf("export async function listIncidentsForTenant(");
-    const tenantEnd=tenant.indexOf("export async function getIncidentForTenant(",tenantStart);
-    const segment=tenant.slice(tenantStart,tenantEnd);
-    expect(segment).toContain("incidentLiteralSearchPattern(input.search)");
-    expect(segment).toContain("ESCAPE '!'");
-    expect(segment).toContain("eq(incidentTenantScopes.organizationId, tenantId)");
+    const filters=tenant.slice(tenant.indexOf("function incidentTenantListFilters("),tenantStart);
+    const segment=tenant.slice(tenantStart,tenant.indexOf("type TenantIncidentRow",tenantStart));
+    const snapshot=tenant.slice(tenant.indexOf("export async function listIncidentSnapshotForAgent("),tenant.indexOf("export async function getIncidentForTenant("));
+    expect(filters).toContain("incidentLiteralSearchPattern(input.search)");
+    expect(filters).toContain("ESCAPE '!'");
+    expect(filters).toContain("eq(incidentTenantScopes.organizationId, tenantId)");
+    expect(filters).toContain("return and(...filters)");
+    expect(segment).toContain("const where = incidentTenantListFilters(tenantId, input)");
+    expect(segment).toContain(".where(where)");
     expect(segment).toContain(".limit(input.pageSize)");
     expect(segment).toContain("count()");
+    expect(snapshot).toContain("const where = incidentTenantListFilters(tenantId, input)");
+    expect(snapshot).toContain(".innerJoin(teams, teamScope).where(where)");
+    expect(snapshot).toContain(".where(and(where, inArray(incidents.id, [...ids])))");
     const legacySegment=legacy.slice(legacy.indexOf("export async function listIncidents("),
       legacy.indexOf("export async function getIncidentById("));
     expect(legacySegment).toContain("incidentLiteralSearchPattern(input.search)");
