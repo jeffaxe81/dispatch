@@ -17,6 +17,7 @@ import {MOBILE_JAVA_SOURCES,MOBILE_JAVA_SOURCE_COMMIT} from "./mobile-native-jav
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
 import {executeNativeLabIncidentCommand} from "../../server/mobileNativeIncidentLab";
 import {recordNativeLabPosition} from "../../server/mobileNativeGpsLab";
+import {recordTeamLocation} from "../../server/dbLegacy";
 import {readAuthenticatedLabFieldIdentity} from "../../server/mobileFieldIdentity";
 import { readCandidateFieldSnapshot,readAuthenticatedLabFieldSnapshot } from "../../server/mobileFieldSnapshot";
 import { listIncidentsForTenantSnapshotCandidate } from "../../server/tenantOperational";
@@ -720,6 +721,72 @@ async function checkFieldSnapshot(conn:Connection,now:number){
   }
 }
 
+/** #266: exercise the real legacy write transaction in disposable MySQL.
+ * Two synthetic tenants; no operational routes, GPS devices or session gates are changed.
+ */
+async function checkLegacyGpsDedup(conn:Connection,now:number){
+  const prefix="GD"+randomUUID().replaceAll("-","").slice(0,12);
+  const orgIds:number[]=[],teamIds:number[]=[],userIds:number[]=[];
+  const second=Math.floor(now/1000)*1000;
+  try{
+    for(let n=0;n<2;n++){
+      const [org]=await conn.execute<ResultSetHeader>("INSERT INTO organizations (code,name) VALUES (?,?)",
+        [prefix+n,"Synthetic GPS tenant"]);
+      orgIds.push(org.insertId);
+      const [team]=await conn.execute<ResultSetHeader>(
+        "INSERT INTO teams (code,name,agency,organization_id) VALUES (?,?,?,?)",
+        [prefix+n,"Synthetic GPS team","CI",org.insertId]);
+      teamIds.push(team.insertId);
+      const [user]=await conn.execute<ResultSetHeader>(
+        "INSERT INTO users (openId,operational_role,teamId,active) VALUES (?,'agente',?,true)",
+        [prefix+n,team.insertId]);
+      userIds.push(user.insertId);
+    }
+    const fix=(n:number,time:number)=>({
+      teamId:teamIds[n],userId:userIds[n],latitude:0.01,longitude:0.02,
+      accuracyMeters:10,capturedAt:new Date(time),
+    });
+    const verify=async(n:number,expectedSeconds:number[])=>{
+      const [points]=await conn.execute<RowDataPacket[]>(
+        "SELECT UNIX_TIMESTAMP(captured_at) AS capturedSeconds FROM team_locations WHERE team_id=? ORDER BY captured_at,id",[teamIds[n]]);
+      assert.deepEqual(points.map(point=>Number(point.capturedSeconds)),expectedSeconds);
+      const [audit]=await conn.execute<RowDataPacket[]>(
+        "SELECT COUNT(*) AS total, SUM(JSON_CONTAINS_PATH(after_data,'one','$.latitude','$.longitude')) AS rawCoordinates FROM audit_logs WHERE resource_type='team' AND resource_id=? AND action='location_received'",
+        [teamIds[n]]);
+      assert.equal(Number(audit[0]?.total),expectedSeconds.length);
+      assert.equal(Number(audit[0]?.rawCoordinates??0),0);
+      const [team]=await conn.execute<RowDataPacket[]>(
+        "SELECT UNIX_TIMESTAMP(last_location_at) AS lastSeconds FROM teams WHERE id=?",[teamIds[n]]);
+      assert.equal(Number(team[0]?.lastSeconds),expectedSeconds.at(-1));
+    };
+    // Concurrent attempts in the same persisted second MUST have only one winner.
+    const outcomes=await Promise.allSettled(Array.from({length:16},(_,i)=>recordTeamLocation(fix(0,second+(i%8)*101))));
+    for(const outcome of outcomes)if(outcome.status==="rejected")throw outcome.reason;
+    await verify(0,[second/1000]);
+    await recordTeamLocation(fix(0,second));
+    await recordTeamLocation(fix(0,second-1000));
+    await recordTeamLocation(fix(0,second+999));
+    await verify(0,[second/1000]);
+    await recordTeamLocation(fix(1,second));
+    await verify(1,[second/1000]);
+    // A failed history insert must roll back the conditional team advancement.
+    await assert.rejects(recordTeamLocation({...fix(0,second+1000),userId:-1}));
+    await verify(0,[second/1000]);
+    await recordTeamLocation(fix(0,second+1000));
+    await verify(0,[second/1000,second/1000+1]);
+    await verify(1,[second/1000]);
+    console.log("PASS: legacy GPS durable team watermark; 16 concurrent same-second requests, replay/out-of-order no-op, tenant independence, rollback, and sanitized audit.");
+  }finally{
+    for(const id of teamIds){
+      await conn.execute("DELETE FROM audit_logs WHERE resource_type='team' AND resource_id=? AND action='location_received'",[id]);
+      await conn.execute("DELETE FROM team_locations WHERE team_id=?",[id]);
+    }
+    for(const id of userIds)await conn.execute("DELETE FROM users WHERE id=?",[id]);
+    for(const id of teamIds)await conn.execute("DELETE FROM teams WHERE id=?",[id]);
+    for(const id of orgIds)await conn.execute("DELETE FROM organizations WHERE id=?",[id]);
+  }
+}
+
 async function main():Promise<void> {
   const url=isolatedUrl();
   const observer=await mysql.createConnection(url);
@@ -754,6 +821,7 @@ async function main():Promise<void> {
       enrolled_at_ms bigint NOT NULL
     ) ENGINE=InnoDB`);
     await checkFieldSnapshot(observer,now);
+    await checkLegacyGpsDedup(observer,now);
 
     for(const deviceHash of hashes) {
       const record:RegisteredMobileDevice={
