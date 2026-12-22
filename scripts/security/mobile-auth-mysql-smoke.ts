@@ -14,6 +14,7 @@ import {join} from "node:path";
 import {readNativeExchangeBody,runNativeExchangeStreamLab,NATIVE_EXCHANGE_PATH,NATIVE_EXCHANGE_CONTENT_TYPE} from "../../server/mobileExchangeWire";
 import { randomUUID, randomBytes, generateKeyPairSync, sign, createHash } from "node:crypto";
 import {MOBILE_JAVA_SOURCES,MOBILE_JAVA_SOURCE_COMMIT} from "./mobile-native-java-fixture";
+import {MOBILE_SEQUENCED_GPS_JAVA,MOBILE_SEQUENCED_GPS_JAVA_COMMIT} from "./mobile-sequenced-gps-java-fixture";
 import { enrollApprovedMobileKey, loadApprovedMobileKey } from "../../server/mobileDeviceKeyRegistry";
 import {executeNativeLabIncidentCommand} from "../../server/mobileNativeIncidentLab";
 import {recordNativeLabPosition,recordSequencedNativeLabPosition} from "../../server/mobileNativeGpsLab";
@@ -787,6 +788,91 @@ async function checkLegacyGpsDedup(conn:Connection,now:number){
   }
 }
 
+/** Real TLS/Java/MySQL test of the exact new Mobile candidate, not an APK or route. */
+async function checkSequencedMobileTls(conn:Connection,scope:{
+  handle:string;principal:ReturnType<typeof actor>;sessionHash:string;issuedAtMs:number;
+},first:number){
+  const dir=mkdtempSync(join(tmpdir(),"axe-sequenced-gps-tls-"));
+  try{
+    const file=MOBILE_SEQUENCED_GPS_JAVA;
+    const source=Buffer.from(file.source,"utf8");
+    assert.equal(createHash("sha1").update("blob "+source.length+"\0").update(source).digest("hex"),file.sha);
+    const javaPath=join(dir,file.name);
+    writeFileSync(javaPath,source);
+    execFileSync("javac",["-encoding","UTF-8","-d",dir,javaPath],{stdio:"ignore",timeout:30_000});
+    const keyPath=join(dir,"key.pem"),certPath=join(dir,"cert.pem");
+    execFileSync("openssl",["req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+      "-subj","/CN=localhost","-addext","subjectAltName=IP:127.0.0.1",
+      "-keyout",keyPath,"-out",certPath],{stdio:"ignore",timeout:20_000});
+    const path="/api/mobile/v1/gps";
+    const bodyHashes:string[]=[],sequences:number[]=[],receiptCounts:number[]=[];
+    let postCount=0,ackLost=false;
+    const server=createServer({key:readFileSync(keyPath),cert:readFileSync(certPath),minVersion:"TLSv1.2"},async(req,res)=>{
+      let body:Uint8Array|undefined;
+      try{
+        if(req.url!==path||req.method!=="POST"||
+          req.headers["content-type"]!==NATIVE_EXCHANGE_CONTENT_TYPE||
+          req.headers["content-encoding"]!==undefined||
+          req.headersDistinct.authorization?.length!==1||
+          req.headers.authorization!=="Bearer "+scope.handle)throw Error("Sequenced lab denied");
+        postCount++;
+        if(postCount>3)throw Error("Unexpected additional retry");
+        body=await readNativeExchangeBody(req,req.headers["content-length"]);
+        const json=JSON.parse(new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(body));
+        bodyHashes.push(createHash("sha256").update(body).digest("hex"));
+        sequences.push(json.sequence);
+        const clock=first+(postCount===1?0:postCount===2?1:20_000);
+        const result=await recordSequencedNativeLabPosition(scope.handle,scope.principal,json,clock);
+        const [rows]=await conn.execute<RowDataPacket[]>(
+          "SELECT COUNT(*) AS total FROM mobile_gps_receipts WHERE session_hash=?",[scope.sessionHash]);
+        receiptCounts.push(Number(rows[0]?.total));
+        if(postCount===1){ackLost=true;res.destroy();return;}
+        const response=JSON.stringify(result);
+        res.writeHead(200,{"content-type":NATIVE_EXCHANGE_CONTENT_TYPE,"cache-control":"no-store",
+          "content-length":Buffer.byteLength(response),"connection":"close"});
+        res.end(response);
+      }catch{
+        if(!res.headersSent){res.writeHead(400,{"cache-control":"no-store","connection":"close"});res.end();}
+        else res.destroy();
+      }finally{body?.fill(0);}
+    });
+    server.requestTimeout=10_000;server.headersTimeout=5_000;
+    server.setTimeout(10_000,socket=>socket.destroy());
+    try{
+      await new Promise<void>((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",()=>resolve());});
+      const addr=server.address();
+      assert.ok(addr&&typeof addr!=="string"&&addr.address==="127.0.0.1");
+      const output=await new Promise<string>((resolve,reject)=>{
+        const child=spawn("java",["-cp",dir,"com.axesistemas.axedespacho.AxeSequencedGpsLabClient",
+          "https://127.0.0.1:"+addr.port+path,certPath],{stdio:["pipe","pipe","ignore"]});
+        const timer=setTimeout(()=>{child.kill("SIGKILL");reject(Error("Sequenced GPS Java timeout"));},30_000);
+        const chunks:Buffer[]=[];let size=0;
+        child.stdout.on("data",(chunk:Buffer)=>{size+=chunk.length;if(size>64){child.kill("SIGKILL");reject(Error("GPS output too large"));}else chunks.push(chunk);});
+        child.stdin.on("error",()=>{child.kill("SIGKILL");reject(Error("GPS input failed"));});
+        child.on("error",()=>{clearTimeout(timer);reject(Error("GPS process failed"));});
+        child.on("close",code=>{clearTimeout(timer);if(code!==0){reject(Error("GPS sequence not confirmed"));return;}
+          resolve(Buffer.concat(chunks).toString("ascii"));});
+        child.stdin.end([scope.handle,first,scope.issuedAtMs+MOBILE_SESSION_TTL_MS].join("\n"));
+      });
+      assert.equal(output,"PASS");
+      assert.equal(ackLost,true);
+      assert.equal(postCount,3,"one explicit retry and one new observation");
+      assert.deepEqual(sequences,[1,1,2]);
+      assert.deepEqual(receiptCounts,[1,1,2]);
+      assert.equal(bodyHashes[0],bodyHashes[1],"lost ACK must resend identical bytes");
+      assert.notEqual(bodyHashes[1],bodyHashes[2],"new sample must use a new sequence and key");
+      const [rows]=await conn.execute<RowDataPacket[]>(
+        "SELECT sequence_no,idempotency_hash FROM mobile_gps_receipts WHERE session_hash=? ORDER BY sequence_no",[scope.sessionHash]);
+      assert.deepEqual(rows.map(r=>Number(r.sequence_no)),[1,2]);
+      assert.notEqual(rows[0]?.idempotency_hash,rows[1]?.idempotency_hash);
+      console.log("PASS: pinned Mobile sequenced GPS over real TLS/MySQL; lost ACK, byte-exact explicit retry, receipts 1/1/2 and next sequence",MOBILE_SEQUENCED_GPS_JAVA_COMMIT);
+    }finally{
+      server.closeAllConnections();
+      await new Promise<void>(resolve=>server.close(()=>resolve()));
+    }
+  }finally{rmSync(dir,{recursive:true,force:true});}
+}
+
 /** #266: durable sequenced GPS candidate, using disposable real MySQL only. */
 async function checkSequencedGps(conn:Connection,now:number){
   const prefix="GS"+randomUUID().replaceAll("-","").slice(0,12);
@@ -916,6 +1002,10 @@ async function checkSequencedGps(conn:Connection,now:number){
       assert.notEqual(row.idempotency_hash,key1);
     }
     console.log("PASS: sequenced GPS MySQL receipt; 16 identical concurrent requests/one write, payload/key/sequence conflicts, delayed exact ACK, no downgrade, rollback, device/team/session isolation, revocation and expiry.");
+    const native=await newSession(firstDevice,base+110_000);
+    await checkSequencedMobileTls(conn,native,base+120_000);
+    await count(teamIds[0],7);
+    await count(teamIds[1],1);
   }finally{
     if(constraint)await conn.query("ALTER TABLE mobile_gps_receipts DROP CHECK ci_gps_fail_four").catch(()=>{});
     for(const id of teamIds){
