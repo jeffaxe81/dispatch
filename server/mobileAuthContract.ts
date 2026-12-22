@@ -75,6 +75,11 @@ function secureEndpoint(uri:string,issuer:boolean):URL {
 function secureRedirect(uri:string):URL {return secureEndpoint(uri,false);}
 function secureIssuer(uri:string):string {return secureEndpoint(uri,true).origin;}
 
+// TypeScript types are not runtime input validation; reject coercion and partial matches.
+function matchesText(pattern: RegExp, value: unknown): value is string {
+  return typeof value === "string" && pattern.exec(value)?.[0] === value;
+}
+
 function exactEqual(a: string, b: string): boolean {
   const left = Buffer.from(a, "utf8");
   const right = Buffer.from(b, "utf8");
@@ -83,12 +88,12 @@ function exactEqual(a: string, b: string): boolean {
 
 /** RFC 7636 S256 challenge, with an RFC 7636-compatible verifier. */
 export function pkceS256Challenge(verifier: string): string {
-  if (!VERIFIER_RE.test(verifier)) return deny();
+  if (!matchesText(VERIFIER_RE, verifier)) return deny();
   return createHash("sha256").update(verifier, "ascii").digest("base64url");
 }
 
 export function verifyPkceS256(verifier: string, challenge: string): boolean {
-  if (!VERIFIER_RE.test(verifier) || !CHALLENGE_RE.test(challenge)) return false;
+  if (!matchesText(VERIFIER_RE, verifier) || !matchesText(CHALLENGE_RE, challenge)) return false;
   return exactEqual(pkceS256Challenge(verifier), challenge);
 }
 
@@ -101,14 +106,14 @@ export function validateMobileAuthorizationRequest(
   config: MobileAuthorizationConfiguration,
 ): void {
   if (config.enabled !== true || typeof config.clientId!=="string" ||
-      !/^[A-Za-z0-9._-]{1,128}$/.test(config.clientId) ||
+      !matchesText(/^[A-Za-z0-9._-]{1,128}$/, config.clientId) ||
       typeof input.clientId!=="string" || !exactEqual(input.clientId, config.clientId))
     return deny();
   const registered = secureRedirect(config.redirectUri);
   if (input.redirectUri !== registered.href) return deny();
   secureIssuer(config.issuer);
   if (input.responseType !== "code" || input.codeChallengeMethod !== "S256" ||
-      !CHALLENGE_RE.test(input.codeChallenge) || !STATE_RE.test(input.state)) return deny();
+      !matchesText(CHALLENGE_RE, input.codeChallenge) || !matchesText(STATE_RE, input.state)) return deny();
 }
 
 /**
@@ -123,7 +128,7 @@ export function validateMobileCallback(
   secureRedirect(expected.redirectUri);
   const issuer=secureIssuer(expected.issuer);
   if(typeof callbackUri!=="string"||callbackUri.length>4096||/[\r\n#]/.test(callbackUri)||
-     !callbackUri.startsWith(expected.redirectUri+"?")||!STATE_RE.test(expected.state))return deny();
+     !callbackUri.startsWith(expected.redirectUri+"?")||!matchesText(STATE_RE, expected.state))return deny();
   const raw=callbackUri.slice(expected.redirectUri.length+1).split("&");
   if(raw.length!==3)return deny();
   const params=new Map<string,string>();
@@ -138,7 +143,7 @@ export function validateMobileCallback(
     params.set(name,decoded);
   }
   const state=params.get("state")??"",code=params.get("code")??"",actualIssuer=params.get("iss")??"";
-  if(!STATE_RE.test(state)||!exactEqual(state,expected.state)||!CODE_RE.test(code)||
+  if(!matchesText(STATE_RE, state)||!exactEqual(state,expected.state)||!matchesText(CODE_RE, code)||
      !exactEqual(actualIssuer,issuer))return deny();
 
   return code;
@@ -158,14 +163,14 @@ export function validateNativeSessionScope(
   now = Date.now(),
 ): void {
   if (!positiveSafe(binding.userId) || !positiveSafe(binding.organizationId) ||
-      !positiveSafe(binding.teamId) || !DEVICE_RE.test(binding.deviceId) ||
+      !positiveSafe(binding.teamId) || !matchesText(DEVICE_RE, binding.deviceId) ||
       !Number.isSafeInteger(binding.issuedAtMs) || binding.issuedAtMs < 0 ||
       !Number.isSafeInteger(binding.expiresAtMs) ||
       !Number.isSafeInteger(now) ||
       binding.issuedAtMs > now || binding.expiresAtMs <= now ||
       binding.expiresAtMs - binding.issuedAtMs > 15 * 60_000 ||
       !positiveSafe(request.userId) || !positiveSafe(request.organizationId) ||
-      !positiveSafe(request.teamId) || !DEVICE_RE.test(request.deviceId) ||
+      !positiveSafe(request.teamId) || !matchesText(DEVICE_RE, request.deviceId) ||
       request.userActive !== true || request.role !== "agente" ||
       request.serverAuthorizesOrganization !== true || request.serverAuthorizesTeam !== true ||
       binding.userId !== request.userId ||

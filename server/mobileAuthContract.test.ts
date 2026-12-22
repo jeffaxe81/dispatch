@@ -191,3 +191,47 @@ describe("native per-request tenant/team/device scope validation (not yet wired)
     }
   });
 });
+
+describe("native auth runtime text boundaries", () => {
+  it("rejects non-text PKCE material without coercion or crypto exceptions", () => {
+    for (const malformed of [[verifier], Buffer.from(verifier), verifier + "\n"]) {
+      expect(() => pkceS256Challenge(malformed as unknown as string)).toThrow(/não autorizado/);
+      expect(verifyPkceS256(malformed as unknown as string, challenge)).toBe(false);
+    }
+    for (const malformed of [[challenge], Buffer.from(challenge), challenge + "\n"]) {
+      expect(verifyPkceS256(verifier, malformed as unknown as string)).toBe(false);
+    }
+  });
+
+  it("rejects non-text or partial authorization fields", () => {
+    for (const key of ["state", "codeChallenge"] as const) {
+      for (const malformed of [[request[key]], Buffer.from(request[key]), request[key] + "\n"]) {
+        expect(() => validateMobileAuthorizationRequest({
+          ...request, [key]: malformed,
+        } as unknown as MobileAuthorizationRequest, config)).toThrow(/não autorizado/);
+      }
+    }
+  });
+
+  it("preserves the current Android client ID limit and rejects a trailing newline", () => {
+    const clientId = "A._-" + "9".repeat(124);
+    expect(() => validateMobileAuthorizationRequest({...request, clientId}, {...config, clientId})).not.toThrow();
+    for (const bad of [clientId + "9", "android\n"]) {
+      expect(() => validateMobileAuthorizationRequest({...request, clientId: bad}, {...config, clientId: bad})).toThrow(/não autorizado/);
+    }
+  });
+
+  it("rejects binary and array callback state and device identifiers", () => {
+    for (const malformed of [[state], Buffer.from(state), state + "\n"]) {
+      expect(() => validateMobileCallback(callback(), {
+        redirectUri: config.redirectUri, issuer: config.issuer, state: malformed as unknown as string,
+      })).toThrow(/não autorizado/);
+    }
+    for (const malformed of [[binding.deviceId], Buffer.from(binding.deviceId), binding.deviceId + "\n"]) {
+      const deviceId = malformed as unknown as string;
+      expect(() => validateNativeSessionScope({...binding, deviceId}, principal, now)).toThrow(/não autorizado/);
+      expect(() => validateNativeSessionScope(binding, {...principal, deviceId}, now)).toThrow(/não autorizado/);
+      expect(() => validateNativeSessionScope({...binding, deviceId}, {...principal, deviceId}, now)).toThrow(/não autorizado/);
+    }
+  });
+});
