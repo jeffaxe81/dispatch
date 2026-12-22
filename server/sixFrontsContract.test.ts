@@ -7,12 +7,14 @@ describe("AXE Dispatch — six-front incremental integration regression",()=>{
   it("uses literal LIKE in both tenant-aware and legacy search, while retaining SQL scope",()=>{
     const tenant=source("server/tenantOperational.ts");
     const legacy=source("server/dbLegacy.ts");
-    const tenantStart=tenant.indexOf("export async function listIncidentsForTenant(");
+    const tenantStart=tenant.indexOf("export function incidentTenantListWhere(");
     const tenantEnd=tenant.indexOf("export async function getIncidentForTenant(",tenantStart);
     const segment=tenant.slice(tenantStart,tenantEnd);
     expect(segment).toContain("incidentLiteralSearchPattern(input.search)");
     expect(segment).toContain("ESCAPE '!'");
     expect(segment).toContain("eq(incidentTenantScopes.organizationId, tenantId)");
+    expect(segment).toContain("const where = incidentTenantListWhere(tenantId,input)");
+    expect(source("server/incidentCursorLab.ts")).toContain("incidentTenantListWhere(before.tenantId,{...input,teamId:before.teamId})");
     expect(segment).toContain(".limit(input.pageSize)");
     expect(segment).toContain("count()");
     const legacySegment=legacy.slice(legacy.indexOf("export async function listIncidents("),
