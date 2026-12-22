@@ -10,6 +10,13 @@ describe("AXED-F014: intervalo de abertura de ocorrências", () => {
       .toMatchObject({ page: 4, pageSize: 100, teamId: 15, priority: "alta" });
   });
 
+  it("aceita snapshot opt-in, mas rejeita cursor sem opt-in ou página OFFSET", () => {
+    expect(incidentListInputSchema.parse({ snapshot: true, cursor: "opaque", pageSize: 10 })).toMatchObject({ snapshot: true, cursor: "opaque", page: 1 });
+    for (const input of [{cursor:"opaque"}, {snapshot:true,page:2}, {snapshot:false}, {snapshot:true,cursor:"x".repeat(101)}]) {
+      expect(() => incidentListInputSchema.parse(input)).toThrow();
+    }
+  });
+
   it("recebe intervalo semiaberto válido e preserva as datas", () => {
     const from = new Date("2026-10-01T00:00:00.000Z");
     const before = new Date("2026-11-01T00:00:00.000Z");
@@ -66,7 +73,8 @@ describe("AXED-F013/F014/F018: contrato de listagem tenant-aware", () => {
       ["server/tenantOperational.ts", "export async function listIncidentsForTenant("],
     ] as const) {
       const source = read(file);
-      const snippet = source.slice(source.indexOf(method), source.indexOf(method) + 2400);
+      const start = file === "server/tenantOperational.ts" ? source.indexOf("function incidentTenantListFilters(") : source.indexOf(method);
+      const snippet = source.slice(start, start + 3000);
       expect(snippet).toContain("gte(incidents.createdAt, input.openedFrom)");
       expect(snippet).toContain("lt(incidents.createdAt, input.openedBefore)");
       expect(snippet.indexOf("gte(incidents.createdAt")).toBeLessThan(snippet.indexOf(".limit(input.pageSize)"));
@@ -76,12 +84,30 @@ describe("AXED-F013/F014/F018: contrato de listagem tenant-aware", () => {
 
   it("tenant read model preserva isolamento na mesma cláusula WHERE do período", () => {
     const s = read("server/tenantOperational.ts");
-    const part = s.slice(s.indexOf("export async function listIncidentsForTenant("), s.indexOf("export async function getIncidentForTenant("));
+    const part = s.slice(s.indexOf("function incidentTenantListFilters("), s.indexOf("export async function getIncidentForTenant("));
     expect(part).toContain("eq(incidentTenantScopes.organizationId, tenantId)");
-    expect(part).toContain("const where = and(...filters)");
+    expect(part).toContain("return and(...filters)");
+    expect(part).toContain("const where = incidentTenantListFilters(tenantId, input)");
     expect(part).toContain(".where(where)");
     expect(part).toContain(".limit(input.pageSize)");
     expect(part).toContain(".offset((input.page - 1) * input.pageSize)");
+  });
+
+  it("snapshot exige opção explícita, sessão atual e mesmas condições SQL nas duas consultas", () => {
+    const router = read("server/tenantAwareAppRouter.ts");
+    expect(router).toContain('process.env.DISPATCH_INCIDENT_SNAPSHOT_ENABLED !== "1"');
+    expect(router).toContain("await authenticateLocalRequest(ctx.req)");
+    expect(router).toContain("await requireOperationalSessionIdentity(ctx.req, agent.id)");
+    expect(router).toContain("await requireActiveTenant(agent, ctx.req)");
+    expect(read("server/routers.ts")).toContain("Snapshot exige roteador com escopo de tenant");
+    const model = read("server/tenantOperational.ts");
+    const snapshot = model.slice(model.indexOf("export async function listIncidentSnapshotForAgent("), model.indexOf("export async function getIncidentForTenant("));
+    expect(snapshot).toContain("incidentTenantListFilters(tenantId, input)");
+    expect(snapshot.match(/\.innerJoin\(teams, teamScope\)/g)).toHaveLength(2);
+    expect(snapshot).toContain("eq(teams.organizationId, tenantId)");
+    expect(snapshot).toContain("eq(teams.active, true)");
+    expect(snapshot).toContain("MAX_INCIDENT_SNAPSHOT_IDS + 1");
+    expect(snapshot).toContain("inArray(incidents.id, [...ids])");
   });
 
   it("Kanban possui filtros de equipe e período e paginação navegável", () => {

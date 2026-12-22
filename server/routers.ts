@@ -518,7 +518,8 @@ export const appRouter = router({
         // Never broaden a scoped user's incident list when the team filter
         // is missing. A legacy role cannot bypass the effective RBAC scope.
         const teamId = await resolveAuthorizedTeamFilter(ctx.user, input.teamId, "occurrences.view");
-        return listIncidents({ ...input, teamId });
+        if (input.snapshot) throw new TRPCError({ code: "FORBIDDEN", message: "Snapshot exige roteador com escopo de tenant." });
+        return await listIncidents({ ...input, teamId }) as Awaited<ReturnType<typeof listIncidents>> & { nextCursor?: string | null };
       }),
     get: operationalProcedure.input(z.object({ incidentId: z.number().int().positive() })).query(async ({ ctx, input }) => {
       const result = await getIncidentById(input.incidentId);

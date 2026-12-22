@@ -29,7 +29,8 @@ import { rankTeamCandidates } from "./gisService";
 import { assertTenantIncidentAuditAccess, listTenantOperationLogs, sanitizeIncidentAuditRows } from "./tenantAuditReadModel";
 import { OsrmRouteProvider } from "./routingProvider";
 import { appRouter } from "./routers";
-import { requireOperationalSessionIdentity } from "./localAuth";
+import { authenticateLocalRequest, requireOperationalSessionIdentity } from "./localAuth";
+import { createHash } from "node:crypto";
 import {
   assertTeamTenant,
   assertVehicleTenant,
@@ -41,6 +42,7 @@ import {
   getOperationalReportForTenant,
   getTenantSelection,
   listIncidentsForTenant,
+  listIncidentSnapshotForAgent,
   listTeamsForTenant,
   listVehiclesForTenant,
   requireActiveTenant,
@@ -131,6 +133,25 @@ const tenantOverrides = router({
         if (teamId !== undefined) {
           await assertTeamTenant(tenantId, teamId);
           await assertTeamScope(ctx.user, teamId, "occurrences.view", tenantId);
+        }
+        if (input.snapshot) {
+          if (process.env.DISPATCH_INCIDENT_SNAPSHOT_ENABLED !== "1" || ctx.user.operationalRole !== "agente" ||
+              teamId === undefined || teamId !== ctx.user.teamId)
+            throw new TRPCError({ code: "FORBIDDEN", message: "Paginação por snapshot indisponível." });
+          const authorize = async () => {
+            const agent = await authenticateLocalRequest(ctx.req);
+            if (!agent || agent.id !== ctx.user.id || agent.operationalRole !== "agente" || agent.teamId !== teamId)
+              throw new TRPCError({ code: "FORBIDDEN", message: "Escopo de consulta alterado." });
+            const session = await requireOperationalSessionIdentity(ctx.req, agent.id);
+            const currentTenant = await requireActiveTenant(agent, ctx.req);
+            if (currentTenant !== tenantId || await resolveAuthorizedTeamFilter(agent, input.teamId, "occurrences.view") !== teamId)
+              throw new TRPCError({ code: "FORBIDDEN", message: "Escopo de consulta alterado." });
+            await assertTeamTenant(tenantId, teamId);
+            await assertTeamScope(agent, teamId, "occurrences.view", tenantId);
+            return createHash("sha256").update(JSON.stringify([session.jti, agent.id, tenantId, teamId,
+              input.search, input.status, input.priority, input.sortOrder, input.openedFrom, input.openedBefore])).digest("hex");
+          };
+          return listIncidentSnapshotForAgent(tenantId, { ...input, teamId }, authorize, input.cursor);
         }
         return listIncidentsForTenant(tenantId, { ...input, teamId });
       }),

@@ -9,6 +9,7 @@ import { managedProfileUnavailable } from "./managedProfilePolicy";
 import { isCanonicalGlobalScope } from "./accessPolicies";
 import { withIncidentStageEntry } from "./incidentStageMetrics";
 import { incidentListOrder } from "./incidentListOrder";
+import { createIncidentSnapshotPager, MAX_INCIDENT_SNAPSHOT_IDS } from "./incidentSnapshotPager";
 import { incidentLiteralSearchPattern } from "./incidentSearchLiteral";
 import { fetchIncidentStageSummary } from "./incidentStageSummary";
 import { createIncident, createTeam, createVehicle, getDb, type IncidentListInput, type OperationalReportInput } from "./db";
@@ -98,8 +99,7 @@ export async function assertVehicleTenant(tenantId: number, vehicleId: number) {
   if (!row) throw new TRPCError({ code: "FORBIDDEN", message: "A viatura pertence a outra empresa ou ainda não possui tenant mapeado." });
 }
 
-export async function listIncidentsForTenant(tenantId: number, input: IncidentListInput) {
-  const db = await requireDb();
+function incidentTenantListFilters(tenantId: number, input: IncidentListInput) {
   const filters = [eq(incidentTenantScopes.organizationId, tenantId)];
   if (input.search) {
     const pattern = incidentLiteralSearchPattern(input.search);
@@ -114,7 +114,12 @@ export async function listIncidentsForTenant(tenantId: number, input: IncidentLi
   if (input.teamId) filters.push(eq(incidents.assignedTeamId, input.teamId));
   if (input.openedFrom) filters.push(gte(incidents.createdAt, input.openedFrom));
   if (input.openedBefore) filters.push(lt(incidents.createdAt, input.openedBefore));
-  const where = and(...filters);
+  return and(...filters);
+}
+
+export async function listIncidentsForTenant(tenantId: number, input: IncidentListInput) {
+  const db = await requireDb();
+  const where = incidentTenantListFilters(tenantId, input);
   const [rows, totalRows, stageSummary] = await Promise.all([
     db.select({ incident: incidents, teamCode: teams.code, teamName: teams.name, vehiclePrefix: vehicles.prefix })
       .from(incidents)
@@ -130,6 +135,36 @@ export async function listIncidentsForTenant(tenantId: number, input: IncidentLi
     input.status ? fetchIncidentStageSummary(db, where, tenantId) : Promise.resolve(null),
   ]);
   return { rows: await withIncidentStageEntry(db, rows), total: Number(totalRows[0]?.total ?? 0), stageSummary };
+}
+
+
+type TenantIncidentRow = Awaited<ReturnType<typeof listIncidentsForTenant>>["rows"][number];
+const incidentAgentPager = createIncidentSnapshotPager<TenantIncidentRow>(row => row.incident.id);
+
+/** Opt-in agent read candidate. The authorized scope is rechecked after every
+ * page; the IDs and rows use the same tenant, team and filter predicates. */
+export async function listIncidentSnapshotForAgent(tenantId: number, input: IncidentListInput & { teamId: number }, authorize: () => Promise<string>, cursor?: string) {
+  const db = await requireDb();
+  const where = incidentTenantListFilters(tenantId, input);
+  const teamScope = and(eq(incidents.assignedTeamId, teams.id), eq(teams.organizationId, tenantId), eq(teams.active, true));
+  const result = await incidentAgentPager.page({
+    authorize,
+    selectIds: async () => (await db.select({ id: incidents.id }).from(incidents)
+      .innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
+      .innerJoin(teams, teamScope).where(where)
+      .orderBy(...incidentListOrder(input.sortOrder)).limit(MAX_INCIDENT_SNAPSHOT_IDS + 1)).map(row => row.id),
+    selectRows: async ids => {
+      const rows = await db.select({ incident: incidents, teamCode: teams.code, teamName: teams.name, vehiclePrefix: vehicles.prefix })
+        .from(incidents)
+        .innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
+        .innerJoin(teams, teamScope)
+        .leftJoin(vehicleTenantScopes, and(eq(vehicleTenantScopes.vehicleId, incidents.assignedVehicleId), eq(vehicleTenantScopes.organizationId, tenantId)))
+        .leftJoin(vehicles, eq(vehicleTenantScopes.vehicleId, vehicles.id))
+        .where(and(where, inArray(incidents.id, [...ids])));
+      return withIncidentStageEntry(db, rows);
+    },
+  }, input.pageSize, cursor);
+  return { ...result, stageSummary: null };
 }
 
 export async function getIncidentForTenant(tenantId: number, incidentId: number) {
