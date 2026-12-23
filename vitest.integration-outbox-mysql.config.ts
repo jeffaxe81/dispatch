@@ -1,5 +1,5 @@
 import path from "node:path";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 const root = path.resolve(import.meta.dirname);
 export default defineConfig({
@@ -7,6 +7,8 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["server/**/*.mysql-homologation.ts"],
+    // Work shift has its own config, database and workflow.
+    exclude: [...configDefaults.exclude, "server/workShiftOperations.mysql-homologation.ts"],
     fileParallelism: false,
     maxWorkers: 1,
     minWorkers: 1,
