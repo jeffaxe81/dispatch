@@ -1,3 +1,5 @@
+import { assetInventoryBaseUrl } from "./assetInventoryCredentials.ts";
+
 export interface AssetInventoryIdentity {
   tenantId: string;
   userId: string;
@@ -54,6 +56,7 @@ type Fetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Re
 
 export interface CreateAssetInventoryClientOptions {
   baseUrl: string;
+  credentials: ReadonlyMap<string, string>;
   timeoutMs?: number;
   fetcher?: Fetcher;
 }
@@ -136,12 +139,12 @@ function dispatchReference(value: unknown, tenantId: string, assetId: string, in
     idempotencyKey: input.idempotencyKey, source: "dispatch" };
 }
 
-function headers(identity: AssetInventoryIdentity): Headers {
+function headers(identity: AssetInventoryIdentity, token: string, hasBody: boolean): Headers {
   return new Headers({
     accept: "application/json",
-    "content-type": "application/json",
-    "x-tenant-id": identity.tenantId,
-    "x-user-id": identity.userId,
+    ...(hasBody ? { "content-type": "application/json" } : {}),
+    authorization: "Bearer " + token,
+    "x-inventory-expected-tenant": identity.tenantId,
     "x-correlation-id": identity.correlationId,
   });
 }
@@ -156,11 +159,16 @@ function assetPathSegment(assetId: string): string {
 }
 
 export function createAssetInventoryClient(options: CreateAssetInventoryClientOptions): AssetInventoryClient {
-  const baseUrl = options.baseUrl.replace(/\/$/, "");
+  const baseUrl = assetInventoryBaseUrl(options.baseUrl);
+  const credentials = new Map(options.credentials);
   const fetcher = options.fetcher ?? fetch;
   const timeoutMs = options.timeoutMs ?? 3000;
 
   async function request(identity: AssetInventoryIdentity, path: string, init: RequestInit = {}): Promise<unknown> {
+    const token = credentials.get(identity.tenantId);
+    if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
+      throw clientError("asset_inventory.unavailable", "Asset Inventory credential unavailable", false);
+    }
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
@@ -175,12 +183,15 @@ export function createAssetInventoryClient(options: CreateAssetInventoryClientOp
       return await Promise.race([
         (async () => {
           const response = await fetcher(`${baseUrl}${path}`, {
-            ...init, headers: headers(identity), signal: controller.signal, redirect: "manual",
+            ...init, headers: headers(identity, token, init.body !== undefined), signal: controller.signal, redirect: "manual",
           });
           if (response.redirected || (response.status >= 300 && response.status < 400)) {
             throw clientError("asset_inventory.request_failed", "Asset Inventory redirect rejected", false, response.status);
           }
           if (!response.ok) {
+            if (response.status === 401 || response.status === 403) {
+              throw clientError("asset_inventory.unavailable", "Asset Inventory authorization unavailable", false, response.status);
+            }
             if (response.status >= 500) throw clientError("asset_inventory.unavailable", "Asset Inventory service unavailable", true, response.status);
             throw clientError("asset_inventory.request_failed", "Asset Inventory request failed", false, response.status);
           }

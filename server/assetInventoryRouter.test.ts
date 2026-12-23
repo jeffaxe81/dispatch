@@ -27,7 +27,7 @@ vi.mock("./tenantOperational", () => ({
   getIncidentByCodeForTenant: mocks.getIncidentByCodeForTenant,
 }));
 vi.mock("./_core/env", () => ({
-  ENV: { assetInventoryBaseUrl: "https://inventory.example.invalid", assetInventoryWebUrl: "", assetInventoryTenantId: "fallback-tenant" },
+  ENV: { assetInventoryBaseUrl: "https://inventory.example.invalid", assetInventoryWebUrl: "", assetInventoryTenantId: "fallback-tenant", assetInventoryClientsJson: JSON.stringify([{ tenantId: "22", token: "A".repeat(43) }]) },
 }));
 vi.mock("./assetInventoryClient", () => ({
   createAssetInventoryClient: () => ({
@@ -69,6 +69,14 @@ describe("Inventory router tenant and occurrence authorization", () => {
     expect(mocks.requireActiveTenant).toHaveBeenCalledWith(expect.objectContaining({ id: 94 }), expect.objectContaining({ headers: expect.objectContaining({ "x-organization-id": "22" }) }));
     expect(mocks.assertOrganizationPermission).toHaveBeenCalledWith(expect.objectContaining({ id: 94 }), "occurrences.view", 22);
     expect(mocks.search).toHaveBeenCalledWith({ tenantId: "22", userId: "94", correlationId: "test-inventory-123" }, { query: "fixture", page: 1, pageSize: 10 });
+  });
+
+  it("enables only organizations configured with a service credential and never returns the token", async () => {
+    await expect(caller().config()).resolves.toEqual({ enabled: true, webUrl: "" });
+    mocks.requireActiveTenant.mockResolvedValue(23);
+    await expect(caller("operador", "23").config()).resolves.toEqual({ enabled: false, webUrl: "" });
+    await expect(caller("operador", "23").search({ query: "fixture" })).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    expect(mocks.search).not.toHaveBeenCalled();
   });
 
   it("never uses the environment fallback when no tenant is authorized", async () => {

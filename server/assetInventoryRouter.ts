@@ -8,6 +8,7 @@ import { assertOrganizationPermission, assertTeamScope } from "./accessControl";
 import { assertCanEditIncident } from "./authorization";
 import { getIncidentByCodeForTenant, requireActiveTenant } from "./tenantOperational";
 import { createAssetInventoryClient, type AssetInventoryClientError, type AssetInventoryIdentity } from "./assetInventoryClient";
+import { assetInventoryBaseUrl, parseAssetInventoryCredentials } from "./assetInventoryCredentials";
 import { ENV } from "./_core/env";
 import { protectedProcedure, router } from "./_core/trpc";
 
@@ -16,18 +17,26 @@ const assetProcedure = protectedProcedure.use(({ ctx, next }) => {
   return next({ ctx: { ...ctx, user: ctx.user } });
 });
 
-function client() {
-  if (!ENV.assetInventoryBaseUrl) {
-    throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Motor de Ativos não configurado." });
+function clientOptions(identity: AssetInventoryIdentity) {
+  try {
+    const baseUrl = assetInventoryBaseUrl(ENV.assetInventoryBaseUrl);
+    const credentials = parseAssetInventoryCredentials(ENV.assetInventoryClientsJson);
+    if (!credentials.has(identity.tenantId)) throw new Error("Missing tenant credential");
+    return { baseUrl, credentials, timeoutMs: Number(ENV.assetInventoryTimeoutMs || 3000) };
+  } catch {
+    // Optional integration: configuration failures do not prevent Dispatch operation.
+    return null;
   }
-  return createAssetInventoryClient({
-    baseUrl: ENV.assetInventoryBaseUrl,
-    timeoutMs: Number(ENV.assetInventoryTimeoutMs || 3000),
-  });
+}
+
+function client(identity: AssetInventoryIdentity) {
+  const options = clientOptions(identity);
+  if (!options) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Motor de Ativos não configurado para esta organização." });
+  return createAssetInventoryClient(options);
 }
 
 function correlationIdFrom(header: string | string[] | undefined): string {
-  if (typeof header === "string" && header.trim()) return header.trim();
+  if (typeof header === "string" && /^[A-Za-z0-9_.:-]{8,160}$/.test(header)) return header;
   return randomUUID();
 }
 
@@ -100,13 +109,13 @@ export const assetInventoryRouter = router({
   config: assetProcedure.query(async ({ ctx }) => {
     const identity = await identityFor(ctx);
     await revalidate(ctx, identity, "config");
-    return { enabled: Boolean(ENV.assetInventoryBaseUrl), webUrl: ENV.assetInventoryWebUrl };
+    return { enabled: clientOptions(identity) !== null, webUrl: ENV.assetInventoryWebUrl };
   }),
   search: assetProcedure.input(z.object({ query: z.string().trim().min(1).max(200) })).mutation(async ({ ctx, input }) => {
     try {
       const identity = await identityFor(ctx);
       await revalidate(ctx, identity, "search");
-      const result = await client().search(identity, { query: input.query, page: 1, pageSize: 10 });
+      const result = await client(identity).search(identity, { query: input.query, page: 1, pageSize: 10 });
       await revalidate(ctx, identity, "search");
       return result;
     } catch (error) {
@@ -116,7 +125,7 @@ export const assetInventoryRouter = router({
   detail: assetProcedure.input(z.object({ assetId: z.string().trim().min(1).max(128) })).mutation(async ({ ctx, input }) => {
     try {
       const identity = await identityFor(ctx);
-      const api = client();
+      const api = client(identity);
       await revalidate(ctx, identity, "detail");
       const asset = await api.getById(identity, input.assetId);
       await revalidate(ctx, identity, "detail");
@@ -139,7 +148,7 @@ export const assetInventoryRouter = router({
       const identity = await identityFor(ctx);
       const referenceId = await authorizedOccurrenceReference(ctx, Number(identity.tenantId), input.incidentReference);
       await revalidate(ctx, identity, "linkOccurrence", referenceId);
-      const result = await client().linkDispatchReference(identity, input.assetId, {
+      const result = await client(identity).linkDispatchReference(identity, input.assetId, {
         referenceType: "occurrence",
         referenceId,
         idempotencyKey: `${identity.tenantId}:occurrence:${referenceId}`,

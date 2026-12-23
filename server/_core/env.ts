@@ -14,6 +14,7 @@ export const ENV = {
   assetInventoryBaseUrl: process.env.ASSET_INVENTORY_BASE_URL ?? "",
   assetInventoryWebUrl: process.env.ASSET_INVENTORY_WEB_URL ?? "",
   assetInventoryTenantId: process.env.ASSET_INVENTORY_TENANT_ID ?? "",
+  assetInventoryClientsJson: process.env.ASSET_INVENTORY_CLIENTS_JSON ?? "",
   assetInventoryTimeoutMs: process.env.ASSET_INVENTORY_TIMEOUT_MS ?? "3000",
   assetInventoryHomologationEnabled: process.env.ASSET_INVENTORY_HOMOLOGATION_ENABLED === "true",
   assetInventoryHomologationApiKey: process.env.ASSET_INVENTORY_HOMOLOGATION_API_KEY ?? "",

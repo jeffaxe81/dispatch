@@ -4,6 +4,7 @@ import { createServer, type RequestListener, type Server } from "node:http";
 import { once } from "node:events";
 
 const identity={tenantId:"tenant-a",userId:"user-dispatch",correlationId:"corr-dispatch-assets-0001"};
+const credentials = new Map([[identity.tenantId, "A".repeat(43)]]);
 const summary = { tenantId: identity.tenantId, id: "asset-1", code: "P-1", name: "Poste", assetType: "poste", status: "ativo" };
 const location = { tenantId: identity.tenantId, assetId: summary.id, latitude: -27.59, longitude: -48.55, source: "field" };
 const referenceInput = { referenceType: "occurrence", referenceId: "occ-42", idempotencyKey: "tenant-a:occurrence:occ-42" } as const;
@@ -12,29 +13,31 @@ const invalid = { code: "asset_inventory.invalid_response", retryable: false, st
 function responseClient(payload: unknown) {
   const fetcher = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
     new Response(JSON.stringify(payload), { headers: { "content-type": "application/json" } }));
-  return { client: createAssetInventoryClient({ baseUrl: "http://motor:3000", fetcher }), fetcher };
+  return { client: createAssetInventoryClient({ credentials, baseUrl: "https://motor:3000", fetcher }), fetcher };
 }
 
 describe("M13 AssetInventoryClient",()=>{
   it("propagates tenant and correlation on search",async()=>{
     const fetcher=vi.fn(async(_url: string | URL | Request, _init?: RequestInit)=>new Response(JSON.stringify({items:[summary],page:1,pageSize:25,total:1,totalPages:1}),{status:200,headers:{"content-type":"application/json"}}));
-    const client=createAssetInventoryClient({baseUrl:"http://motor:3000",fetcher,timeoutMs:1000});
+    const client=createAssetInventoryClient({ credentials,baseUrl:"https://motor:3000",fetcher,timeoutMs:1000});
     const result=await client.search(identity,{query:"P-1"});
     expect(result.total).toBe(1);
     const[,init]=fetcher.mock.calls[0]!;
-    expect(new Headers(init?.headers).get("x-tenant-id")).toBe("tenant-a");
+    expect(new Headers(init?.headers).get("x-inventory-expected-tenant")).toBe("tenant-a");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + credentials.get(identity.tenantId));
+    expect(new Headers(init?.headers).has("x-user-id")).toBe(false);
     expect(new Headers(init?.headers).get("x-correlation-id")).toBe(identity.correlationId);
   });
 
   it("fails in a controlled way on timeout",async()=>{
     const fetcher=vi.fn((_url: string | URL | Request,_init?:RequestInit)=>new Promise<Response>(()=>{}));
-    const client=createAssetInventoryClient({baseUrl:"http://motor:3000",fetcher,timeoutMs:10});
+    const client=createAssetInventoryClient({ credentials,baseUrl:"https://motor:3000",fetcher,timeoutMs:10});
     await expect(client.getById(identity,"asset-1")).rejects.toMatchObject({code:"asset_inventory.unavailable",retryable:true});
   });
 
   it("links a dispatch reference through the Motor REST contract",async()=>{
     const fetcher=vi.fn(async(_url: string | URL | Request, _init?: RequestInit)=>new Response(JSON.stringify({...reference,idempotencyKey:"tenant-a:occ-42"}),{status:201,headers:{"content-type":"application/json"}}));
-    const client=createAssetInventoryClient({baseUrl:"http://motor:3000",fetcher,timeoutMs:1000});
+    const client=createAssetInventoryClient({ credentials,baseUrl:"https://motor:3000",fetcher,timeoutMs:1000});
     const linked=await client.linkDispatchReference(identity,"asset-1",{referenceType:"occurrence",referenceId:"occ-42",idempotencyKey:"tenant-a:occ-42"});
     expect(linked.id).toBe("ref-1");
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -42,10 +45,10 @@ describe("M13 AssetInventoryClient",()=>{
 
   it("queries the asset location through the versioned REST contract",async()=>{
     const fetcher=vi.fn(async(_url: string | URL | Request, _init?: RequestInit)=>new Response(JSON.stringify({tenantId:"tenant-a",assetId:"asset-1",latitude:-27.59,longitude:-48.55,source:"field"}),{status:200,headers:{"content-type":"application/json"}}));
-    const client=createAssetInventoryClient({baseUrl:"http://motor:3000",fetcher,timeoutMs:1000});
+    const client=createAssetInventoryClient({ credentials,baseUrl:"https://motor:3000",fetcher,timeoutMs:1000});
     const location=await client.getLocation(identity,"asset-1");
     expect(location).toMatchObject({assetId:"asset-1",latitude:-27.59,longitude:-48.55});
-    expect(String(fetcher.mock.calls[0]![0])).toBe("http://motor:3000/api/v1/assets/asset-1/location");
+    expect(String(fetcher.mock.calls[0]![0])).toBe("https://motor:3000/api/v1/assets/asset-1/location");
   });
 });
 
@@ -83,7 +86,7 @@ describe("Asset Inventory outbound transport boundaries", () => {
         res.end();
       });
       try {
-        const client = createAssetInventoryClient({ baseUrl: source.url, timeoutMs: 1000 });
+        const client = createAssetInventoryClient({ credentials, baseUrl: source.url, timeoutMs: 1000 });
         await expect(client.getById(identity, "direct")).resolves.toMatchObject({ id: "direct" });
         await expect(client.getById(identity, "asset-1")).rejects.toMatchObject({
           code: "asset_inventory.request_failed", status: 302, retryable: false,
@@ -104,7 +107,7 @@ describe("Asset Inventory outbound transport boundaries", () => {
       signal = init?.signal;
       return new Response(new ReadableStream({ start() { /* deliberately never closes */ } }));
     });
-    const client = createAssetInventoryClient({ baseUrl: "http://motor:3000", fetcher, timeoutMs: 20 });
+    const client = createAssetInventoryClient({ credentials, baseUrl: "https://motor:3000", fetcher, timeoutMs: 20 });
     await expect(client.getById(identity, "asset-1")).rejects.toMatchObject({
       code: "asset_inventory.unavailable", retryable: true,
     });
@@ -113,7 +116,7 @@ describe("Asset Inventory outbound transport boundaries", () => {
 
   it("rejects URL dot segments before network I/O in every asset-specific operation", async () => {
     const fetcher = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response(JSON.stringify({ ...summary, id: "asset/one" })));
-    const client = createAssetInventoryClient({ baseUrl: "http://motor:3000", fetcher });
+    const client = createAssetInventoryClient({ credentials, baseUrl: "https://motor:3000", fetcher });
     for (const assetId of [".", ".."]) {
       await expect(client.getById(identity, assetId)).rejects.toMatchObject({ code: "asset_inventory.request_failed", status: 400 });
       await expect(client.getLocation(identity, assetId)).rejects.toMatchObject({ code: "asset_inventory.request_failed", status: 400 });
@@ -187,7 +190,7 @@ describe("Asset Inventory response identity and command acknowledgement", () => 
   });
 
   it("rejects malformed JSON without revealing provider contents", async () => {
-    const client = createAssetInventoryClient({ baseUrl: "http://motor:3000", fetcher: async () => new Response('{"private":"fixture"') });
+    const client = createAssetInventoryClient({ credentials, baseUrl: "https://motor:3000", fetcher: async () => new Response('{"private":"fixture"') });
     await expect(client.getById(identity, summary.id)).rejects.toMatchObject({
       ...invalid, message: "Asset Inventory returned an invalid response",
     });
@@ -199,7 +202,7 @@ describe("Asset Inventory response identity and command acknowledgement", () => 
     let loseFirstResponse = true;
     const fetcher = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const assetId = decodeURIComponent(new URL(String(url)).pathname.split("/")[4]!);
-      const tenantId = new Headers(init?.headers).get("x-tenant-id")!;
+      const tenantId = new Headers(init?.headers).get("x-inventory-expected-tenant")!;
       const input = JSON.parse(String(init?.body)) as typeof referenceInput & { source: string };
       const key = JSON.stringify([tenantId, assetId, input.idempotencyKey]);
       let row = persisted.get(key);
@@ -210,7 +213,7 @@ describe("Asset Inventory response identity and command acknowledgement", () => 
       if (loseFirstResponse) { loseFirstResponse = false; throw new TypeError("connection lost"); }
       return new Response(JSON.stringify(row), { status: 201 });
     });
-    const client = createAssetInventoryClient({ baseUrl: "http://motor:3000", fetcher });
+    const client = createAssetInventoryClient({ credentials, baseUrl: "https://motor:3000", fetcher });
     await expect(client.linkDispatchReference(identity, "asset-1", referenceInput)).rejects.toMatchObject({ code: "asset_inventory.unavailable" });
     expect(fetcher).toHaveBeenCalledTimes(1);
     await expect(client.linkDispatchReference(identity, "asset-1", referenceInput)).resolves.toMatchObject({ id: "ref-1", assetId: "asset-1" });
