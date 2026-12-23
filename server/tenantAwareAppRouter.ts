@@ -1,6 +1,7 @@
 import { incidentListInputSchema } from "./incidentListValidation";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
 import { gpsCaptureAcknowledgement, GPS_CAPTURE_ID_RE } from "./teamLocationCapture";
+import { GPS_MAX_SEQUENCE, GPS_SEQUENCE_DEVICE_ID_RE } from "./teamLocationSequence";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import { TRPCError } from "@trpc/server";
@@ -331,7 +332,7 @@ const tenantOverrides = router({
       await updateTeamShift({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       return { success: true };
     }),
-    recordLocation: operationalProcedure.input(z.object({ teamId: z.number().int().positive(), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), accuracyMeters: z.number().min(0).max(10000).optional(), speedMetersPerSecond: z.number().min(0).max(150).optional(), headingDegrees: z.number().min(0).max(360).optional(), captureId: z.string().regex(GPS_CAPTURE_ID_RE).optional(), capturedAt: z.date() })).mutation(async ({ ctx, input }) => {
+    recordLocation: operationalProcedure.input(z.object({ teamId: z.number().int().positive(), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), accuracyMeters: z.number().min(0).max(10000).optional(), speedMetersPerSecond: z.number().min(0).max(150).optional(), headingDegrees: z.number().min(0).max(360).optional(), captureId: z.string().regex(GPS_CAPTURE_ID_RE).optional(), sequence: z.number().int().min(1).max(GPS_MAX_SEQUENCE).optional(), deviceId: z.string().regex(GPS_SEQUENCE_DEVICE_ID_RE).optional(), capturedAt: z.date() })).mutation(async ({ ctx, input }) => {
       const tenantId = await tenantFor(ctx);
       await assertTeamTenant(tenantId, input.teamId);
       await assertTeamScope(ctx.user, input.teamId, "occurrences.transition", tenantId);

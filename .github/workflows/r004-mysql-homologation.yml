@@ -87,7 +87,7 @@ jobs:
       AXE_RUNTIME_ENV: homologation
       AXE_R004_MYSQL_TESTS: 'true'
       # One reviewed Mobile SHA for checkout, build guard and final PWA evidence.
-      EXPECTED_MOBILE_SHA: 9bc548c46fa0902734a3f7d08b170f8765581216
+      EXPECTED_MOBILE_SHA: aef497e7bf2eb2db9301a8e0ae8c673163755c6b
       JWT_SECRET: r004-ci-disposable-session-secret-only
       LOCAL_AUTH_BOOTSTRAP_USERNAME: r004_ci_not_used
       LOCAL_AUTH_BOOTSTRAP_PASSWORD: r004-ci-disposable-bootstrap-only
@@ -142,6 +142,7 @@ jobs:
             sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g;s/\r$//' "$RUNNER_TEMP/r004-vitest.log" > "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_CLOSURE_FORM_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_FIELD_UI_CYCLE_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+            grep -Fxq 'AXD_GPS_SEQUENCE_PERSISTENT_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_LOST_ACK_NO_REPLAY_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             # Bind the real browser/MySQL proof to the exact checked-out pair.
             test "$(git rev-parse HEAD)" = "$GITHUB_SHA"

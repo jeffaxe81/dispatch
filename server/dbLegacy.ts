@@ -42,7 +42,7 @@ import {
   integrationWebhooks,
 } from "../drizzle/schema";
 import { workShiftEvents, workShiftSessions } from "../drizzle/workShiftSchema";
-import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
+import { localAuthSessions, teamLocationSequenceReceipts } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { workflowTenantScopes } from "./workflow/workflowTenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
@@ -76,6 +76,7 @@ import type {LockedMutationPermissionScope} from "./accessControl";
 import { TRPCError } from "@trpc/server";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { GPS_CAPTURE_ID_RE, gpsCapturePayloadHash } from "./teamLocationCapture";
+import { decideLocationSequence, parseLocationSequence } from "./teamLocationSequence";
 import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import { executeOwnWorkShiftAction, type WorkShiftStore } from "./workShiftService";
 import { publishWorkShiftOperationalEvent, type WorkShiftOperationalEvent } from "./workShiftAnomalyService";
@@ -1029,7 +1030,7 @@ export function teamLocationAdvancePredicate(teamId: number, capturedAt: Date) {
   );
 }
 
-export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date; captureId?: string; session: LocalSessionIdentity; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot }) {
+export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date; captureId?: string; sequence?: number; deviceId?: string; session: LocalSessionIdentity; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot }) {
   const db = await requireDb();
   await db.transaction(async tx => {
     // Recheck the authenticated actor under the same user -> session lock
@@ -1069,6 +1070,10 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
       throw new TRPCError({code:"BAD_REQUEST",message:"Identificador da captura GPS inválido."});
     const captureId=input.captureId??null;
     const capturePayloadHash=captureId===null?null:gpsCapturePayloadHash(input);
+    let sequenceInput: ReturnType<typeof parseLocationSequence>;
+    try{sequenceInput=parseLocationSequence(input);}catch{
+      throw new TRPCError({code:"BAD_REQUEST",message:"Sequência GPS inválida."});
+    }
     // Retain the organization of the original capture, even after team reassignment.
     const captureScopeOrgId=team.organizationId??0;
     const fix={
@@ -1079,6 +1084,24 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
       speedMetersPerSecond:input.speedMetersPerSecond?.toFixed(2)??null,
       headingDegrees:input.headingDegrees?.toFixed(2)??null,capturedAt,
     };
+    // A server-verified session, not a request-selected session or device, owns
+    // the stream. Lock order remains actor -> session -> scope -> team -> receipts.
+    const stream={sessionHash:hashLocalSessionId(input.session.jti),organizationId:captureScopeOrgId,teamId:input.teamId};
+    const receiptScope=and(eq(teamLocationSequenceReceipts.sessionHash,stream.sessionHash),
+      eq(teamLocationSequenceReceipts.organizationId,stream.organizationId),
+      eq(teamLocationSequenceReceipts.teamId,stream.teamId));
+    const [latest]=await tx.select().from(teamLocationSequenceReceipts).where(receiptScope)
+      .orderBy(desc(teamLocationSequenceReceipts.sequence)).limit(1).for("update");
+    const existing=sequenceInput?(await tx.select().from(teamLocationSequenceReceipts)
+      .where(and(receiptScope,eq(teamLocationSequenceReceipts.captureId,sequenceInput.captureId)))
+      .limit(1).for("update"))[0]:undefined;
+    const decision=decideLocationSequence(sequenceInput,capturePayloadHash,latest,existing);
+    if(decision!=="write"){
+      await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+      assertRecentTeamLocation(input.capturedAt);
+      if(decision==="replay")return;
+      throw new TRPCError({code:"CONFLICT",message:"Sequência GPS fora do escopo ou não monotônica."});
+    }
     // The team row lock above serializes all writers for the team. Null-safe
     // SQL comparisons also match absent optional measurements. Neither a
     // replay nor a late result may append duplicate history/audit.
@@ -1092,7 +1115,7 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
       if(previous.length){
         await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
         assertRecentTeamLocation(input.capturedAt);
-        if(previous.length!==1||previous[0].scopeOrgId!==captureScopeOrgId||previous[0].payloadHash!==capturePayloadHash)
+        if(sequenceInput||previous.length!==1||previous[0].scopeOrgId!==captureScopeOrgId||previous[0].payloadHash!==capturePayloadHash)
           throw new TRPCError({code:"CONFLICT",message:"Identificador GPS já utilizado para outra captura."});
         return;
       }
@@ -1115,6 +1138,9 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     assertRecentTeamLocation(input.capturedAt);
     await tx.insert(teamLocations).values(fix);
+    if(sequenceInput&&capturePayloadHash)await tx.insert(teamLocationSequenceReceipts).values({
+      ...stream,...sequenceInput,payloadHash:capturePayloadHash,
+    });
     await tx.update(teams).set({lastLatitude:fix.latitude,lastLongitude:fix.longitude,lastLocationAt:capturedAt})
       .where(teamLocationAdvancePredicate(input.teamId,capturedAt));
     await tx.insert(auditLogs).values({ resourceType: "team", resourceId: input.teamId, action: "location_received", actorUserId: input.userId, beforeData: null, afterData: { locationStored: true, capturedAt: capturedAt.toISOString() } });

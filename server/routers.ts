@@ -1,6 +1,7 @@
 import { incidentListInputSchema } from "./incidentListValidation";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
 import { gpsCaptureAcknowledgement, GPS_CAPTURE_ID_RE } from "./teamLocationCapture";
+import { GPS_MAX_SEQUENCE, GPS_SEQUENCE_DEVICE_ID_RE } from "./teamLocationSequence";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import type { User } from "../drizzle/schema";
@@ -692,7 +693,7 @@ export const appRouter = router({
         accuracyMeters: z.number().min(0).max(10000).optional(),
         speedMetersPerSecond: z.number().min(0).max(150).optional(),
         headingDegrees: z.number().min(0).max(360).optional(),
-        captureId: z.string().regex(GPS_CAPTURE_ID_RE).optional(), capturedAt: z.date(),
+        captureId: z.string().regex(GPS_CAPTURE_ID_RE).optional(), sequence: z.number().int().min(1).max(GPS_MAX_SEQUENCE).optional(), deviceId: z.string().regex(GPS_SEQUENCE_DEVICE_ID_RE).optional(), capturedAt: z.date(),
       }))
       .mutation(async ({ ctx, input }) => {
         await assertTeamScope(ctx.user, input.teamId, "occurrences.transition");

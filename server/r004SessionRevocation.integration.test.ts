@@ -19,7 +19,7 @@ import { createSimulatedWorkflowForTenant, updateSimulatedWorkflowForTenant, del
 import { setSimulatedWorkflowActive } from "./workflow/workflowPersistence";
 import { executeSimulatedWorkflow, retrySimulatedWorkflowExecution } from "./workflow/workflowExecutionPersistence";
 import { accessPermissions, accessRoles, alrtIncomingEvents, externalIncidentReviews, workflows, workflowVersions, workflowExecutions, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
-import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
+import { localAuthSessions, teamLocationSequenceReceipts } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
 import { evidenceRecoveryReason } from "./evidenceReconciliation";
@@ -1068,6 +1068,33 @@ async function pwaCase() {
     expect(persisted[0].capturedAt).toEqual(reconnectFix.capturedAt);
     expect(Number(recoveredGps.lastLatitude)).toBe(reconnectFix.latitude);
 
+    // #266: real service, two HTTP processes, one durable stream per authenticated scope.
+    const sequenced={...gps,captureId:randomUUID(),deviceId:"synthetic_gps_device_01",sequence:3,
+      capturedAt:new Date(gpsNow+321)};
+    const writeSequence=(node:Probe,input:typeof sequenced|typeof gps)=>centralRequest(node,"teams.recordLocation",{...authorized,mutation:true,input});
+    const results=await Promise.all(Array.from({length:8},(_,i)=>writeSequence(i%2===0?a:b!,sequenced)));
+    expect(results.map(result=>result.status)).toEqual(Array(8).fill(200));
+    const next={...sequenced,captureId:randomUUID(),sequence:5,capturedAt:new Date(gpsNow+322)};
+    expect((await writeSequence(b,next)).status).toBe(200);
+    expect((await writeSequence(a,sequenced)).status).toBe(200);
+    expect((await writeSequence(a,{...sequenced,latitude:-27.42})).status).toBe(409);
+    expect((await writeSequence(b,{...next,captureId:randomUUID(),sequence:4})).status).toBe(409);
+    expect((await writeSequence(a,{...next,captureId:randomUUID(),sequence:5})).status).toBe(409);
+    expect((await writeSequence(a,{...next,captureId:randomUUID(),sequence:6,deviceId:"synthetic_gps_device_02"})).status).toBe(409);
+    expect((await writeSequence(b,gps)).status).toBe(409);
+    expect((await centralRequest(b,"teams.recordLocation",{...foreign,mutation:true,input:next})).status).toBe(403);
+    expect((await writeSequence(a,{...next,teamId:otherGpsTeam.id})).status).toBe(403);
+    const receipts=await db.select().from(teamLocationSequenceReceipts)
+      .where(eq(teamLocationSequenceReceipts.teamId,team.id));
+    expect(receipts.map(row=>row.sequence).sort((x,y)=>x-y)).toEqual([3,5]);
+    expect(receipts.every(row=>row.deviceHash!==sequenced.deviceId&&row.organizationId===orgA.id)).toBe(true);
+    expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(6);
+    const [sequenceTeam]=await db.select().from(teams).where(eq(teams.id,team.id));
+    expect(sequenceTeam.lastLocationAt).toEqual(next.capturedAt);
+    expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
+      eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received")))).toHaveLength(6);
+    console.log("AXD_GPS_SEQUENCE_PERSISTENT_PASS");
+
     // Grant users.view to a distinct synthetic administrator; never grant it
     // to the PWA agent. Test both listing endpoints with real MySQL data.
     const adminName = "r004-admin-" + suffix;
@@ -1351,6 +1378,7 @@ async function pwaCase() {
       expect((await centralRequest(node, "teams.recordLocation", {
         ...authorized, mutation: true, input: reconnectFix,
       })).status).toBe(401);
+      expect((await writeSequence(node,sequenced)).status).toBe(401);
       expect((await move(node,"em_atendimento","pausada",resumed.statusRevision)).status).toBe(401);
       expect((await respond(node,secondDispatch.statusRevision,true)).status).toBe(401);
     }
@@ -1371,10 +1399,10 @@ async function pwaCase() {
     ))).toHaveLength(3);
     const locations = await db.select({ id: teamLocations.id }).from(teamLocations)
       .where(eq(teamLocations.teamId, team.id));
-    expect(locations).toHaveLength(4);
+    expect(locations).toHaveLength(6);
     expect(await db.select().from(auditLogs).where(and(
       eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"),
-    ))).toHaveLength(4);
+    ))).toHaveLength(6);
 
     const again = await centralRequest(a, "auth.login", { mutation: true, input: { username, password } });
     expect(again.status).toBe(200);
