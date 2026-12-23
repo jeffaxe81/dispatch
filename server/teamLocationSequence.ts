@@ -3,6 +3,14 @@ import {GPS_CAPTURE_ID_RE} from "./teamLocationCapture";
 
 export const GPS_SEQUENCE_DEVICE_ID_RE=/^[A-Za-z0-9_-]{16,128}$(?![\s\S])/;
 export const GPS_MAX_SEQUENCE=2147483647;
+// Generous storage-write ceiling per authenticated actor, shared across sessions,
+// devices and teams. Exact authorized replays do not consume this allowance.
+export const GPS_WRITE_WINDOW_SECONDS=60;
+export const GPS_MAX_WRITES_PER_WINDOW=120;
+// Independent request budget: even exact retries/conflicts consume admission.
+// A fixed window starts with the first request; storage keeps its rolling quota.
+export const GPS_REQUEST_WINDOW_SECONDS=60;
+export const GPS_MAX_REQUESTS_PER_WINDOW=240;
 export type LocationSequence={sequence:number;deviceHash:string;captureId:string};
 export type LocationReceipt={sequence:number;deviceHash:string;captureId:string;payloadHash:string};
 

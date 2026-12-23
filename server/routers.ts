@@ -114,6 +114,7 @@ import {
   listVehicles,
   listUsersForAdministration,
   recordTeamLocation,
+  assertGpsRequestQuota,
   respondToAssignment,
   transitionIncident,
   updateAccessRole,
@@ -696,6 +697,7 @@ export const appRouter = router({
         captureId: z.string().regex(GPS_CAPTURE_ID_RE).optional(), sequence: z.number().int().min(1).max(GPS_MAX_SEQUENCE).optional(), deviceId: z.string().regex(GPS_SEQUENCE_DEVICE_ID_RE).optional(), capturedAt: z.date(),
       }))
       .mutation(async ({ ctx, input }) => {
+        await assertGpsRequestQuota(ctx.user.id);
         await assertTeamScope(ctx.user, input.teamId, "occurrences.transition");
         assertOwnTeam(ctx.user, input.teamId);
         assertRecentTeamLocation(input.capturedAt);
