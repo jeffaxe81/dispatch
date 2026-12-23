@@ -9,6 +9,7 @@ import { registerStorageProxy } from "./storageProxy";
 import { rootRouter } from "../rootRouter";
 import { alrtIngressJsonErrorHandler, registerAlrtIngressRoutes } from "../alrtIngress";
 import { registerMobileHomologationRoutes } from "../mobileHomologationRoutes";
+import { registerDispatchOutboxIngress } from "../assetInventoryOutboxIngress";
 import { registerAssetInventoryHomologationRoutes } from "../assetInventoryHomologation";
 import { createContext } from "./context";
 import { requireSameOriginTrpcMutation } from "./trpcCsrf";
@@ -71,6 +72,14 @@ async function startServer() {
   // authenticated application parser to avoid buffering oversized bodies.
   registerAlrtIngressRoutes(app);
   registerMobileHomologationRoutes(app);
+  const outboxIngress = registerDispatchOutboxIngress(app, {
+    enabled: ENV.assetInventoryOutboxEnabled,
+    isProduction: ENV.isProduction,
+    legacyEnabled: ENV.assetInventoryHomologationEnabled,
+    credentialsJson: ENV.assetInventoryOutboxCredentialsJson,
+    mysqlUrl: ENV.assetInventoryHomologationMysqlUrl,
+  });
+  if (outboxIngress) server.once("close", () => { void outboxIngress.close().catch(() => console.error("Inventory outbox pool shutdown failed")); });
   app.use(express.json({ limit: "12mb" }));
   app.use(express.urlencoded({ limit: "1mb", extended: true }));
   registerAssetInventoryHomologationRoutes(app, {

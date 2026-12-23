@@ -16,6 +16,8 @@ export const ENV = {
   assetInventoryTenantId: process.env.ASSET_INVENTORY_TENANT_ID ?? "",
   assetInventoryClientsJson: process.env.ASSET_INVENTORY_CLIENTS_JSON ?? "",
   assetInventoryTimeoutMs: process.env.ASSET_INVENTORY_TIMEOUT_MS ?? "3000",
+  assetInventoryOutboxEnabled: process.env.ASSET_INVENTORY_OUTBOX_ENABLED === "true",
+  assetInventoryOutboxCredentialsJson: process.env.ASSET_INVENTORY_OUTBOX_CREDENTIALS_JSON ?? "",
   assetInventoryHomologationEnabled: process.env.ASSET_INVENTORY_HOMOLOGATION_ENABLED === "true",
   assetInventoryHomologationApiKey: process.env.ASSET_INVENTORY_HOMOLOGATION_API_KEY ?? "",
   assetInventoryHomologationMysqlUrl: process.env.DISPATCH_M15_HOMOLOGATION_MYSQL_URL ?? "",
@@ -59,6 +61,7 @@ export function validateRuntimeEnv(env: RuntimeEnv = ENV) {
     if (!env.databaseUrl) errors.push("DATABASE_URL é obrigatória em produção.");
     if (!/^[a-z0-9._-]{3,64}$/i.test(env.localAdminUsername)) errors.push("LOCAL_AUTH_BOOTSTRAP_USERNAME deve ter entre 3 e 64 caracteres alfanuméricos, ponto, hífen ou sublinhado.");
     if (Buffer.byteLength(env.localAdminPassword, "utf8") < 12) errors.push("LOCAL_AUTH_BOOTSTRAP_PASSWORD deve ter ao menos 12 caracteres.");
+    if (env.assetInventoryOutboxEnabled) errors.push("ASSET_INVENTORY_OUTBOX_ENABLED não pode ser true em produção.");
     if (env.assetInventoryHomologationEnabled) errors.push("ASSET_INVENTORY_HOMOLOGATION_ENABLED não pode ser true em produção.");
   }
 

@@ -1,0 +1,72 @@
+name: Motor Dispatch Outbox E2E (isolated)
+on:
+  push:
+    branches: ["integration/master-30-frentes"]
+    paths:
+      - 'server/assetInventoryOutboxIngress.ts'
+      - 'server/assetInventoryMysqlHomologation.ts'
+      - 'server/assetInventoryEventEnvelope.ts'
+      - 'scripts/security/inventory-outbox-e2e.ts'
+      - '.github/workflows/inventory-outbox-e2e.yml'
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: inventory-outbox-e2e-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  outbox-e2e:
+    if: github.ref == 'refs/heads/integration/master-30-frentes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: "true"
+      NODE_ENV: test
+      AXE_OUTBOX_E2E: "true"
+      AXE_MOTOR_CHECKOUT: motor-contract
+      INVENTORY_SMOKE_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/asset_inventory_test
+      DISPATCH_M15_HOMOLOGATION_MYSQL_URL: mysql://dispatch_m15_hml:ci-only-disposable-m15@127.0.0.1:3306/dispatch_m15_homologation
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: asset_inventory_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: [5432:5432]
+        options: >-
+          --health-cmd="pg_isready -U postgres -d asset_inventory_test"
+          --health-interval=10s --health-timeout=5s --health-retries=10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-disposable-m15-root
+          MYSQL_DATABASE: dispatch_m15_homologation
+          MYSQL_USER: dispatch_m15_hml
+          MYSQL_PASSWORD: ci-only-disposable-m15
+        ports: [3306:3306]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci-only-disposable-m15-root --silent"
+          --health-interval=10s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jeffaxe81/motor
+          ref: 1bc749f06de188a9c004743b57fe6761abae3924
+          path: motor-contract
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: corepack enable
+      - run: corepack pnpm install --frozen-lockfile
+      - name: Build pinned Motor
+        working-directory: motor-contract
+        run: corepack pnpm install --frozen-lockfile && corepack pnpm build
+      - name: Validate durable delivery between real PostgreSQL and MySQL
+        run: corepack pnpm exec tsx scripts/security/inventory-outbox-e2e.ts
