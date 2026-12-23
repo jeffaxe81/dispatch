@@ -139,6 +139,16 @@ describe("verifyRestoredPackage", () => {
     );
   });
 
+  it("rejects invalid RPO and RTO clocks instead of approving them", async () => {
+    const report = await verify({
+      recoveryReferenceTime: new Date(NaN),
+      now: () => new Date(NaN),
+    });
+    expect(report.status).toBe("rejected");
+    expect(report.failedChecks).toContain("recovery point timestamp is invalid");
+    expect(report.failedChecks).toContain("recovery duration is invalid");
+  });
+
   it("rejects recovery points and durations outside the provisional objectives", async () => {
     const report = await verify({
       recoveryReferenceTime: new Date("2026-08-30T10:00:00.001Z"),

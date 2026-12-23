@@ -18,12 +18,14 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
 function isValidReviewDate(v: unknown, now: Date): boolean {
+  if (!Number.isFinite(now.getTime())) return false;
   if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
   const d = new Date(v + "T00:00:00.000Z");
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === v &&
     v <= now.toISOString().slice(0, 10);
 }
 function isUtcTimestamp(v: unknown, now: Date): boolean {
+  if (!Number.isFinite(now.getTime())) return false;
   if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(v)) return false;
   const d = new Date(v);
   if (!Number.isFinite(d.getTime()) || d.getTime() > now.getTime()) return false;
@@ -127,6 +129,8 @@ export function evaluateDispatchReadiness(manifest: unknown, now = new Date()): 
   if (versionSets.size > 1) findings.push("INCONSISTENT_COMPONENT_VERSIONS");
   const structureErrors = ["INVALID_RELEASE_MANIFEST", "POLICY_UNSAFE", "REQUIRED_GATES_UNAVAILABLE", "UNKNOWN_GATE", "DUPLICATE_GATE", "MISSING_GATE", "INVALID_GATE"];
   const manifestValid = !findings.some(f => structureErrors.includes(f));
+  // An invalid manifest cannot establish completion of any required gate.
+  const verified = manifestValid ? evidenced : 0;
   return {
     decision: manifestValid && pending.length === 0 && evaluatedCodeShas.size <= 1 &&
       versionSets.size <= 1 ? "MANUAL_GO_REVIEW_REQUIRED" : "NO_GO",
@@ -134,9 +138,9 @@ export function evaluateDispatchReadiness(manifest: unknown, now = new Date()): 
     ci_not_assessed: true,
     manifest_valid: manifestValid,
     required_gates: 3,
-    evidenced_gates: evidenced,
-    real_environment_progress_percent: manifestValid ? Math.floor((evidenced * 100) / REQUIRED_REAL_GATES.length) : 0,
-    pending_gate_ids: pending,
+    evidenced_gates: verified,
+    real_environment_progress_percent: Math.floor((verified * 100) / REQUIRED_REAL_GATES.length),
+    pending_gate_ids: manifestValid ? pending : [...REQUIRED_REAL_GATES],
     findings: [...new Set(findings)],
   };
 }
@@ -145,15 +149,22 @@ export function evaluateDispatchReadiness(manifest: unknown, now = new Date()): 
 /** Markdown sanitizado para GitHub Actions; só usa contadores e IDs fixos. */
 export function formatDispatchReadinessSummary(result: ReadinessResult): string {
   const pending = new Set(result.pending_gate_ids);
+  const evidenced = result.manifest_valid ? result.evidenced_gates : 0;
+  const progress = result.manifest_valid ? result.real_environment_progress_percent : 0;
+  const incompatible = result.findings.includes("INCONSISTENT_EVIDENCE_SET") ||
+    result.findings.includes("INCONSISTENT_COMPONENT_VERSIONS");
+  const decision = result.manifest_valid && !incompatible ? result.decision : "NO_GO";
   const statuses = REQUIRED_REAL_GATES.map(id =>
-    "| " + id + " | " + (pending.has(id) ? "Pendente" : "Evidência registrada para revisão") + " |"
+    "| " + id + " | " + (!result.manifest_valid ? "Não validado (manifesto inválido)" :
+      pending.has(id) ? "Pendente" : incompatible ? "Evidência individual; conjunto incompatível" :
+      "Evidência registrada para revisão") + " |"
   );
   return [
     "### AXE Dispatch — liberação operacional",
     "",
-    "**Status operacional: " + result.decision + "**",
+    "**Status operacional: " + decision + "**",
     "",
-    "- Homologação real: **" + result.real_environment_progress_percent + "% (" + result.evidenced_gates + "/3 gates)**",
+    "- Homologação real: **" + progress + "% (" + evidenced + "/3 gates)**",
     "- Autorização de produção: **NÃO**",
     "- CI técnica: **verificada em etapa independente**",
     "",
@@ -161,6 +172,10 @@ export function formatDispatchReadinessSummary(result: ReadinessResult): string 
     "| --- | --- |",
     ...statuses,
     "",
+    ...(result.manifest_valid && incompatible ? [
+      "**Conjunto de evidências incompatível:** os registros individuais não comprovam um único candidato com as mesmas versões. Reconciliar os SHAs e componentes antes da revisão de GO.",
+      "",
+    ] : []),
     "Aprovação técnica da CI não substitui homologação real e decisão humana de GO/NO-GO.",
     "",
   ].join("\n");

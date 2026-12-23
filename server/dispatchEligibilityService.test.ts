@@ -178,3 +178,11 @@ describe("D-007C dispatch eligibility domain", () => {
     );
   });
 });
+
+describe("F05 — jornada desconhecida", () => {
+  it.each(["unknown", "", null, undefined])("não despacha agente com estado de sessão %s", status => {
+    expect(resolveDispatchMemberEligibility(individual({ session: { id: 501, status: status as never } }))).toMatchObject({
+      eligible: false, reason: "NO_ACTIVE_WORK_SHIFT",
+    });
+  });
+});

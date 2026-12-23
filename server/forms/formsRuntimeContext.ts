@@ -2,17 +2,29 @@ import { and, eq } from "drizzle-orm";
 import { formSubmissions } from "../../drizzle/formsSchema";
 import { incidentAssignments, teams, type User } from "../../drizzle/schema";
 import { getAccessSnapshot } from "../accessControl";
+import { ENV } from "../_core/env";
+import { requiresManagedProfile } from "../managedProfilePolicy";
+import { mustUseDynamicAuthorization } from "../../shared/homologationProfiles";
 import { assertCanReadIncident } from "../authorization";
 import { getDb } from "../db";
 import { getIncidentForTenant, listAuthorizedTenants } from "../tenantOperational";
 import { evaluateFormPermission, type FormPermission } from "./formAccess";
 import { formsServiceFactory } from "./formsFactory";
+import { createTransactionalFormsService } from "./formTransactionalService";
+import { lockFormWrite } from "./formWriteAuthorization";
+import { requireOperationalSessionIdentity } from "../localAuth";
+import type { Request } from "express";
 import { resolveFormTenantId } from "./formTenantResolver";
 import { createFormsRequestContext, type FormsContextPorts } from "./formsTrpcContext";
 
 export type FormsRuntimeDependencies = {
   findTeamOrganizationId(teamId: number): Promise<number | null | undefined>;
-  getAccessSnapshot(userId: number): Promise<{ assignments: unknown[]; permissions: Set<string> }>;
+  getAccessSnapshot(userId: number): Promise<{
+    assignments: unknown[];
+    permissions: Set<string>;
+    hasHistoricQaRole?: boolean;
+    hasAssignmentHistory?: boolean;
+  }>;
   findAuthorizedOrganizationIds?(user: User): Promise<number[]>;
   assertIncidentScope(user: User, tenantId: number, incidentId: string): Promise<void>;
   resolveIncidentStatus?(user: User, tenantId: number, incidentId: string): Promise<string>;
@@ -21,6 +33,7 @@ export type FormsRuntimeDependencies = {
   assertFieldActivityScope(user: User, tenantId: number, fieldActivityId: string): Promise<void>;
   assertSubmissionScope(user: User, tenantId: number, submissionId: number): Promise<void>;
   createService: FormsContextPorts["createService"];
+  createRequestService?(tenantId:number,user:User,req?:FormsRuntimeRequest):ReturnType<FormsContextPorts["createService"]>;
 };
 
 type FormsRuntimeRequest = { headers?: Record<string, string | string[] | undefined> };
@@ -121,6 +134,15 @@ export function createFormsRuntimeContextFactory(
     assertFieldActivityScope,
     assertSubmissionScope,
     createService: tenantId => formsServiceFactory.createService(tenantId) as ReturnType<FormsContextPorts["createService"]>,
+    createRequestService: (tenantId,user,req) => createTransactionalFormsService(tenantId,{
+      getDb,
+      authorize: async(tx,method,input)=>{
+        if(!req)throw new Error("Sessão de operação obrigatória.");
+        const identity=await requireOperationalSessionIdentity(req as Request,user.id);
+        return lockFormWrite(tx,tenantId,user,identity,method,input);
+      },
+    }),
+
   },
 ) {
   return async function formsRuntimeContext(ctx: { user: User | null; req?: FormsRuntimeRequest }) {
@@ -134,7 +156,7 @@ export function createFormsRuntimeContextFactory(
             return authorizedOrganizationIds((await dependencies.getAccessSnapshot(userId)).assignments);
           },
         }),
-        createService: dependencies.createService,
+        createService: tenantId => ctx.user && dependencies.createRequestService ? dependencies.createRequestService(tenantId,ctx.user,ctx.req) : dependencies.createService(tenantId),
         assertIncidentScope: dependencies.assertIncidentScope,
         resolveIncidentStatus: dependencies.resolveIncidentStatus,
         resolveSubmissionIncidentStatus: dependencies.resolveSubmissionIncidentStatus,
@@ -143,7 +165,17 @@ export function createFormsRuntimeContextFactory(
         assertSubmissionScope: dependencies.assertSubmissionScope,
         hasPermission: async (user, permission: FormPermission) => {
           const snapshot = await dependencies.getAccessSnapshot(user.id);
-          return evaluateFormPermission({ active: user.active, operationalRole: user.operationalRole, hasDynamicAssignments: snapshot.assignments.length > 0, dynamicPermissions: snapshot.permissions }, permission);
+          // Match the transactional authorization boundary: a managed or historic QA
+          // account must never recover legacy grants merely because its last
+          // active assignment was revoked or expired.
+          const usesDynamicRoles = mustUseDynamicAuthorization(snapshot.assignments.length, snapshot.hasHistoricQaRole === true) ||
+            requiresManagedProfile({
+              role: user.role,
+              openId: user.openId,
+              ownerOpenId: ENV.ownerOpenId,
+              hasAssignmentHistory: snapshot.hasAssignmentHistory === true,
+            });
+          return evaluateFormPermission({ active: user.active, operationalRole: user.operationalRole, hasDynamicAssignments: usesDynamicRoles, dynamicPermissions: snapshot.permissions }, permission);
         },
       },
       selectedTenantId(ctx.req),

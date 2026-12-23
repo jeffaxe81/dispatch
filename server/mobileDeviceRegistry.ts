@@ -31,12 +31,12 @@ function validId(value:number):boolean {
   return Number.isSafeInteger(value) && value>0;
 }
 function equalHex(a:string,b:string):boolean {
-  if(!MOBILE_DEVICE_HASH_RE.test(a)||!MOBILE_DEVICE_HASH_RE.test(b))return false;
+  if(typeof a!=="string"||typeof b!=="string"||a.length!==64||b.length!==64||!MOBILE_DEVICE_HASH_RE.test(a)||!MOBILE_DEVICE_HASH_RE.test(b))return false;
   return timingSafeEqual(Buffer.from(a,"ascii"),Buffer.from(b,"ascii"));
 }
 
 export function hashMobileDeviceIdentifier(deviceId:string):string {
-  if(!MOBILE_DEVICE_IDENTIFIER_RE.test(deviceId))
+  if(typeof deviceId!=="string"||!MOBILE_DEVICE_IDENTIFIER_RE.test(deviceId)||deviceId.includes("\n"))
     throw new Error("Identificador de dispositivo móvel inválido.");
   return createHash("sha256").update(deviceId,"ascii").digest("hex");
 }

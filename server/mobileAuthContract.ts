@@ -55,26 +55,29 @@ function deny(): never {
   throw new Error("Contrato de autenticação móvel não autorizado.");
 }
 
-function secureRedirect(uri: string): URL {
-  let url: URL;
-  try { url = new URL(uri); } catch { return deny(); }
-  if (url.protocol !== "https:" || !url.hostname ||
-      url.username !== "" || url.password !== "" ||
-      url.search !== "" || url.hash !== "" ||
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
-      url.port !== "" || !url.pathname.startsWith("/") || url.pathname === "/" ||
-      url.pathname.includes("//") || url.pathname.includes("/../")) return deny();
+// Match the native Java raw URI contract. Do not let WHATWG URL
+// canonicalization accept an alternate port, host case, dot segment or key.
+const HOST = "[a-z0-9]+(?:[.-][a-z0-9]+)*";
+const ENDPOINT = new RegExp("^https://("+HOST+")(/[^?#]*)?$");
+function secureEndpoint(uri:string,issuer:boolean):URL {
+  if(typeof uri!=="string"||uri.length>512) return deny();
+  const match=ENDPOINT.exec(uri);
+  if(!match||match[0]!==uri||!match[1].includes(".")||match[1].startsWith("127.")||
+     /^\d+(?:\.\d+)+$/.test(match[1])) return deny();
+  const path=match[2]??"";
+  if(issuer ? path!=="" : !/^\/[A-Za-z0-9/_-]+$/.test(path)||path.includes("//")) return deny();
+  let url:URL;
+  try{url=new URL(uri);}catch{return deny();}
+  if(url.hostname!==match[1]||url.origin!=="https://"+match[1]||
+     (!issuer&&url.href!==uri))return deny();
   return url;
 }
+function secureRedirect(uri:string):URL {return secureEndpoint(uri,false);}
+function secureIssuer(uri:string):string {return secureEndpoint(uri,true).origin;}
 
-function secureIssuer(uri: string): string {
-  let url: URL;
-  try { url = new URL(uri); } catch { return deny(); }
-  if (url.protocol !== "https:" || !url.hostname ||
-      url.username || url.password || url.search || url.hash ||
-      url.port || url.pathname !== "/" ||
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return deny();
-  return url.origin;
+// TypeScript types are not runtime input validation; reject coercion and partial matches.
+function matchesText(pattern: RegExp, value: unknown): value is string {
+  return typeof value === "string" && pattern.exec(value)?.[0] === value;
 }
 
 function exactEqual(a: string, b: string): boolean {
@@ -85,12 +88,12 @@ function exactEqual(a: string, b: string): boolean {
 
 /** RFC 7636 S256 challenge, with an RFC 7636-compatible verifier. */
 export function pkceS256Challenge(verifier: string): string {
-  if (!VERIFIER_RE.test(verifier)) return deny();
+  if (!matchesText(VERIFIER_RE, verifier)) return deny();
   return createHash("sha256").update(verifier, "ascii").digest("base64url");
 }
 
 export function verifyPkceS256(verifier: string, challenge: string): boolean {
-  if (!VERIFIER_RE.test(verifier) || !CHALLENGE_RE.test(challenge)) return false;
+  if (!matchesText(VERIFIER_RE, verifier) || !matchesText(CHALLENGE_RE, challenge)) return false;
   return exactEqual(pkceS256Challenge(verifier), challenge);
 }
 
@@ -102,13 +105,15 @@ export function validateMobileAuthorizationRequest(
   input: MobileAuthorizationRequest,
   config: MobileAuthorizationConfiguration,
 ): void {
-  if (config.enabled !== true || !config.clientId || !exactEqual(input.clientId, config.clientId))
+  if (config.enabled !== true || typeof config.clientId!=="string" ||
+      !matchesText(/^[A-Za-z0-9._-]{1,128}$/, config.clientId) ||
+      typeof input.clientId!=="string" || !exactEqual(input.clientId, config.clientId))
     return deny();
   const registered = secureRedirect(config.redirectUri);
   if (input.redirectUri !== registered.href) return deny();
   secureIssuer(config.issuer);
   if (input.responseType !== "code" || input.codeChallengeMethod !== "S256" ||
-      !CHALLENGE_RE.test(input.codeChallenge) || !STATE_RE.test(input.state)) return deny();
+      !matchesText(CHALLENGE_RE, input.codeChallenge) || !matchesText(STATE_RE, input.state)) return deny();
 }
 
 /**
@@ -120,26 +125,26 @@ export function validateMobileCallback(
   callbackUri: string,
   expected: { redirectUri: string; state: string; issuer: string },
 ): string {
-  const redirect = secureRedirect(expected.redirectUri);
-  const issuer = secureIssuer(expected.issuer);
-  let callback: URL;
-  try { callback = new URL(callbackUri); } catch { return deny(); }
-  if (callback.origin !== redirect.origin || callback.pathname !== redirect.pathname ||
-      callback.username || callback.password || callback.hash) return deny();
-  if (!STATE_RE.test(expected.state)) return deny();
-
-  const keys = [...callback.searchParams.keys()];
-  if (keys.length !== 3 ||
-      keys.some(key => !["code", "state", "iss"].includes(key)) ||
-      callback.searchParams.getAll("code").length !== 1 ||
-      callback.searchParams.getAll("state").length !== 1 ||
-      callback.searchParams.getAll("iss").length !== 1) return deny();
-
-  const state = callback.searchParams.get("state") ?? "";
-  const code = callback.searchParams.get("code") ?? "";
-  const actualIssuer = callback.searchParams.get("iss") ?? "";
-  if (!STATE_RE.test(state) || !exactEqual(state, expected.state) ||
-      !CODE_RE.test(code) || !exactEqual(actualIssuer, issuer)) return deny();
+  secureRedirect(expected.redirectUri);
+  const issuer=secureIssuer(expected.issuer);
+  if(typeof callbackUri!=="string"||callbackUri.length>4096||/[\r\n#]/.test(callbackUri)||
+     !callbackUri.startsWith(expected.redirectUri+"?")||!matchesText(STATE_RE, expected.state))return deny();
+  const raw=callbackUri.slice(expected.redirectUri.length+1).split("&");
+  if(raw.length!==3)return deny();
+  const params=new Map<string,string>();
+  for(const pair of raw){
+    const n=pair.indexOf("=");
+    if(n<1||pair.indexOf("=",n+1)>=0)return deny();
+    const name=pair.slice(0,n),value=pair.slice(n+1);
+    if(!["code","state","iss"].includes(name)||params.has(name)||!value||value.includes("+"))return deny();
+    let decoded:string;
+    try{decoded=decodeURIComponent(value);}catch{return deny();}
+    if(!/^[\x21-\x7e]+$/.test(decoded))return deny();
+    params.set(name,decoded);
+  }
+  const state=params.get("state")??"",code=params.get("code")??"",actualIssuer=params.get("iss")??"";
+  if(!matchesText(STATE_RE, state)||!exactEqual(state,expected.state)||!matchesText(CODE_RE, code)||
+     !exactEqual(actualIssuer,issuer))return deny();
 
   return code;
 }
@@ -158,14 +163,14 @@ export function validateNativeSessionScope(
   now = Date.now(),
 ): void {
   if (!positiveSafe(binding.userId) || !positiveSafe(binding.organizationId) ||
-      !positiveSafe(binding.teamId) || !DEVICE_RE.test(binding.deviceId) ||
+      !positiveSafe(binding.teamId) || !matchesText(DEVICE_RE, binding.deviceId) ||
       !Number.isSafeInteger(binding.issuedAtMs) || binding.issuedAtMs < 0 ||
       !Number.isSafeInteger(binding.expiresAtMs) ||
       !Number.isSafeInteger(now) ||
       binding.issuedAtMs > now || binding.expiresAtMs <= now ||
       binding.expiresAtMs - binding.issuedAtMs > 15 * 60_000 ||
       !positiveSafe(request.userId) || !positiveSafe(request.organizationId) ||
-      !positiveSafe(request.teamId) || !DEVICE_RE.test(request.deviceId) ||
+      !positiveSafe(request.teamId) || !matchesText(DEVICE_RE, request.deviceId) ||
       request.userActive !== true || request.role !== "agente" ||
       request.serverAuthorizesOrganization !== true || request.serverAuthorizesTeam !== true ||
       binding.userId !== request.userId ||

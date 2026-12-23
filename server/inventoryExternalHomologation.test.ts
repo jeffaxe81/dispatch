@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { execFileSync } from "node:child_process";
 
 async function loadHarness() {
   return import("../scripts/inventory-external-homologation.mjs");
@@ -36,34 +37,51 @@ describe("inventory external homologation harness", () => {
     })).rejects.toThrow("INVENTORY_PREFLIGHT_EXPLICIT_APPROVAL_MISSING");
   });
 
-  it("valida fluxo feliz, tenant isolation, replay e fail-closed", async () => {
+  it.each([false, true])("valida tenant isolation, replay e fail-closed (versão já aplicada: %s)", async alreadyProjected => {
     const { runInventoryExternalHomologation } = await loadHarness();
     const calls: Array<{ url?: string; tenant?: string | string[]; correlation?: string | string[] }> = [];
     const seenEventIds = new Set<string>();
+    const asset = { id: "asset-1", tenantId: "tenant-a", code: "PST-001", name: "Poste 001",
+      assetType: "poste", status: "ativo", version: 7 };
+    const reference = { id: "ref-1", tenantId: asset.tenantId, assetId: asset.id,
+      referenceType: "occurrence", referenceId: "INC-HML-001", source: "dispatch",
+      idempotencyKey: "tenant-a:occurrence:INC-HML-001" };
+    const linkBodies: unknown[] = [];
 
     await withServer((req, res) => {
       calls.push({ url: req.url, tenant: req.headers["x-tenant-id"], correlation: req.headers["x-correlation-id"] });
       res.setHeader("content-type", "application/json");
 
       if (req.url?.startsWith("/api/v1/assets?") && req.method === "GET") {
-        res.end(JSON.stringify({ items: [{ id: "asset-1", code: "PST-001", name: "Poste 001" }] }));
+        res.end(JSON.stringify({ items: [asset], page: 1, pageSize: 10, total: 1, totalPages: 1 }));
         return;
       }
       if (req.url === "/api/v1/assets/asset-1" && req.method === "GET") {
         if (req.headers["x-tenant-id"] === "tenant-b") {
-          res.statusCode = 401;
-          res.end(JSON.stringify({ code: "unauthorized" }));
+          res.statusCode = 404;
+          res.end(JSON.stringify({ envelopeVersion: "1", correlationId: req.headers["x-correlation-id"],
+            error: { code: "asset.not_found", message: "Asset not found", retryable: false } }));
           return;
         }
-        res.end(JSON.stringify({ id: "asset-1", code: "PST-001", status: "ativo", version: 7 }));
+        res.end(JSON.stringify(asset));
         return;
       }
       if (req.url === "/api/v1/assets/asset-1/location" && req.method === "GET") {
-        res.end(JSON.stringify({ latitude: -27.59, longitude: -48.55 }));
+        res.end(JSON.stringify({ tenantId: asset.tenantId, assetId: asset.id, latitude: -27.59, longitude: -48.55 }));
         return;
       }
       if (req.url === "/api/v1/assets/asset-1/dispatch-references" && req.method === "POST") {
-        res.end(JSON.stringify({ ok: true }));
+        let body = "";
+        req.on("data", chunk => (body += chunk));
+        req.on("end", () => {
+          linkBodies.push(JSON.parse(body));
+          res.statusCode = 201;
+          res.end(JSON.stringify(reference));
+        });
+        return;
+      }
+      if (req.url === "/api/v1/assets/asset-1/dispatch-references" && req.method === "GET") {
+        res.end(JSON.stringify([reference]));
         return;
       }
       if (req.url === "/homologation/events" && req.method === "POST") {
@@ -78,7 +96,7 @@ describe("inventory external homologation harness", () => {
           }
           const duplicate = seenEventIds.has(event.eventId);
           seenEventIds.add(event.eventId);
-          res.end(JSON.stringify({ status: duplicate ? "duplicate" : "processed", eventId: event.eventId }));
+          res.end(JSON.stringify({ status: duplicate ? "duplicate" : alreadyProjected ? "ignored" : "processed", eventId: event.eventId, ...(!duplicate && alreadyProjected ? { reason: "stale_version" } : {}) }));
         });
         return;
       }
@@ -98,8 +116,13 @@ describe("inventory external homologation harness", () => {
       expect(report.status).toBe("PASS");
       expect(report.checks.every((check: { status: string }) => check.status === "PASS")).toBe(true);
       expect(report.correlationIds.length).toBeGreaterThan(0);
+      expect(report.checks.find((check: { name: string }) => check.name === "event-processed")).toMatchObject({ eventStatus: alreadyProjected ? "ignored" : "processed", ...(alreadyProjected ? { reason: "stale_version" } : {}) });
       expect(calls.some(call => call.tenant === "tenant-a")).toBe(true);
       expect(calls.some(call => call.tenant === "tenant-b")).toBe(true);
+      expect(linkBodies).toEqual(Array(2).fill({
+        referenceType: "occurrence", referenceId: "INC-HML-001", source: "dispatch",
+        idempotencyKey: "tenant-a:occurrence:INC-HML-001",
+      }));
     });
   });
 
@@ -153,3 +176,11 @@ describe("inventory external homologation harness", () => {
     expect(report.checks.some((check: { name: string; status: string }) => check.name === "motor-unavailable" && check.status === "PASS")).toBe(true);
   });
 });
+
+
+it("rejeita respostas falsas e interrompe mutações após falhas comprovadas", () => {
+  const output = execFileSync(process.execPath, ["--test", "--test-reporter=tap", "scripts/inventory-external-homologation.test.mjs"], {
+    cwd: new URL("..", import.meta.url), encoding: "utf8", env: { ...process.env, NODE_ENV: "test" },
+  });
+  expect(output).toContain("# fail 0");
+}, 20000);

@@ -8,6 +8,8 @@ import { ensureLocalAdministrator } from "../localAuth";
 import { registerStorageProxy } from "./storageProxy";
 import { rootRouter } from "../rootRouter";
 import { alrtIngressJsonErrorHandler, registerAlrtIngressRoutes } from "../alrtIngress";
+import { registerMobileHomologationRoutes } from "../mobileHomologationRoutes";
+import { registerDispatchOutboxIngress } from "../assetInventoryOutboxIngress";
 import { registerAssetInventoryHomologationRoutes } from "../assetInventoryHomologation";
 import { createContext } from "./context";
 import { requireSameOriginTrpcMutation } from "./trpcCsrf";
@@ -32,6 +34,14 @@ async function startServer() {
   if (ENV.isProduction) validateRuntimeEnv();
   await ensureLocalAdministrator();
   const app = express();
+  app.disable("x-powered-by");
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("X-Frame-Options", "SAMEORIGIN");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'self'; object-src 'none'; base-uri 'self';");
+    next();
+  });
   const healthRegistry = createOperationalHealthRegistry();
   const recoveryRuntime = createD011b1RecoveryRuntime({
     audit: event => {
@@ -61,12 +71,23 @@ async function startServer() {
   // ALRT owns a strict 256 KiB parser and must be registered before the
   // authenticated application parser to avoid buffering oversized bodies.
   registerAlrtIngressRoutes(app);
+  registerMobileHomologationRoutes(app);
+  const outboxIngress = registerDispatchOutboxIngress(app, {
+    enabled: ENV.assetInventoryOutboxEnabled,
+    isProduction: ENV.isProduction,
+    legacyEnabled: ENV.assetInventoryHomologationEnabled,
+    credentialsJson: ENV.assetInventoryOutboxCredentialsJson,
+    mysqlUrl: ENV.assetInventoryHomologationMysqlUrl,
+  });
+  if (outboxIngress) server.once("close", () => { void outboxIngress.close().catch(() => console.error("Inventory outbox pool shutdown failed")); });
   app.use(express.json({ limit: "12mb" }));
   app.use(express.urlencoded({ limit: "1mb", extended: true }));
   registerAssetInventoryHomologationRoutes(app, {
     enabled: ENV.assetInventoryHomologationEnabled,
     isProduction: ENV.isProduction,
     apiKey: ENV.assetInventoryHomologationApiKey,
+    statePath: ENV.assetInventoryHomologationStatePath,
+    mysqlUrl: ENV.assetInventoryHomologationMysqlUrl,
   });
   registerStorageProxy(app);
   app.use(alrtIngressJsonErrorHandler);
@@ -107,3 +128,4 @@ startServer().catch(error => {
   console.error(error);
   process.exitCode = 1;
 });
+

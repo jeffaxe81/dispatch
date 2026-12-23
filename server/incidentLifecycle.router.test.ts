@@ -74,6 +74,7 @@ function incident(status: IncidentStatus, assignedTeamId: number | null = status
       id: 12,
       code: "OCR-2026-LIFECYCLE",
       status,
+      statusRevision: ["triagem","aguardando_despacho","despachada","aceita","em_atendimento","concluida"].indexOf(status)+1,
       priority: "alta" as const,
       category: "Atendimento urbano",
       origin: "central" as const,

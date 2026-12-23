@@ -39,7 +39,8 @@ export class ForgeRecoveryStorageAdapter implements StorageRecoveryAdapter {
       throw new Error("storage apiKey is required");
     }
 
-    this.apiUrl = apiUrl.toString();
+    apiUrl.pathname = apiUrl.pathname.replace(/\/+$/, "");
+    this.apiUrl = apiUrl.toString().replace(/\/+$/, "");
     this.apiKey = options.apiKey;
     this.targetPrefix = options.targetPrefix
       ? normalizeKey(options.targetPrefix, "target prefix")

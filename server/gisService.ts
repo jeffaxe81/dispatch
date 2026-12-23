@@ -24,6 +24,10 @@ export async function rankTeamCandidates(
     throw new Error("Coordenada da ocorrência inválida.");
   }
 
+  if (!Number.isSafeInteger(maxRouteCandidates) || maxRouteCandidates < 0) {
+    throw new Error("Limite de candidatos para rota inválido.");
+  }
+
   const valid: RankedTeamCandidate[] = candidates
     .filter(candidate => isValidGeoPoint(candidate.position))
     .map(candidate => ({
@@ -39,6 +43,10 @@ export async function rankTeamCandidates(
         destination: incident,
         profile: "car",
       });
+      if (!Number.isFinite(route.durationSeconds) || route.durationSeconds < 0 ||
+          !Number.isFinite(route.distanceMeters) || route.distanceMeters < 0) {
+        throw new Error("Métricas de rota inválidas.");
+      }
       return { ...candidate, route };
     } catch (error) {
       return {

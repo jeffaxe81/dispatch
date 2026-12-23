@@ -34,3 +34,7 @@
 Executar `corepack pnpm check`, `corepack pnpm test`, `corepack pnpm security:check`, `corepack pnpm build` e os workflows disparados pela PR, inclusive Docker. O merge na `main` só é permitido com CI concluído em sucesso no mesmo SHA. A conclusão deste incremento **não** significa que autenticação nativa esteja operacional.
 
 **Próximos gates:** migração MySQL homologada, vínculo persistente de dispositivos com bloqueio de reemissão, testes reais de transação/revogação, endpoints auditados, Android Keystore/App Links, autorização de tenant/equipe e homologação Android 14–16.
+
+## Transactional enrollment and administrative revocation
+
+In the loopback-only lab, begin and confirm now revalidate the actor, durable browser session, RBAC, organization, team and unit within the same transaction as the enrollment mutation. Approval locks both user identities in canonical order, validates the live administrative session/global role and target authorization, then locks enrollment and device rows. Revocation validates the administrator after acquiring the device lock and revokes the device, outstanding codes and entire session family atomically. Revocation does not require an active target account. Real MySQL HTTP regressions cover concurrent browser logout, target withdrawal, administrative withdrawal and rotation/revocation races. No production native endpoint is enabled.

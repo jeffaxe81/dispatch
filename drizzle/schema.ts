@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   boolean,
   decimal,
@@ -49,7 +50,7 @@ export const teams = mysqlTable(
     shiftPausedTotalSeconds: int("shift_paused_total_seconds").notNull().default(0),
     lastLatitude: decimal("last_latitude", { precision: 10, scale: 7 }),
     lastLongitude: decimal("last_longitude", { precision: 10, scale: 7 }),
-    lastLocationAt: timestamp("last_location_at"),
+    lastLocationAt: timestamp("last_location_at", { fsp: 3 }),
     active: boolean("active").notNull().default(true),
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
@@ -171,7 +172,7 @@ export const incidentEvidence = mysqlTable(
     uploadedByUserId: int("uploaded_by_user_id").notNull().references(() => users.id),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
-  table => [index("incident_evidence_incident_created_idx").on(table.incidentId, table.createdAt), index("incident_evidence_uploader_idx").on(table.uploadedByUserId)],
+  table => [index("incident_evidence_incident_created_idx").on(table.incidentId, table.createdAt), index("incident_evidence_uploader_idx").on(table.uploadedByUserId), index("incident_evidence_storage_key_idx").on(table.storageKey)],
 );
 
 export const teamLocations = mysqlTable(
@@ -185,10 +186,15 @@ export const teamLocations = mysqlTable(
     accuracyMeters: decimal("accuracy_meters", { precision: 9, scale: 2 }),
     speedMetersPerSecond: decimal("speed_meters_per_second", { precision: 9, scale: 2 }),
     headingDegrees: decimal("heading_degrees", { precision: 6, scale: 2 }),
-    capturedAt: timestamp("captured_at").notNull(),
-    receivedAt: timestamp("received_at").defaultNow().notNull(),
+    capturedAt: timestamp("captured_at", { fsp: 3 }).notNull(),
+    receivedAt: timestamp("received_at", { fsp: 3 }).default(sql`CURRENT_TIMESTAMP(3)`).notNull(),
+    captureId: varchar("capture_id", { length: 36 }),
+    captureScopeOrgId: int("capture_scope_org_id"),
+    capturePayloadHash: varchar("capture_payload_hash", { length: 64 }),
   },
-  table => [index("locations_team_captured_idx").on(table.teamId, table.capturedAt), index("locations_user_captured_idx").on(table.userId, table.capturedAt)],
+  table => [index("locations_team_captured_idx").on(table.teamId, table.capturedAt), index("locations_user_captured_idx").on(table.userId, table.capturedAt),
+    uniqueIndex("locations_scope_capture_uidx").on(table.captureScopeOrgId,table.teamId,table.userId,table.captureId),
+    index("locations_actor_capture_idx").on(table.teamId,table.userId,table.captureId)],
 );
 
 export const incidentEvents = mysqlTable(

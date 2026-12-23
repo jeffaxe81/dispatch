@@ -5,6 +5,8 @@ import type { TrpcContext } from "./_core/context";
 const mocks = vi.hoisted(() => ({
   allowed: true,
   assertPermission: vi.fn(),
+  assertOrganizationPermission: vi.fn(),
+  requireOperationalSessionIdentity: vi.fn(),
   requireActiveTenant: vi.fn(),
   listIntegrationEventCatalog: vi.fn(),
   listSimulatedWorkflowsForTenant: vi.fn(),
@@ -22,6 +24,11 @@ const mocks = vi.hoisted(() => ({
 vi.mock("./accessControl", async importOriginal => ({
   ...(await importOriginal<typeof import("./accessControl")>()),
   assertPermission: mocks.assertPermission,
+  assertOrganizationPermission: mocks.assertOrganizationPermission,
+}));
+vi.mock("./localAuth", async importOriginal => ({
+  ...(await importOriginal<typeof import("./localAuth")>()),
+  requireOperationalSessionIdentity: mocks.requireOperationalSessionIdentity,
 }));
 
 vi.mock("./tenantOperational", async importOriginal => ({
@@ -74,6 +81,10 @@ describe("procedures de Integrações & Workflows", () => {
     mocks.assertPermission.mockImplementation(async () => {
       if (!mocks.allowed) throw new TRPCError({ code: "FORBIDDEN" });
     });
+    mocks.assertOrganizationPermission.mockImplementation(async () => {
+      if (!mocks.allowed) throw new TRPCError({ code: "FORBIDDEN" });
+    });
+    mocks.requireOperationalSessionIdentity.mockResolvedValue({ userId: 7, jti: "a".repeat(64), expiresAt: new Date("2099-01-01T00:00:00Z") });
     mocks.requireActiveTenant.mockResolvedValue(10);
     mocks.listIntegrationEventCatalog.mockResolvedValue([]);
     mocks.listSimulatedWorkflowsForTenant.mockResolvedValue([]);
@@ -137,17 +148,21 @@ describe("procedures de Integrações & Workflows", () => {
       "workflow.execute",
     ]);
     expect(mocks.requireActiveTenant).toHaveBeenCalledTimes(10);
+    expect(mocks.assertOrganizationPermission).toHaveBeenCalledTimes(10);
+    expect(mocks.requireOperationalSessionIdentity).toHaveBeenCalledTimes(6);
+    const auth = { expectedActor: { role: "admin", operationalRole: "administrador", teamId: null },
+      session: { userId: 7, jti: "a".repeat(64), expiresAt: new Date("2099-01-01T00:00:00Z") } };
     expect(mocks.requireActiveTenant).toHaveBeenCalledWith(expect.objectContaining({ id: 7 }), ctx.req);
     expect(mocks.listSimulatedWorkflowsForTenant).toHaveBeenCalledWith(10);
     expect(mocks.getSimulatedWorkflowForTenant).toHaveBeenCalledWith(1, 10);
-    expect(mocks.createSimulatedWorkflowForTenant).toHaveBeenCalledWith(expect.objectContaining({ organizationId: 10, actorUserId: 7 }));
-    expect(mocks.updateSimulatedWorkflowForTenant).toHaveBeenCalledWith(expect.objectContaining({ workflowId: 1, organizationId: 10, actorUserId: 7 }));
-    expect(mocks.setSimulatedWorkflowActive).toHaveBeenCalledWith({ workflowId: 1, active: true, organizationId: 10, actorUserId: 7 });
-    expect(mocks.deleteSimulatedWorkflowForTenant).toHaveBeenCalledWith({ workflowId: 1, organizationId: 10, actorUserId: 7 });
+    expect(mocks.createSimulatedWorkflowForTenant).toHaveBeenCalledWith(expect.objectContaining({ organizationId: 10, actorUserId: 7 }), auth);
+    expect(mocks.updateSimulatedWorkflowForTenant).toHaveBeenCalledWith(expect.objectContaining({ workflowId: 1, organizationId: 10, actorUserId: 7 }), auth);
+    expect(mocks.setSimulatedWorkflowActive).toHaveBeenCalledWith({ workflowId: 1, active: true, organizationId: 10, actorUserId: 7 }, auth);
+    expect(mocks.deleteSimulatedWorkflowForTenant).toHaveBeenCalledWith({ workflowId: 1, organizationId: 10, actorUserId: 7 }, auth);
     expect(mocks.listSimulatedWorkflowExecutionsForTenant).toHaveBeenCalledWith(10, { workflowId: 1 });
     expect(mocks.getSimulatedWorkflowExecutionForTenant).toHaveBeenCalledWith(9, 10);
-    expect(mocks.executeSimulatedWorkflow).toHaveBeenCalledWith(expect.objectContaining({ workflowId: 1, organizationId: 10, actorUserId: 7 }));
-    expect(mocks.retrySimulatedWorkflowExecution).toHaveBeenCalledWith({ executionId: 9, organizationId: 10, actorUserId: 7 });
+    expect(mocks.executeSimulatedWorkflow).toHaveBeenCalledWith(expect.objectContaining({ workflowId: 1, organizationId: 10, actorUserId: 7 }), auth);
+    expect(mocks.retrySimulatedWorkflowExecution).toHaveBeenCalledWith({ executionId: 9, organizationId: 10, actorUserId: 7 }, auth);
   });
 
   it("nega a consulta quando a autorização de integrações falha", async () => {

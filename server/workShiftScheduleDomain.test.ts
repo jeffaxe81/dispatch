@@ -98,3 +98,25 @@ describe("work shift schedule domain", () => {
     expect(() => resolvePlannedShift({ ...schedule12x36, cycleRestMinutes: 1800 }, new Date())).toThrow("2160");
   });
 });
+
+it("reconhece a jornada fixa que continua ativa dois dias após o início", () => {
+  const fixed = { ...schedule12x36, scheduleType: "fixed" as const, timezone: "UTC",
+    startTimeLocal: "08:00", plannedDurationMinutes: 72 * 60, weekdays: [1] };
+  expect(resolvePlannedShift(fixed, new Date("2026-09-09T10:00:00Z"))).toMatchObject({
+    source: "schedule", inPlannedWindow: true,
+    plannedStartAt: new Date("2026-09-07T08:00:00Z"),
+    plannedEndAt: new Date("2026-09-10T08:00:00Z"),
+  });
+  expect(resolvePlannedShift(fixed, new Date("2026-09-10T08:00:00Z")).inPlannedWindow).toBe(false);
+});
+
+it("não retorna uma escala 12x36 ativa com uma âncora inválida", () => {
+  expect(() => resolvePlannedShift({ ...schedule12x36, cycleAnchorAt: new Date(NaN) }, new Date("2026-09-04T14:00:00Z")))
+    .toThrow("cycleAnchorAt inválido");
+});
+
+it("não retorna planejamento indefinido quando a configuração tem um tipo desconhecido", () => {
+  const scheduleType = "desconhecido" as Parameters<typeof resolvePlannedShift>[0]["scheduleType"];
+  expect(() => resolvePlannedShift({ ...schedule12x36, scheduleType }, new Date("2026-09-04T14:00:00Z")))
+    .toThrow("Tipo de escala inválido");
+});

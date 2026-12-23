@@ -72,6 +72,9 @@ describe("CSP de aplicações incorporadas", () => {
     expect(headers.get("Content-Security-Policy")).toBe(
       "default-src 'self'; img-src 'self' data:; frame-src 'self' https://gscprj.saas.digitro.cloud;",
     );
+    expect(headers.get("Content-Security-Policy-Report-Only")).toBe(
+      "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'self'; frame-src 'self' https://gscprj.saas.digitro.cloud;",
+    );
     expect(next).toHaveBeenCalledTimes(1);
   });
 

@@ -1,4 +1,10 @@
 import { incidentListInputSchema } from "./incidentListValidation";
+import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
+import { gpsCaptureAcknowledgement, GPS_CAPTURE_ID_RE } from "./teamLocationCapture";
+import { GPS_MAX_SEQUENCE, GPS_SEQUENCE_DEVICE_ID_RE } from "./teamLocationSequence";
+import { assertRecentTeamLocation } from "./teamLocationFreshness";
+import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
+import type { User } from "../drizzle/schema";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { COOKIE_NAME } from "@shared/const";
@@ -13,8 +19,9 @@ import {
   assertOperation,
   assertOwnTeam,
 } from "./authorization";
-import { assertIntegrationApprovalAdministrator, assertPermission, assertSuperAdministrator, assertTeamScope, getEffectiveAccess, resolveAuthorizedTeamFilter } from "./accessControl";
+import { assertIntegrationApprovalAdministrator, assertGlobalPermission, assertOrganizationPermission, assertPermission, assertSuperAdministrator, assertTeamScope, getEffectiveAccess, resolveAuthorizedTeamFilter } from "./accessControl";
 import { getSessionCookieOptions } from "./_core/cookies";
+import { AdministrativeDelegationDenied, delegationMode, isDelegationConcurrencyError } from "./administrativeDelegationMode";
 import { createLocalSessionToken, hashLocalPassword, loginWithLocalCredentials, normalizeUsername, requireOperationalSessionIdentity, revokeLocalSessionFromRequest } from "./localAuth";
 import { systemRouter } from "./_core/systemRouter";
 import { getSimulatedIntegrationsOverview } from "./integrations";
@@ -25,6 +32,7 @@ import {
   assignTeamToIncident,
   addIncidentEvidence,
   assignUserRole,
+  assignUserRoleWithDelegation,
   createManualUser,
   setUserLocalCredentials,
   createAccessRole,
@@ -67,6 +75,9 @@ import {
   generateSimulatedConnectorFromOpenapiOperation,
   importSimulatedOpenapiSpec,
   listFutureGeneralSettingEntries,
+  listEvidenceReconciliationCandidates,
+  listProfilePhotoReconciliationCandidates,
+  listEvidenceIntegrityReview,
   listOperationLogs,
   getDashboardData,
   hasAnyOrganization,
@@ -111,6 +122,7 @@ import {
   updateUserProfileAccess,
   uploadUserProfilePhoto,
   setUserRoleAssignmentActive,
+  setUserRoleAssignmentActiveFromAuthenticatedSession,
   setSimulatedWorkflowActive,
   retrySimulatedWorkflowExecution,
   simulateOpenapiOperationTest,
@@ -139,15 +151,70 @@ const operationalProcedure = protectedProcedure.use(({ ctx, next }) => {
   return next({ ctx: { ...ctx, user: ctx.user } });
 });
 
+function administrativeDelegationEnabled() {
+  const mode = delegationMode({
+    AXE_DELEGATION_HOMOLOGATION_ENABLED: process.env.AXE_DELEGATION_HOMOLOGATION_ENABLED,
+    AXE_RUNTIME_ENV: process.env.AXE_RUNTIME_ENV,
+    AXE_DEPLOYMENT_STAGE: process.env.AXE_DEPLOYMENT_STAGE,
+  });
+  if (mode === "blocked")
+    throw new TRPCError({ code: "FORBIDDEN", message: "Modo de delegação não autorizado neste ambiente." });
+  return mode === "delegated";
+}
+
+async function executeDelegatedMutation<T>(
+  req: Parameters<typeof requireOperationalSessionIdentity>[0],
+  actorUserId: number,
+  execute: (session: Awaited<ReturnType<typeof requireOperationalSessionIdentity>>) => Promise<T>,
+): Promise<T> {
+  let session: Awaited<ReturnType<typeof requireOperationalSessionIdentity>>;
+  try {
+    session = await requireOperationalSessionIdentity(req, actorUserId);
+  } catch {
+    throw new TRPCError({ code: "UNAUTHORIZED", message: "Sessão de operação inválida. Entre novamente." });
+  }
+  try {
+    return await execute(session);
+  } catch (error) {
+    if (error instanceof AdministrativeDelegationDenied)
+      throw new TRPCError({ code: "FORBIDDEN", message: "Delegação administrativa não autorizada." });
+    if (isDelegationConcurrencyError(error))
+      throw new TRPCError({ code: "CONFLICT", message: "Operação concorrente não concluída. Atualize os dados antes de tentar novamente." });
+    // Do not expose SQL, session identifiers or database error details.
+    throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível concluir a delegação administrativa." });
+  }
+}
+
 function requireIncident(result: Awaited<ReturnType<typeof getIncidentById>>) {
   if (!result) throw new TRPCError({ code: "NOT_FOUND", message: "Ocorrência não encontrada." });
   return result.incident;
 }
 
+// Explicit allowlist at the API boundary. A new column in users must not
+// automatically become a client-visible field. Credential material remains
+// available only to the internal authentication/persistence implementation.
+function publicUser(user: User) {
+  return {
+    id: user.id,
+    openId: user.openId,
+    username: user.username,
+    name: user.name,
+    email: user.email,
+    loginMethod: user.loginMethod,
+    role: user.role,
+    operationalRole: user.operationalRole,
+    teamId: user.teamId,
+    active: user.active,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+    lastSignedIn: user.lastSignedIn,
+  };
+}
+
 export const appRouter = router({
   system: systemRouter,
   auth: router({
-    me: publicProcedure.query(opts => opts.ctx.user),
+    me: publicProcedure.query(({ ctx }) => ctx.user ? publicUser(ctx.user) : null),
     login: publicProcedure.input(z.object({ username: z.string().trim().min(3).max(64), password: z.string().min(12).max(256) })).mutation(async ({ ctx, input }) => {
       const user = await loginWithLocalCredentials(input);
       const token = await createLocalSessionToken(user.id, user.passwordHash!);
@@ -158,7 +225,7 @@ export const appRouter = router({
       // Persist revocation BEFORE acknowledging logout, including in other
       // backend instances. On storage failure the mobile client stays fenced.
       await revokeLocalSessionFromRequest(ctx.req);
-      ctx.res.clearCookie(COOKIE_NAME, { ...getSessionCookieOptions(ctx.req), maxAge: -1 });
+      ctx.res.clearCookie(COOKIE_NAME, getSessionCookieOptions(ctx.req));
       return { success: true } as const;
     }),
   }),
@@ -258,7 +325,7 @@ export const appRouter = router({
   }),
   integrations: router({
     overview: operationalProcedure.query(async ({ ctx }) => {
-      await assertPermission(ctx.user, "integrations.view");
+      await assertGlobalPermission(ctx.user, "integrations.view");
       return getSimulatedIntegrationsOverview(await getSimulatedIntegrationMetrics());
     }),
     embeddedApplications: router({
@@ -276,79 +343,81 @@ export const appRouter = router({
       return listIntegrationEventCatalog();
     }),
     ingressTestLog: operationalProcedure.input(z.object({ limit: z.number().int().min(1).max(100).default(25) })).query(async ({ ctx, input }) => {
-      await assertPermission(ctx.user, "integrations.view");
+      await assertGlobalPermission(ctx.user, "integrations.view");
       return listAlrtIngressTestLog(input.limit);
     }),
     externalReviews: router({
       list: operationalProcedure.query(async ({ ctx }) => {
-        await assertPermission(ctx.user, "integrations.view");
+        await assertGlobalPermission(ctx.user, "integrations.view");
         return listExternalIncidentReviews();
       }),
       confirm: operationalProcedure.input(z.object({ reviewId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "occurrences.create");
-        return confirmExternalIncidentReview({ ...input, actorUserId: ctx.user.id });
+        const organizationId = await requireActiveTenant(ctx.user, ctx.req);
+        await assertOrganizationPermission(ctx.user, "occurrences.create", organizationId);
+        return confirmExternalIncidentReview({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     }),
     connections: router({
       list: operationalProcedure.query(async ({ ctx }) => {
-        await assertPermission(ctx.user, "integrations.view");
+        await assertGlobalPermission(ctx.user, "integrations.view");
         return listSimulatedIntegrationConnections();
       }),
       create: operationalProcedure.input(z.object({ code: z.string().trim().min(3).max(100), name: z.string().trim().min(3).max(180), description: z.string().trim().max(5000).nullable().optional(), connectionType: z.string().trim().min(2).max(80), baseUrl: z.string().trim().max(2048).nullable().optional() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "integrations.manage");
-        return createSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id });
+        return createSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       activateAlrtHomologation: operationalProcedure.mutation(async ({ ctx }) => {
         await assertPermission(ctx.user, "integrations.manage");
-        return activateAlrtHomologationConnection({ actorUserId: ctx.user.id });
+        return activateAlrtHomologationConnection({ actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       approveAlrtProductionReadiness: operationalProcedure.mutation(async ({ ctx }) => {
         await assertIntegrationApprovalAdministrator(ctx.user);
-        return approveAlrtProductionReadiness({ actorUserId: ctx.user.id });
+        return approveAlrtProductionReadiness({ actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       update: operationalProcedure.input(z.object({ connectionId: z.number().int().positive(), code: z.string().trim().min(3).max(100), name: z.string().trim().min(3).max(180), description: z.string().trim().max(5000).nullable().optional(), connectionType: z.string().trim().min(2).max(80), baseUrl: z.string().trim().max(2048).nullable().optional() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "integrations.manage");
-        await updateSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id });
+        await updateSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
       delete: operationalProcedure.input(z.object({ connectionId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "integrations.manage");
-        await deleteSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id });
+        await deleteSimulatedIntegrationConnection({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     }),
     webhooks: router({
       list: operationalProcedure.query(async ({ ctx }) => {
-        await assertPermission(ctx.user, "webhook.manage");
+        await assertGlobalPermission(ctx.user, "webhook.manage");
         return listSimulatedIntegrationWebhooks();
       }),
       create: operationalProcedure.input(z.object({ name: z.string().trim().min(3).max(180), method: z.enum(["POST", "PUT", "PATCH"]).default("POST"), path: z.string().trim().min(2).max(255), workflowId: z.number().int().positive().nullable().optional(), allowedIps: z.array(z.string().trim().min(3).max(64)).max(30).nullable().optional() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "webhook.manage");
-        return createSimulatedIntegrationWebhook({ ...input, actorUserId: ctx.user.id });
+        return createSimulatedIntegrationWebhook({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       delete: operationalProcedure.input(z.object({ webhookId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "webhook.manage");
-        await deleteSimulatedIntegrationWebhook({ ...input, actorUserId: ctx.user.id });
+        await deleteSimulatedIntegrationWebhook({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     }),
     credentials: router({
       list: operationalProcedure.query(async ({ ctx }) => {
-        await assertPermission(ctx.user, "credentials.manage");
+        await assertGlobalPermission(ctx.user, "credentials.manage");
         return listSimulatedIntegrationCredentials();
       }),
       create: operationalProcedure.input(z.object({ name: z.string().trim().min(3).max(180), credentialType: z.string().trim().min(2).max(80), description: z.string().trim().max(5000).nullable().optional() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "credentials.manage");
-        return createSimulatedIntegrationCredential({ ...input, actorUserId: ctx.user.id });
+        return createSimulatedIntegrationCredential({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       delete: operationalProcedure.input(z.object({ credentialId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "credentials.manage");
-        await deleteSimulatedIntegrationCredential({ ...input, actorUserId: ctx.user.id });
+        await deleteSimulatedIntegrationCredential({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     }),
     logs: operationalProcedure.input(z.object({ workflowId: z.number().int().positive().optional(), level: z.enum(["info", "aviso", "erro"]).optional(), limit: z.number().int().min(1).max(200).optional() }).optional()).query(async ({ ctx, input }) => {
-      await assertPermission(ctx.user, "logs.view");
+      await assertGlobalPermission(ctx.user, "logs.view");
       return listSanitizedIntegrationLogs(input ?? {});
     }),
     openapi: router({
@@ -357,25 +426,25 @@ export const appRouter = router({
         return getInternalOpenapiCatalog();
       }),
       specs: operationalProcedure.query(async ({ ctx }) => {
-        await assertPermission(ctx.user, "apidocs.view");
+        await assertGlobalPermission(ctx.user, "apidocs.view");
         return listImportedOpenapiSpecs();
       }),
       spec: operationalProcedure.input(z.object({ specId: z.number().int().positive() })).query(async ({ ctx, input }) => {
-        await assertPermission(ctx.user, "apidocs.view");
+        await assertGlobalPermission(ctx.user, "apidocs.view");
         return getImportedOpenapiSpec(input.specId);
       }),
       import: operationalProcedure.input(z.object({ document: z.string().min(1).max(1_000_000), format: z.enum(["auto", "json", "yaml"]).default("auto") })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "apidocs.test");
-        return importSimulatedOpenapiSpec({ ...input, actorUserId: ctx.user.id });
+        return importSimulatedOpenapiSpec({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       generateConnector: operationalProcedure.input(z.object({ operationId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "apidocs.test");
         await assertPermission(ctx.user, "integrations.manage");
-        return generateSimulatedConnectorFromOpenapiOperation({ ...input, actorUserId: ctx.user.id });
+        return generateSimulatedConnectorFromOpenapiOperation({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
       testSimulation: operationalProcedure.input(z.object({ operationId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "apidocs.test");
-        return simulateOpenapiOperationTest({ ...input, actorUserId: ctx.user.id });
+        return simulateOpenapiOperationTest({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     }),
   }),
@@ -383,54 +452,64 @@ export const appRouter = router({
     list: operationalProcedure.query(async ({ ctx }) => {
       await assertPermission(ctx.user, "workflow.view");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
+      await assertOrganizationPermission(ctx.user, "workflow.view", organizationId);
       return listSimulatedWorkflowsForTenant(organizationId);
     }),
     get: operationalProcedure.input(z.object({ workflowId: z.number().int().positive() })).query(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.view");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
+      await assertOrganizationPermission(ctx.user, "workflow.view", organizationId);
       return getSimulatedWorkflowForTenant(input.workflowId, organizationId);
     }),
     create: operationalProcedure.input(z.object({ name: z.string().trim().min(3).max(180), description: z.string().trim().max(5000).nullable().optional() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.create");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      return createSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id });
+      await assertOrganizationPermission(ctx.user, "workflow.create", organizationId);
+      return createSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
     }),
     update: operationalProcedure.input(z.object({ workflowId: z.number().int().positive(), name: z.string().trim().min(3).max(180), description: z.string().trim().max(5000).nullable().optional(), definition: z.unknown().optional(), changeSummary: z.string().trim().max(500).nullable().optional() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.edit");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      return updateSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id });
+      await assertOrganizationPermission(ctx.user, "workflow.edit", organizationId);
+      return updateSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
     }),
     setActive: operationalProcedure.input(z.object({ workflowId: z.number().int().positive(), active: z.boolean() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.activate");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      await setSimulatedWorkflowActive({ ...input, organizationId, actorUserId: ctx.user.id });
+      await assertOrganizationPermission(ctx.user, "workflow.activate", organizationId);
+      await setSimulatedWorkflowActive({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       return { success: true };
     }),
     delete: operationalProcedure.input(z.object({ workflowId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.delete");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      await deleteSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id });
+      await assertOrganizationPermission(ctx.user, "workflow.delete", organizationId);
+      await deleteSimulatedWorkflowForTenant({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       return { success: true };
     }),
     executions: operationalProcedure.input(z.object({ workflowId: z.number().int().positive().optional(), limit: z.number().int().min(1).max(100).optional() }).optional()).query(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "logs.view");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
+      await assertOrganizationPermission(ctx.user, "logs.view", organizationId);
       return listSimulatedWorkflowExecutionsForTenant(organizationId, input ?? {});
     }),
     execution: operationalProcedure.input(z.object({ executionId: z.number().int().positive() })).query(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "logs.view");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
+      await assertOrganizationPermission(ctx.user, "logs.view", organizationId);
       return getSimulatedWorkflowExecutionForTenant(input.executionId, organizationId);
     }),
     execute: operationalProcedure.input(z.object({ workflowId: z.number().int().positive(), simulateFailure: z.boolean().optional() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.execute");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      return executeSimulatedWorkflow({ workflowId: input.workflowId, organizationId, actorUserId: ctx.user.id, inputData: input.simulateFailure ? { simulateFailure: true } : {} });
+      await assertOrganizationPermission(ctx.user, "workflow.execute", organizationId);
+      return executeSimulatedWorkflow({ workflowId: input.workflowId, organizationId, actorUserId: ctx.user.id, inputData: input.simulateFailure ? { simulateFailure: true } : {} }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
     }),
     retryExecution: operationalProcedure.input(z.object({ executionId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "workflow.execute");
       const organizationId = await requireActiveTenant(ctx.user, ctx.req);
-      return retrySimulatedWorkflowExecution({ ...input, organizationId, actorUserId: ctx.user.id });
+      await assertOrganizationPermission(ctx.user, "workflow.execute", organizationId);
+      return retrySimulatedWorkflowExecution({ ...input, organizationId, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
     }),
   }),
   incidents: router({
@@ -440,7 +519,8 @@ export const appRouter = router({
         // Never broaden a scoped user's incident list when the team filter
         // is missing. A legacy role cannot bypass the effective RBAC scope.
         const teamId = await resolveAuthorizedTeamFilter(ctx.user, input.teamId, "occurrences.view");
-        return listIncidents({ ...input, teamId });
+        if (input.snapshot) throw new TRPCError({ code: "FORBIDDEN", message: "Snapshot exige roteador com escopo de tenant." });
+        return await listIncidents({ ...input, teamId }) as Awaited<ReturnType<typeof listIncidents>> & { nextCursor?: string | null };
       }),
     get: operationalProcedure.input(z.object({ incidentId: z.number().int().positive() })).query(async ({ ctx, input }) => {
       const result = await getIncidentById(input.incidentId);
@@ -464,7 +544,7 @@ export const appRouter = router({
       }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "occurrences.create");
-        return createIncident({ ...input, actorUserId: ctx.user.id });
+        return createIncident({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     update: operationalProcedure
       .input(z.object({
@@ -482,13 +562,13 @@ export const appRouter = router({
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "occurrences.edit");
         assertCanEditIncident(ctx.user, requireIncident(await getIncidentById(input.incidentId)));
-        return updateIncident({ ...input, actorUserId: ctx.user.id });
+        return updateIncident({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     permanentlyDelete: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), reason: z.string().trim().min(10).max(1000) }))
       .mutation(async ({ ctx, input }) => {
         await assertSuperAdministrator(ctx.user);
-        return permanentlyDeleteIncident({ ...input, actorUserId: ctx.user.id });
+        return permanentlyDeleteIncident({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     transition: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), nextStatus: statusEnum, expectedStatus: statusEnum.optional(), expectedStatusRevision: z.number().int().positive().optional(), note: z.string().trim().min(3).max(1000) }))
@@ -496,31 +576,35 @@ export const appRouter = router({
         const incident = requireIncident(await getIncidentById(input.incidentId));
         await assertPermission(ctx.user, input.nextStatus === "concluida" ? "occurrences.close" : "occurrences.transition");
         if (incident.assignedTeamId) await assertTeamScope(ctx.user, incident.assignedTeamId, input.nextStatus === "concluida" ? "occurrences.close" : "occurrences.transition");
+        assertCanTransitionIncident(ctx.user, incident, input.nextStatus);
+        assertExpectedIncidentStatusRevision(incident.statusRevision,input.expectedStatusRevision);
+        if(input.expectedStatus!==undefined && incident.status!==input.expectedStatus)
+          assertCurrentIncidentTransition(incident.status,input.nextStatus,input.expectedStatus);
         if (!INCIDENT_TRANSITIONS[incident.status].includes(input.nextStatus)) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Transição de status inválida." });
         }
-        assertCanTransitionIncident(ctx.user, incident, input.nextStatus);
-        return transitionIncident({ ...input, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return transitionIncident({ ...input, actorUserId: ctx.user.id, expectedAssignedTeamId: incident.assignedTeamId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     assign: operationalProcedure
-      .input(z.object({ incidentId: z.number().int().positive(), teamId: z.number().int().positive(), vehicleId: z.number().int().positive().optional(), estimatedArrivalMinutes: z.number().int().min(1).max(720).optional() }))
+      .input(z.object({ incidentId: z.number().int().positive(), teamId: z.number().int().positive(), vehicleId: z.number().int().positive().optional(), estimatedArrivalMinutes: z.number().int().min(1).max(720).optional(), expectedStatusRevision: z.number().int().positive().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "dispatch.create");
         await assertTeamScope(ctx.user, input.teamId, "dispatch.create");
         const incident = requireIncident(await getIncidentById(input.incidentId));
+        if (input.expectedStatusRevision !== undefined) assertExpectedIncidentStatusRevision(incident.statusRevision, input.expectedStatusRevision);
         if (!(incident.status === "triagem" || incident.status === "aguardando_despacho")) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "A ocorrência não está disponível para despacho." });
         }
-        return assignTeamToIncident({ ...input, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return assignTeamToIncident({ ...input, expectedStatusRevision: input.expectedStatusRevision ?? incident.statusRevision, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     respondToAssignment: operationalProcedure
-      .input(z.object({ incidentId: z.number().int().positive(), accepted: z.boolean(), note: z.string().trim().max(1000).optional() }))
+      .input(z.object({ incidentId: z.number().int().positive(), accepted: z.boolean(), note: z.string().trim().max(1000).optional(), expectedStatusRevision: z.number().int().positive().optional() }))
       .mutation(async ({ ctx, input }) => {
         if (!ctx.user.teamId) throw new TRPCError({ code: "FORBIDDEN", message: "Agente sem equipe vinculada." });
         await assertTeamScope(ctx.user, ctx.user.teamId, "occurrences.transition");
         assertOwnTeam(ctx.user, ctx.user.teamId);
         assertCanReadIncident(ctx.user, requireIncident(await getIncidentById(input.incidentId)));
-        return respondToAssignment({ ...input, teamId: ctx.user.teamId, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return respondToAssignment({ ...input, teamId: ctx.user.teamId, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     evidence: router({
       list: operationalProcedure.input(z.object({ incidentId: z.number().int().positive() })).query(async ({ ctx, input }) => {
@@ -536,7 +620,7 @@ export const appRouter = router({
         const incident = requireIncident(await getIncidentById(input.incidentId));
         await assertTeamScope(ctx.user, ctx.user.teamId, "occurrences.view");
         assertCanAddIncidentEvidence(ctx.user, incident);
-        return addIncidentEvidence({ ...input, teamId: ctx.user.teamId, actorUserId: ctx.user.id });
+        return addIncidentEvidence({ ...input, teamId: ctx.user.teamId, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     }),
     timeline: operationalProcedure.input(z.object({ incidentId: z.number().int().positive() })).query(async ({ ctx, input }) => {
@@ -583,14 +667,14 @@ export const appRouter = router({
       .input(z.object({ code: z.string().trim().min(2).max(32), name: z.string().trim().min(3).max(160), agency: z.string().trim().min(3).max(160), organizationId: z.number().int().positive().nullable().optional(), organizationalUnitId: z.number().int().positive().nullable().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "teams.manage");
-        return createTeam({ ...input, actorUserId: ctx.user.id });
+        return createTeam({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateStatus: operationalProcedure
       .input(z.object({ teamId: z.number().int().positive(), status: z.enum(["disponivel", "em_deslocamento", "em_atendimento", "pausada", "indisponivel"]) }))
       .mutation(async ({ ctx, input }) => {
         await assertTeamScope(ctx.user, input.teamId, "teams.manage");
         if (ctx.user.operationalRole === "agente") assertOwnTeam(ctx.user, input.teamId);
-        await updateTeamStatus({ ...input, actorUserId: ctx.user.id });
+        await updateTeamStatus({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     updateShift: operationalProcedure
@@ -598,7 +682,7 @@ export const appRouter = router({
       .mutation(async ({ ctx, input }) => {
         await assertTeamScope(ctx.user, input.teamId, "teams.manage");
         if (ctx.user.operationalRole === "agente") assertOwnTeam(ctx.user, input.teamId);
-        await updateTeamShift({ ...input, actorUserId: ctx.user.id });
+        await updateTeamShift({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     recordLocation: operationalProcedure
@@ -609,13 +693,15 @@ export const appRouter = router({
         accuracyMeters: z.number().min(0).max(10000).optional(),
         speedMetersPerSecond: z.number().min(0).max(150).optional(),
         headingDegrees: z.number().min(0).max(360).optional(),
-        capturedAt: z.date(),
+        captureId: z.string().regex(GPS_CAPTURE_ID_RE).optional(), sequence: z.number().int().min(1).max(GPS_MAX_SEQUENCE).optional(), deviceId: z.string().regex(GPS_SEQUENCE_DEVICE_ID_RE).optional(), capturedAt: z.date(),
       }))
       .mutation(async ({ ctx, input }) => {
         await assertTeamScope(ctx.user, input.teamId, "occurrences.transition");
         assertOwnTeam(ctx.user, input.teamId);
-        await recordTeamLocation({ ...input, userId: ctx.user.id });
-        return { success: true };
+        assertRecentTeamLocation(input.capturedAt);
+        assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
+        await recordTeamLocation({ ...input, userId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return gpsCaptureAcknowledgement(input.captureId);
       }),
   }),
   vehicles: router({
@@ -627,26 +713,27 @@ export const appRouter = router({
       .input(z.object({ prefix: z.string().trim().min(2).max(32), licensePlate: z.string().trim().min(5).max(16), model: z.string().trim().max(120).optional(), type: z.string().trim().min(2).max(80), teamId: z.number().int().positive().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "vehicles.manage");
-        return createVehicle({ ...input, actorUserId: ctx.user.id });
+        return createVehicle({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateStatus: operationalProcedure
       .input(z.object({ vehicleId: z.number().int().positive(), status: z.enum(["operacional", "manutencao", "indisponivel"]) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "vehicles.manage");
-        await updateVehicleStatus({ ...input, actorUserId: ctx.user.id });
+        await updateVehicleStatus({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
   }),
   administration: router({
     users: operationalProcedure.query(async ({ ctx }) => {
       await assertPermission(ctx.user, "users.view");
-      return listUsersForAdministration();
+      const rows = await listUsersForAdministration();
+      return rows.map(row => ({ ...row, user: publicUser(row.user) }));
     }),
     updateUser: operationalProcedure
       .input(z.object({ userId: z.number().int().positive(), operationalRole: roleEnum, teamId: z.number().int().positive().nullable().optional(), active: z.boolean().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "users.edit");
-        await updateOperationalUser({ ...input, actorUserId: ctx.user.id });
+        await updateOperationalUser({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
   }),
@@ -670,7 +757,12 @@ export const appRouter = router({
         if (await hasAnyOrganization()) {
           throw new TRPCError({ code: "CONFLICT", message: "A configuração inicial já foi concluída. Use Administração → Escopos organizacionais para gerenciar empresas." });
         }
-        return createOrganization({ ...input, actorUserId: ctx.user.id });
+        try {
+          return await createOrganization({ ...input, actorUserId: ctx.user.id, initializeOnly: true }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        } catch (error) {
+          if (isDelegationConcurrencyError(error)) throw new TRPCError({ code: "CONFLICT", message: "Configuração inicial concorrente. Atualize os dados." });
+          throw error;
+        }
       }),
     roles: operationalProcedure.query(async ({ ctx }) => {
       await assertPermission(ctx.user, "roles.view");
@@ -683,8 +775,9 @@ export const appRouter = router({
     createPermission: operationalProcedure
       .input(z.object({ code: z.string().trim().regex(/^[a-z0-9_]+\.[a-z0-9_]+$/).min(3).max(120), resource: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(80), action: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(80), description: z.string().trim().min(3).max(1000).optional() }))
       .mutation(async ({ ctx, input }) => {
+        await assertSuperAdministrator(ctx.user);
         await assertPermission(ctx.user, "roles.create");
-        return createAccessPermission({ ...input, actorUserId: ctx.user.id });
+        return createAccessPermission({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     scopes: operationalProcedure.query(async ({ ctx }) => {
       await assertPermission(ctx.user, "roles.view");
@@ -694,31 +787,32 @@ export const appRouter = router({
       .input(z.object({ code: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(48), name: z.string().trim().min(3).max(200) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "system.configure");
-        return createOrganization({ ...input, actorUserId: ctx.user.id });
+        return createOrganization({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     createOrganizationalUnit: operationalProcedure
       .input(z.object({ organizationId: z.number().int().positive(), parentId: z.number().int().positive().nullable().optional(), type: z.enum(["organizacao", "regional", "unidade", "departamento", "grupo"]), code: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(48), name: z.string().trim().min(3).max(200) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "system.configure");
-        return createOrganizationalUnit({ ...input, actorUserId: ctx.user.id });
+        return createOrganizationalUnit({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateOrganization: operationalProcedure
       .input(z.object({ organizationId: z.number().int().positive(), code: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(48), name: z.string().trim().min(3).max(200) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "system.configure");
-        return updateOrganization({ ...input, actorUserId: ctx.user.id });
+        return updateOrganization({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateOrganizationalUnit: operationalProcedure
       .input(z.object({ unitId: z.number().int().positive(), parentId: z.number().int().positive().nullable().optional(), type: z.enum(["organizacao", "regional", "unidade", "departamento", "grupo"]), code: z.string().trim().regex(/^[a-z0-9_]+$/).min(2).max(48), name: z.string().trim().min(3).max(200) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "system.configure");
-        return updateOrganizationalUnit({ ...input, actorUserId: ctx.user.id });
+        return updateOrganizationalUnit({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     users: operationalProcedure
       .input(paginationInput.extend({ search: z.string().trim().max(120).optional(), active: z.boolean().optional() }))
       .query(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "users.view");
-        return listUsersWithAccess(input);
+        const result = await listUsersWithAccess(input);
+        return { ...result, rows: result.rows.map(row => ({ ...row, user: publicUser(row.user) })) };
       }),
     myProfilePhoto: operationalProcedure.query(({ ctx }) => getOwnProfilePhoto(ctx.user.id)),
     createUser: operationalProcedure
@@ -726,58 +820,68 @@ export const appRouter = router({
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "users.edit");
         if (Boolean(input.username) !== Boolean(input.password)) throw new TRPCError({ code: "BAD_REQUEST", message: "Informe usuário e senha juntos ou deixe ambos em branco para pré-cadastro." });
-        return createManualUser({ ...input, username: input.username ? normalizeUsername(input.username) : null, passwordHash: input.password ? await hashLocalPassword(input.password) : null, actorUserId: ctx.user.id });
+        return createManualUser({ ...input, username: input.username ? normalizeUsername(input.username) : null, passwordHash: input.password ? await hashLocalPassword(input.password) : null, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     installHomologationProfiles: operationalProcedure
       .mutation(async ({ ctx }) => {
         await assertSuperAdministrator(ctx.user);
         await assertPermission(ctx.user, "roles.create");
-        return installHomologationProfiles({ actorUserId: ctx.user.id });
+        return installHomologationProfiles({ actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     createRole: operationalProcedure
       .input(z.object({ code: z.string().trim().regex(/^[a-z0-9_]+$/).min(3).max(80), name: z.string().trim().min(3).max(160), description: z.string().trim().max(1000).optional(), defaultScope: accessScopeEnum, permissionIds: z.array(z.number().int().positive()).max(100) }))
       .mutation(async ({ ctx, input }) => {
+        await assertSuperAdministrator(ctx.user);
         await assertPermission(ctx.user, "roles.create");
-        return createAccessRole({ ...input, actorUserId: ctx.user.id });
+        return createAccessRole({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateRole: operationalProcedure
       .input(z.object({ roleId: z.number().int().positive(), name: z.string().trim().min(3).max(160).optional(), description: z.string().trim().max(1000).nullable().optional(), defaultScope: accessScopeEnum.optional(), permissionIds: z.array(z.number().int().positive()).max(100).optional(), active: z.boolean().optional() }))
       .mutation(async ({ ctx, input }) => {
+        await assertSuperAdministrator(ctx.user);
         await assertPermission(ctx.user, "roles.edit");
-        await updateAccessRole({ ...input, actorUserId: ctx.user.id });
+        await updateAccessRole({ ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     assignRole: operationalProcedure
       .input(z.object({ userId: z.number().int().positive(), roleId: z.number().int().positive(), organizationId: z.number().int().positive().nullable().optional(), organizationalUnitId: z.number().int().positive().nullable().optional(), teamId: z.number().int().positive().nullable().optional(), expiresAt: z.date().nullable().optional() }))
       .mutation(async ({ ctx, input }) => {
+        const enabled = administrativeDelegationEnabled();
         await assertPermission(ctx.user, "roles.assign");
-        return assignUserRole({ ...input, actorUserId: ctx.user.id });
+        const command = { ...input, actorUserId: ctx.user.id };
+        if (enabled) return executeDelegatedMutation(ctx.req, ctx.user.id,
+          session => assignUserRoleWithDelegation(command, session));
+        return assignUserRole(command, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     setAssignmentActive: operationalProcedure
       .input(z.object({ assignmentId: z.number().int().positive(), active: z.boolean() }))
       .mutation(async ({ ctx, input }) => {
+        const enabled = administrativeDelegationEnabled();
         await assertPermission(ctx.user, "roles.assign");
-        await setUserRoleAssignmentActive({ ...input, actorUserId: ctx.user.id });
+        const command = { ...input, actorUserId: ctx.user.id };
+        if (enabled) await executeDelegatedMutation(ctx.req, ctx.user.id,
+          session => setUserRoleAssignmentActiveFromAuthenticatedSession(command, session));
+        else await setUserRoleAssignmentActive(command, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     updateUserProfile: operationalProcedure
       .input(z.object({ userId: z.number().int().positive(), active: z.boolean().optional(), displayName: z.string().trim().max(160).nullable().optional(), employeeId: z.string().trim().max(80).nullable().optional(), institutionalId: z.string().trim().max(80).nullable().optional(), phone: z.string().trim().max(40).nullable().optional(), jobTitle: z.string().trim().max(120).nullable().optional(), mfaEnabled: z.boolean().optional(), accessExpiresAt: z.date().nullable().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, input.active === false ? "users.disable" : "users.edit");
-        await updateUserProfileAccess({ ...input, actorUserId: ctx.user.id });
+        await updateUserProfileAccess({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
         return { success: true };
       }),
     setLocalCredentials: operationalProcedure
       .input(z.object({ userId: z.number().int().positive(), username: z.string().trim().regex(/^[a-zA-Z0-9._-]{3,64}$/), password: z.string().min(12).max(256) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "users.edit");
-        return setUserLocalCredentials({ userId: input.userId, username: normalizeUsername(input.username), passwordHash: await hashLocalPassword(input.password), actorUserId: ctx.user.id });
+        return setUserLocalCredentials({ userId: input.userId, username: normalizeUsername(input.username), passwordHash: await hashLocalPassword(input.password), actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     uploadUserProfilePhoto: operationalProcedure
       .input(z.object({ userId: z.number().int().positive(), fileName: z.string().trim().min(1).max(255), contentType: z.enum(["image/jpeg", "image/png", "image/webp"]), dataBase64: z.string().max(3_000_000) }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "users.edit");
-        return uploadUserProfilePhoto({ ...input, actorUserId: ctx.user.id });
+        return uploadUserProfilePhoto({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
   }),
   gis: router({
@@ -823,6 +927,30 @@ export const appRouter = router({
       await assertSuperAdministrator(ctx.user);
       return listFutureGeneralSettingEntries();
     }),
+    evidenceRecovery: operationalProcedure
+      .input(z.object({
+        page: z.number().int().min(1).max(10000).default(1),
+        pageSize: z.number().int().min(1).max(100).default(25),
+        state: z.enum(["all", "cleanup_required", "stale_reserved", "missing_reference"]).default("all"),
+      }))
+      .query(async ({ ctx, input }) => {
+        await assertSuperAdministrator(ctx.user);
+        return listEvidenceReconciliationCandidates(input);
+      }),
+    profilePhotoRecovery: operationalProcedure
+      .input(z.object({ page: z.number().int().min(1).max(10000).default(1),
+        pageSize: z.number().int().min(1).max(100).default(25) }))
+      .query(async ({ ctx, input }) => {
+        await assertSuperAdministrator(ctx.user);
+        return listProfilePhotoReconciliationCandidates(input);
+      }),
+    evidenceIntegrityReview: operationalProcedure
+      .input(z.object({afterId:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+        pageSize:z.number().int().min(1).max(50).default(25)}))
+      .query(async ({ctx,input})=>{
+        await assertSuperAdministrator(ctx.user);
+        return listEvidenceIntegrityReview(input);
+      }),
     resetPreview: operationalProcedure.input(z.object({ scope: z.enum(["operational", "total"]).default("operational") })).query(async ({ ctx, input }) => {
       await assertSuperAdministrator(ctx.user);
       return getSolutionResetPreview({ ...input, actorUserId: ctx.user.id });
@@ -831,13 +959,13 @@ export const appRouter = router({
       .input(z.object({ centerLatitude: z.number().min(-90).max(90), centerLongitude: z.number().min(-180).max(180), defaultZoom: z.number().int().min(8).max(20), mapType: z.enum(["roadmap", "satellite", "terrain", "hybrid"]), trafficEnabled: z.boolean(), autoFitEnabled: z.boolean(), fallbackMode: z.enum(["automatic", "openstreetmap", "google_only"]) }))
       .mutation(async ({ ctx, input }) => {
         await assertSuperAdministrator(ctx.user);
-        return updateGeneralMapSettings({ ...input, actorUserId: ctx.user.id });
+        return updateGeneralMapSettings({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     resetOperationalData: operationalProcedure
       .input(z.object({ scope: z.enum(["operational", "total"]), confirmation: z.string().trim().max(80), reason: z.string().trim().min(10).max(1000) }))
       .mutation(async ({ ctx, input }) => {
         await assertSuperAdministrator(ctx.user);
-        return resetSolutionOperationalData({ ...input, actorUserId: ctx.user.id });
+        return resetSolutionOperationalData({ ...input, actorUserId: ctx.user.id }, { expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
   }),
 });

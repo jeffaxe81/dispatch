@@ -1,11 +1,14 @@
 import { incidentListInputSchema } from "./incidentListValidation";
+import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
+import { gpsCaptureAcknowledgement, GPS_CAPTURE_ID_RE } from "./teamLocationCapture";
+import { GPS_MAX_SEQUENCE, GPS_SEQUENCE_DEVICE_ID_RE } from "./teamLocationSequence";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { INCIDENT_PRIORITIES, INCIDENT_STATUSES, INCIDENT_TRANSITIONS } from "../shared/operations";
 import { assertCanAddIncidentEvidence, assertCanEditIncident, assertCanReadIncident, assertCanTransitionIncident, assertOwnTeam } from "./authorization";
-import { assertPermission, assertSuperAdministrator, assertTeamScope, resolveAuthorizedTeamFilter } from "./accessControl";
+import { assertOrganizationPermission, assertPermission, assertSuperAdministrator, assertTeamScope, resolveAuthorizedTeamFilter } from "./accessControl";
 import { protectedProcedure, router } from "./_core/trpc";
 import {
   addIncidentEvidence,
@@ -27,7 +30,8 @@ import { rankTeamCandidates } from "./gisService";
 import { assertTenantIncidentAuditAccess, listTenantOperationLogs, sanitizeIncidentAuditRows } from "./tenantAuditReadModel";
 import { OsrmRouteProvider } from "./routingProvider";
 import { appRouter } from "./routers";
-import { requireOperationalSessionIdentity } from "./localAuth";
+import { authenticateLocalRequest, requireOperationalSessionIdentity } from "./localAuth";
+import { createHash } from "node:crypto";
 import {
   assertTeamTenant,
   assertVehicleTenant,
@@ -39,9 +43,11 @@ import {
   getOperationalReportForTenant,
   getTenantSelection,
   listIncidentsForTenant,
+  listIncidentSnapshotForAgent,
   listTeamsForTenant,
   listVehiclesForTenant,
   requireActiveTenant,
+  resolveTenantTeamReadScope,
 } from "./tenantOperational";
 
 const statusEnum = z.enum(INCIDENT_STATUSES);
@@ -70,10 +76,9 @@ const tenantOverrides = router({
   }),
   dashboard: router({
     summary: operationalProcedure.query(async ({ ctx }) => {
-      await assertPermission(ctx.user, "occurrences.view");
       const tenantId = await tenantFor(ctx);
-      const teamId = ctx.user.operationalRole === "agente" ? ctx.user.teamId ?? -1 : undefined;
-      return getDashboardDataForTenant(tenantId, teamId);
+      const scope = await resolveTenantTeamReadScope(ctx.user, tenantId, "occurrences.view");
+      return getDashboardDataForTenant(tenantId, scope);
     }),
   }),
   reports: router({
@@ -130,6 +135,25 @@ const tenantOverrides = router({
           await assertTeamTenant(tenantId, teamId);
           await assertTeamScope(ctx.user, teamId, "occurrences.view", tenantId);
         }
+        if (input.snapshot) {
+          if (process.env.DISPATCH_INCIDENT_SNAPSHOT_ENABLED !== "1" || ctx.user.operationalRole !== "agente" ||
+              teamId === undefined || teamId !== ctx.user.teamId)
+            throw new TRPCError({ code: "FORBIDDEN", message: "Paginação por snapshot indisponível." });
+          const authorize = async () => {
+            const agent = await authenticateLocalRequest(ctx.req);
+            if (!agent || agent.id !== ctx.user.id || agent.operationalRole !== "agente" || agent.teamId !== teamId)
+              throw new TRPCError({ code: "FORBIDDEN", message: "Escopo de consulta alterado." });
+            const session = await requireOperationalSessionIdentity(ctx.req, agent.id);
+            const currentTenant = await requireActiveTenant(agent, ctx.req);
+            if (currentTenant !== tenantId || await resolveAuthorizedTeamFilter(agent, input.teamId, "occurrences.view") !== teamId)
+              throw new TRPCError({ code: "FORBIDDEN", message: "Escopo de consulta alterado." });
+            await assertTeamTenant(tenantId, teamId);
+            await assertTeamScope(agent, teamId, "occurrences.view", tenantId);
+            return createHash("sha256").update(JSON.stringify([session.jti, agent.id, tenantId, teamId,
+              input.search, input.status, input.priority, input.sortOrder, input.openedFrom, input.openedBefore])).digest("hex");
+          };
+          return listIncidentSnapshotForAgent(tenantId, { ...input, teamId }, authorize, input.cursor);
+        }
         return listIncidentsForTenant(tenantId, { ...input, teamId });
       }),
     get: operationalProcedure.input(z.object({ incidentId: z.number().int().positive() })).query(async ({ ctx, input }) => {
@@ -138,6 +162,7 @@ const tenantOverrides = router({
       const incident = requireIncident(result);
       await assertPermission(ctx.user, "occurrences.view");
       if (incident.assignedTeamId) await assertTeamScope(ctx.user, incident.assignedTeamId, "occurrences.view", tenantId);
+      else await assertOrganizationPermission(ctx.user, "occurrences.view", tenantId);
       assertCanReadIncident(ctx.user, incident);
       return result;
     }),
@@ -156,7 +181,7 @@ const tenantOverrides = router({
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "occurrences.create");
         const tenantId = await tenantFor(ctx);
-        return createIncidentForTenant(tenantId, { ...input, actorUserId: ctx.user.id });
+        return createIncidentForTenant(tenantId, { ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     update: operationalProcedure
       .input(z.object({
@@ -175,7 +200,7 @@ const tenantOverrides = router({
         await assertPermission(ctx.user, "occurrences.edit");
         const tenantId = await tenantFor(ctx);
         assertCanEditIncident(ctx.user, requireIncident(await getIncidentForTenant(tenantId, input.incidentId)));
-        return updateIncident({ ...input, actorUserId: ctx.user.id });
+        return updateIncident({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     permanentlyDelete: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), reason: z.string().trim().min(10).max(1000) }))
@@ -183,7 +208,7 @@ const tenantOverrides = router({
         await assertSuperAdministrator(ctx.user);
         const tenantId = await tenantFor(ctx);
         requireIncident(await getIncidentForTenant(tenantId, input.incidentId));
-        return permanentlyDeleteIncident({ ...input, actorUserId: ctx.user.id });
+        return permanentlyDeleteIncident({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     transition: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), nextStatus: statusEnum, expectedStatus: statusEnum.optional(), expectedStatusRevision: z.number().int().positive().optional(), note: z.string().trim().min(3).max(1000) }))
@@ -193,12 +218,15 @@ const tenantOverrides = router({
         const permission = input.nextStatus === "concluida" ? "occurrences.close" : "occurrences.transition";
         await assertPermission(ctx.user, permission);
         if (incident.assignedTeamId) await assertTeamScope(ctx.user, incident.assignedTeamId, permission, tenantId);
-        if (!INCIDENT_TRANSITIONS[incident.status].includes(input.nextStatus)) throw new TRPCError({ code: "BAD_REQUEST", message: "Transição de status inválida." });
         assertCanTransitionIncident(ctx.user, incident, input.nextStatus);
-        return transitionIncident({ ...input, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        assertExpectedIncidentStatusRevision(incident.statusRevision,input.expectedStatusRevision);
+        if(input.expectedStatus!==undefined && incident.status!==input.expectedStatus)
+          assertCurrentIncidentTransition(incident.status,input.nextStatus,input.expectedStatus);
+        if (!INCIDENT_TRANSITIONS[incident.status].includes(input.nextStatus)) throw new TRPCError({ code: "BAD_REQUEST", message: "Transição de status inválida." });
+        return transitionIncident({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedAssignedTeamId: incident.assignedTeamId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     assign: operationalProcedure
-      .input(z.object({ incidentId: z.number().int().positive(), teamId: z.number().int().positive(), vehicleId: z.number().int().positive().optional(), estimatedArrivalMinutes: z.number().int().min(1).max(720).optional() }))
+      .input(z.object({ incidentId: z.number().int().positive(), teamId: z.number().int().positive(), vehicleId: z.number().int().positive().optional(), estimatedArrivalMinutes: z.number().int().min(1).max(720).optional(), expectedStatusRevision: z.number().int().positive().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "dispatch.create");
         const tenantId = await tenantFor(ctx);
@@ -206,11 +234,12 @@ const tenantOverrides = router({
         await assertTeamTenant(tenantId, input.teamId);
         await assertTeamScope(ctx.user, input.teamId, "dispatch.create", tenantId);
         if (input.vehicleId) await assertVehicleTenant(tenantId, input.vehicleId);
+        if (input.expectedStatusRevision !== undefined) assertExpectedIncidentStatusRevision(incident.statusRevision, input.expectedStatusRevision);
         if (!(incident.status === "triagem" || incident.status === "aguardando_despacho")) throw new TRPCError({ code: "BAD_REQUEST", message: "A ocorrência não está disponível para despacho." });
-        return assignTeamToIncident({ ...input, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return assignTeamToIncident({ ...input, expectedStatusRevision: input.expectedStatusRevision ?? incident.statusRevision, expectedTenantId: tenantId, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     respondToAssignment: operationalProcedure
-      .input(z.object({ incidentId: z.number().int().positive(), accepted: z.boolean(), note: z.string().trim().max(1000).optional() }))
+      .input(z.object({ incidentId: z.number().int().positive(), accepted: z.boolean(), note: z.string().trim().max(1000).optional(), expectedStatusRevision: z.number().int().positive().optional() }))
       .mutation(async ({ ctx, input }) => {
         if (!ctx.user.teamId) throw new TRPCError({ code: "FORBIDDEN", message: "Agente sem equipe vinculada." });
         const tenantId = await tenantFor(ctx);
@@ -218,7 +247,7 @@ const tenantOverrides = router({
         await assertTeamScope(ctx.user, ctx.user.teamId, "occurrences.transition", tenantId);
         assertOwnTeam(ctx.user, ctx.user.teamId);
         assertCanReadIncident(ctx.user, requireIncident(await getIncidentForTenant(tenantId, input.incidentId)));
-        return respondToAssignment({ ...input, teamId: ctx.user.teamId, actorUserId: ctx.user.id, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+        return respondToAssignment({ ...input, teamId: ctx.user.teamId, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     evidence: router({
       list: operationalProcedure.input(z.object({ incidentId: z.number().int().positive() })).query(async ({ ctx, input }) => {
@@ -226,6 +255,7 @@ const tenantOverrides = router({
         const incident = requireIncident(await getIncidentForTenant(tenantId, input.incidentId));
         await assertPermission(ctx.user, "occurrences.view");
         if (incident.assignedTeamId) await assertTeamScope(ctx.user, incident.assignedTeamId, "occurrences.view", tenantId);
+        else await assertOrganizationPermission(ctx.user, "occurrences.view", tenantId);
         assertCanReadIncident(ctx.user, incident);
         return listIncidentEvidence(input.incidentId);
       }),
@@ -237,7 +267,7 @@ const tenantOverrides = router({
         await assertTeamTenant(tenantId, ctx.user.teamId);
         await assertTeamScope(ctx.user, ctx.user.teamId, "occurrences.view", tenantId);
         assertCanAddIncidentEvidence(ctx.user, incident);
-        return addIncidentEvidence({ ...input, teamId: ctx.user.teamId, actorUserId: ctx.user.id });
+        return addIncidentEvidence({ ...input, teamId: ctx.user.teamId, actorUserId: ctx.user.id, expectedTenantId: tenantId, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     }),
     timeline: operationalProcedure.input(z.object({ incidentId: z.number().int().positive() })).query(async ({ ctx, input }) => {
@@ -245,6 +275,7 @@ const tenantOverrides = router({
       const incident = requireIncident(await getIncidentForTenant(tenantId, input.incidentId));
       await assertPermission(ctx.user, "occurrences.view");
       if (incident.assignedTeamId) await assertTeamScope(ctx.user, incident.assignedTeamId, "occurrences.view", tenantId);
+      else await assertOrganizationPermission(ctx.user, "occurrences.view", tenantId);
       assertCanReadIncident(ctx.user, incident);
       return getIncidentTimeline(input.incidentId);
     }),
@@ -274,25 +305,23 @@ const tenantOverrides = router({
   }),
   teams: router({
     list: operationalProcedure.query(async ({ ctx }) => {
-      await assertPermission(ctx.user, "teams.view");
       const tenantId = await tenantFor(ctx);
-      const teamId = ctx.user.operationalRole === "agente" ? ctx.user.teamId ?? -1 : undefined;
-      if (teamId && teamId > 0) await assertTeamTenant(tenantId, teamId);
-      return listTeamsForTenant(tenantId, teamId);
+      const scope = await resolveTenantTeamReadScope(ctx.user, tenantId, "teams.view");
+      return listTeamsForTenant(tenantId, scope);
     }),
     create: operationalProcedure
       .input(z.object({ code: z.string().trim().min(2).max(32), name: z.string().trim().min(3).max(160), agency: z.string().trim().min(3).max(160), organizationId: z.number().int().positive().nullable().optional(), organizationalUnitId: z.number().int().positive().nullable().optional() }))
       .mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "teams.manage");
         const tenantId = await tenantFor(ctx);
-        return createTeamForTenant(tenantId, { ...input, actorUserId: ctx.user.id });
+        return createTeamForTenant(tenantId, { ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
     updateStatus: operationalProcedure.input(z.object({ teamId: z.number().int().positive(), status: z.enum(["disponivel", "em_deslocamento", "em_atendimento", "pausada", "indisponivel"]) })).mutation(async ({ ctx, input }) => {
       const tenantId = await tenantFor(ctx);
       await assertTeamTenant(tenantId, input.teamId);
       await assertTeamScope(ctx.user, input.teamId, "teams.manage", tenantId);
       if (ctx.user.operationalRole === "agente") assertOwnTeam(ctx.user, input.teamId);
-      await updateTeamStatus({ ...input, actorUserId: ctx.user.id });
+      await updateTeamStatus({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       return { success: true };
     }),
     updateShift: operationalProcedure.input(z.object({ teamId: z.number().int().positive(), action: z.enum(["start", "pause", "resume", "end"]) })).mutation(async ({ ctx, input }) => {
@@ -300,10 +329,10 @@ const tenantOverrides = router({
       await assertTeamTenant(tenantId, input.teamId);
       await assertTeamScope(ctx.user, input.teamId, "teams.manage", tenantId);
       if (ctx.user.operationalRole === "agente") assertOwnTeam(ctx.user, input.teamId);
-      await updateTeamShift({ ...input, actorUserId: ctx.user.id });
+      await updateTeamShift({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       return { success: true };
     }),
-    recordLocation: operationalProcedure.input(z.object({ teamId: z.number().int().positive(), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), accuracyMeters: z.number().min(0).max(10000).optional(), speedMetersPerSecond: z.number().min(0).max(150).optional(), headingDegrees: z.number().min(0).max(360).optional(), capturedAt: z.date() })).mutation(async ({ ctx, input }) => {
+    recordLocation: operationalProcedure.input(z.object({ teamId: z.number().int().positive(), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), accuracyMeters: z.number().min(0).max(10000).optional(), speedMetersPerSecond: z.number().min(0).max(150).optional(), headingDegrees: z.number().min(0).max(360).optional(), captureId: z.string().regex(GPS_CAPTURE_ID_RE).optional(), sequence: z.number().int().min(1).max(GPS_MAX_SEQUENCE).optional(), deviceId: z.string().regex(GPS_SEQUENCE_DEVICE_ID_RE).optional(), capturedAt: z.date() })).mutation(async ({ ctx, input }) => {
       const tenantId = await tenantFor(ctx);
       await assertTeamTenant(tenantId, input.teamId);
       await assertTeamScope(ctx.user, input.teamId, "occurrences.transition", tenantId);
@@ -311,25 +340,26 @@ const tenantOverrides = router({
       // Reject stale/future GPS on the central itself before persisting it.
       assertRecentTeamLocation(input.capturedAt);
       assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
-      await recordTeamLocation({ ...input, userId: ctx.user.id });
-      return { success: true };
+      await recordTeamLocation({ ...input, userId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+      return gpsCaptureAcknowledgement(input.captureId);
     }),
   }),
   vehicles: router({
     list: operationalProcedure.query(async ({ ctx }) => {
-      await assertPermission(ctx.user, "vehicles.view");
-      return listVehiclesForTenant(await tenantFor(ctx));
+      const tenantId = await tenantFor(ctx);
+      const scope = await resolveTenantTeamReadScope(ctx.user, tenantId, "vehicles.view");
+      return listVehiclesForTenant(tenantId, scope);
     }),
     create: operationalProcedure.input(z.object({ prefix: z.string().trim().min(2).max(32), licensePlate: z.string().trim().min(5).max(16), model: z.string().trim().max(120).optional(), type: z.string().trim().min(2).max(80), teamId: z.number().int().positive().optional() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "vehicles.manage");
       const tenantId = await tenantFor(ctx);
-      return createVehicleForTenant(tenantId, { ...input, actorUserId: ctx.user.id });
+      return createVehicleForTenant(tenantId, { ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
     }),
     updateStatus: operationalProcedure.input(z.object({ vehicleId: z.number().int().positive(), status: z.enum(["operacional", "manutencao", "indisponivel"]) })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "vehicles.manage");
       const tenantId = await tenantFor(ctx);
       await assertVehicleTenant(tenantId, input.vehicleId);
-      await updateVehicleStatus({ ...input, actorUserId: ctx.user.id });
+      await updateVehicleStatus({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       return { success: true };
     }),
   }),

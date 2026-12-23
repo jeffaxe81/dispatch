@@ -1,6 +1,6 @@
 import { trpc } from "@/lib/trpc";
 import { TRPCClientError } from "@trpc/client";
-import { clearDispatchDataOnLogout } from "@/lib/dispatchSensitiveStorage";
+import { clearBrowserDispatchDataOnLogout } from "@/lib/dispatchSensitiveStorage";
 import { useCallback, useEffect, useMemo } from "react";
 
 type UseAuthOptions = {
@@ -35,7 +35,7 @@ export function useAuth(options?: UseAuthOptions) {
       }
       throw error;
     } finally {
-      if (typeof window !== "undefined") clearDispatchDataOnLogout(window.localStorage, window.sessionStorage);
+      if (typeof window !== "undefined") clearBrowserDispatchDataOnLogout(window);
       utils.auth.me.setData(undefined, null);
       await utils.auth.me.invalidate();
     }

@@ -20,7 +20,7 @@ function withEvidence(m: any) {
 }
 describe("Gate passivo de release AXE Dispatch", () => {
   it("mantém NO_GO para o manifesto atual com três pendências", () => {
-    expect(evaluateDispatchReadiness(original(), now)).toMatchObject({
+    expect(evaluateDispatchReadiness(original(), new Date())).toMatchObject({
       decision: "NO_GO", production_approved: false, ci_not_assessed: true,
       manifest_valid: true, evidenced_gates: 0, real_environment_progress_percent: 0, required_gates: 3,
       pending_gate_ids: ["DISPATCH-REAL-01", "DISPATCH-REAL-02", "DISPATCH-REAL-03"],
@@ -71,7 +71,7 @@ describe("Gate passivo de release AXE Dispatch", () => {
     expect(evaluateDispatchReadiness(m, now).real_environment_progress_percent).toBe(100);
   });
   it("gera sumário seguro e impede GO automático visual", () => {
-    const report = evaluateDispatchReadiness(original(), now);
+    const report = evaluateDispatchReadiness(original(), new Date());
     const summary = formatDispatchReadinessSummary(report);
     expect(summary).toContain("0% (0/3 gates)");
     expect(summary).toContain("NO_GO");
@@ -149,5 +149,60 @@ describe("Gate passivo de release AXE Dispatch", () => {
     expect(json).not.toContain("SECRET_TOKEN_HIDDEN");
     expect(json).not.toContain("homologation-team");
     expect(json).not.toContain("github.com");
+  });
+});
+
+it("rejeita relógio inválido sem lançar exceção nem aceitar evidências de release", () => {
+  expect(evaluateDispatchReadiness(withEvidence(original()), new Date(NaN))).toMatchObject({
+    decision: "NO_GO", production_approved: false, manifest_valid: false,
+    evidenced_gates: 0, real_environment_progress_percent: 0,
+  });
+});
+
+
+describe("Integridade do relatório de gates de release", () => {
+  it("não conta nenhum gate quando as declarações de sucesso pertencem a um manifesto estruturalmente inválido", () => {
+    const defects = [
+      (m: any) => { m.policy.manual_environment_tests_required_before_production_go = false; },
+      (m: any) => { m.external_environment_tests.push({...m.external_environment_tests[0]}); },
+      (m: any) => { m.external_environment_tests[0].id = "UNKNOWN"; },
+      (m: any) => { m.external_environment_tests[0].procedure = "TBD"; },
+    ];
+    for (const invalidate of defects) {
+      const m = withEvidence(original());
+      invalidate(m);
+      const result = evaluateDispatchReadiness(m, now);
+      expect(result).toMatchObject({
+        decision: "NO_GO", manifest_valid: false, production_approved: false,
+        evidenced_gates: 0, real_environment_progress_percent: 0,
+        pending_gate_ids: ["DISPATCH-REAL-01", "DISPATCH-REAL-02", "DISPATCH-REAL-03"],
+      });
+      const summary = formatDispatchReadinessSummary(result);
+      expect(summary).toContain("0% (0/3 gates)");
+      expect(summary.match(/Não validado \(manifesto inválido\)/g)).toHaveLength(3);
+      expect(summary).not.toContain("Evidência registrada para revisão");
+    }
+  });
+
+  it("não permite que um resumo de resultado inválido rotule gates como evidenciados", () => {
+    const unsafe = {...evaluateDispatchReadiness(withEvidence(original()), now), manifest_valid: false};
+    const summary = formatDispatchReadinessSummary(unsafe);
+    expect(summary).toContain("0% (0/3 gates)");
+    expect(summary).toContain("Status operacional: NO_GO");
+    expect(summary).not.toContain("MANUAL_GO_REVIEW_REQUIRED");
+    expect(summary).not.toContain("Evidência registrada para revisão");
+    expect(summary.match(/Não validado \(manifesto inválido\)/g)).toHaveLength(3);
+  });
+
+  it("distingue provas individuais de um conjunto incompatível de versões ou SHAs", () => {
+    const m = withEvidence(original());
+    m.external_environment_tests[1].code_sha = "b".repeat(40);
+    const result = evaluateDispatchReadiness(m, now);
+    expect(result).toMatchObject({decision: "NO_GO", manifest_valid: true, evidenced_gates: 3});
+    const summary = formatDispatchReadinessSummary(result);
+    expect(summary).toContain("Conjunto de evidências incompatível");
+    expect(summary).toContain("Evidência individual; conjunto incompatível");
+    expect(summary).not.toContain("Evidência registrada para revisão");
+    expect(summary).toContain("Autorização de produção: **NÃO**");
   });
 });

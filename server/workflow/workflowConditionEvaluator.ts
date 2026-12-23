@@ -164,6 +164,24 @@ export function evaluateWorkflowCondition(
   input: unknown,
   context: WorkflowConditionContext,
 ): boolean {
+  // Check composition depth before the recursive schema parser; otherwise an
+  // excessively deep input can exhaust the stack before evaluation starts.
+  const pending: Array<{ value: unknown; depth: number }> = [{ value: input, depth: 0 }];
+  while (pending.length) {
+    const { value, depth } = pending.pop()!;
+    if (depth > MAX_WORKFLOW_CONDITION_DEPTH)
+      throw new Error("Profundidade da condição excede o limite permitido.");
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const node = value as Record<string, unknown>;
+    for (const key of ["all", "any"] as const) {
+      if (!Object.prototype.hasOwnProperty.call(node, key)) continue;
+      const children = node[key];
+      if (!Array.isArray(children)) continue;
+      if (children.length > MAX_WORKFLOW_CONDITION_CHILDREN)
+        throw new Error("Composição excede o limite de condições.");
+      for (const child of children) pending.push({ value: child, depth: depth + 1 });
+    }
+  }
   const parsed = workflowConditionSchema.safeParse(input);
   if (!parsed.success) {
     const message = parsed.error.issues.map(issue => issue.message).join(" ");

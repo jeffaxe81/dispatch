@@ -11,6 +11,7 @@ const routerSources = [
 ];
 
 const coverageRules = [
+  { procedure: "settings.profilePhotoRecovery", suites: ["server/homologationMatrix.test.ts", "server/profilePhoto.test.ts"], evidence: "Consulta administrativa de reservas de upload de fotos para reconciliação, restrita ao Super Administrador." },
   { prefix: "auth", suites: ["server/auth.logout.test.ts", "server/_core/cookies.test.ts", "server/localAuth.test.ts", "server/localAuth.bootstrap.integration.test.ts", "server/localAuth.integration.test.ts"], evidence: "Login local, sessão, contexto autenticado, logout, cookie seguro, bloqueio de tentativas e perfis operacionais." },
   { prefix: "help", suites: ["server/helpCenter.test.ts", "client/src/pages/ManualsHelpPage.test.tsx"], evidence: "Central de ajuda, favoritos e sugestões." },
   { prefix: "dashboard", suites: ["server/operationalReports.test.ts", "client/src/hooks/useRefreshSettings.test.ts"], evidence: "Consultas operacionais, filtros e atualização configurável." },
@@ -28,7 +29,7 @@ const coverageRules = [
   { prefix: "vehicles", suites: ["server/authorization.test.ts", "server/accessControl.test.ts"], evidence: "Permissões de frota e escopo preservados; camada tRPC/db idêntica ao pacote-fonte." },
   { prefix: "administration", suites: ["server/userManagement.test.ts", "server/accessControl.test.ts", "server/accessPolicies.test.ts"], evidence: "Administração de usuários e vínculos operacionais." },
   { prefix: "access", suites: ["server/accessControl.test.ts", "server/accessPolicies.test.ts", "server/homologationProfiles.test.ts", "server/authorization.test.ts", "server/scopeHierarchy.test.ts", "server/profilePhoto.test.ts", "server/localAuth.integration.test.ts", "server/multiTenantBoundary.test.ts", "client/src/components/ProfilePhotoControl.test.ts"], evidence: "Papéis, permissões, escopos, atribuições, perfis, credenciais locais, fotos e bootstrap seguro da primeira organização." },
-  { prefix: "settings", suites: ["server/solutionReset.test.ts", "server/solutionReset.transactions.test.ts", "client/src/pages/GeneralSettingsPage.test.tsx", "client/src/components/OperationalMap.test.ts", "client/src/components/OpenStreetMapFallback.test.ts"], evidence: "Mapa, configurações futuras e reinicialização controlada." },
+  { prefix: "settings", suites: ["server/evidenceReconciliation.router.test.ts", "server/evidenceReconciliation.test.ts", "client/src/pages/EvidenceRecoveryPage.test.tsx", "server/solutionReset.test.ts", "server/solutionReset.transactions.test.ts", "client/src/pages/GeneralSettingsPage.test.tsx", "client/src/components/OperationalMap.test.ts", "client/src/components/OpenStreetMapFallback.test.ts"], evidence: "Mapa, configurações futuras, revisão de integridade histórica e reservas de evidências com RBAC, e reinicialização controlada." },
 ];
 
 const procedures = [];
@@ -62,8 +63,8 @@ for (const sourceConfig of routerSources) {
   collectProcedures(fs.readFileSync(absolutePath, "utf8"), sourceConfig.prefix);
 }
 
-if (procedures.length !== 123) {
-  throw new Error(`Superfície tRPC inesperada: ${procedures.length} procedimentos encontrados; eram esperados 123.`);
+if (procedures.length !== 126) {
+  throw new Error(`Superfície tRPC inesperada: ${procedures.length} procedimentos encontrados; eram esperados 126.`);
 }
 
 const duplicatePaths = procedures.map(item => item.path).filter((pathName, index, all) => all.indexOf(pathName) !== index);
@@ -71,7 +72,8 @@ if (duplicatePaths.length) throw new Error(`Procedimentos duplicados no inventá
 
 const rows = procedures.map(procedure => {
   const rootName = procedure.path.split(".")[0];
-  const rule = coverageRules.find(candidate => candidate.prefix === rootName);
+  const rule = coverageRules.find(candidate => candidate.procedure === procedure.path)
+    ?? coverageRules.find(candidate => candidate.prefix === rootName);
   if (!rule) throw new Error(`Procedimento sem classificação ou evidência aprovada: ${procedure.path}`);
   const suites = rule.suites ?? [];
   for (const suite of suites) {

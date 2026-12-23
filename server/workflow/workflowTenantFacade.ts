@@ -6,6 +6,7 @@ import {
   getSimulatedWorkflow,
   getSimulatedWorkflowExecution,
   updateSimulatedWorkflow,
+  type GlobalUserAdministrationAuthorization,
 } from "../dbLegacy";
 import { assertWorkflowTenant } from "./workflowTenantAccess";
 import { createSimulatedWorkflowWithTenant } from "./workflowTenantCreationPersistence";
@@ -39,8 +40,8 @@ export async function createSimulatedWorkflowForTenant(input: {
   description?: string | null;
   organizationId: number;
   actorUserId: number;
-}) {
-  return createSimulatedWorkflowWithTenant(input);
+}, authorization: GlobalUserAdministrationAuthorization) {
+  return createSimulatedWorkflowWithTenant(input, authorization);
 }
 
 export async function updateSimulatedWorkflowForTenant(input: {
@@ -51,21 +52,16 @@ export async function updateSimulatedWorkflowForTenant(input: {
   definition?: unknown;
   changeSummary?: string | null;
   actorUserId: number;
-}) {
-  const db = await requireDb();
-  await assertWorkflowTenant(db as any, input.workflowId, input.organizationId);
-  const { organizationId: _organizationId, ...legacyInput } = input;
-  return updateSimulatedWorkflow(legacyInput);
+}, authorization: GlobalUserAdministrationAuthorization) {
+  return updateSimulatedWorkflow(input, authorization);
 }
 
 export async function deleteSimulatedWorkflowForTenant(input: {
   workflowId: number;
   organizationId: number;
   actorUserId: number;
-}) {
-  const db = await requireDb();
-  await assertWorkflowTenant(db as any, input.workflowId, input.organizationId);
-  return deleteSimulatedWorkflow({ workflowId: input.workflowId, actorUserId: input.actorUserId });
+}, authorization: GlobalUserAdministrationAuthorization) {
+  return deleteSimulatedWorkflow(input, authorization);
 }
 
 export async function listSimulatedWorkflowExecutionsForTenant(

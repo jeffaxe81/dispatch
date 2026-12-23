@@ -8,14 +8,18 @@ on:
       - 'drizzle/**'
       - 'drizzle.config.ts'
       - 'scripts/security/mobile-auth-mysql-smoke.ts'
+      - 'scripts/security/mobile-homologation-http-smoke.ts'
+      - 'scripts/security/android-central-loopback-fixture.ts'
       - '.github/workflows/mobile-auth-mysql.yml'
   push:
-    branches: [main]
+    branches: [main, "integration/master-30-frentes"]
     paths:
       - 'server/mobile*'
       - 'drizzle/**'
       - 'drizzle.config.ts'
       - 'scripts/security/mobile-auth-mysql-smoke.ts'
+      - 'scripts/security/mobile-homologation-http-smoke.ts'
+      - 'scripts/security/android-central-loopback-fixture.ts'
       - '.github/workflows/mobile-auth-mysql.yml'
   workflow_dispatch: {}
 
@@ -24,7 +28,8 @@ permissions:
 
 concurrency:
   group: native-mobile-auth-mysql-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Preserve running integration evidence when a newer commit arrives.
+  cancel-in-progress: false
 
 jobs:
   native-mobile-auth-mysql:
@@ -35,6 +40,10 @@ jobs:
       CI: "true"
       NODE_ENV: test
       MOBILE_AUTH_MYSQL_SMOKE: "1"
+      AXE_DEPLOYMENT_STAGE: homologation
+      AXE_HOMOLOGATION_ENABLED: "true"
+      AXE_MOBILE_HOMOLOGATION_ENABLED: "true"
+      JWT_SECRET: disposable-ci-session-secret-not-for-production
       # One-use test credentials; never point this workflow at a client DB.
       DATABASE_URL: mysql://mobile_auth_ci:ci-only-mobile-auth@127.0.0.1:3306/dispatch_mobile_auth_ci
     services:
@@ -57,6 +66,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Node.js 24
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -68,7 +78,9 @@ jobs:
         run: corepack pnpm install --frozen-lockfile
       - name: TypeScript contract check
         run: corepack pnpm check
-      - name: Apply migrations through 0025 in disposable MySQL
+      - name: Apply migrations through 0028 in disposable MySQL
         run: corepack pnpm db:migrate
       - name: Test physical MySQL locking, replay and durable revocation
         run: corepack pnpm exec tsx scripts/security/mobile-auth-mysql-smoke.ts
+      - name: Test the loopback HTTP enrollment and nonce protocol
+        run: corepack pnpm exec tsx scripts/security/mobile-homologation-http-smoke.ts

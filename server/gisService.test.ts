@@ -52,3 +52,27 @@ describe("rankTeamCandidates", () => {
     expect(result[0].straightLineDistanceMeters).toBeGreaterThan(0);
   });
 });
+
+describe("F12 — métricas e limites GIS", () => {
+  const point = { latitude: 0, longitude: 0 };
+  const candidate = { teamId: 1, code: "EQ-1", name: "Equipe 1", status: "disponivel", position: point };
+  const provider: RouteProvider = {
+    name: "fake",
+    async calculateRoute() {
+      return { distanceMeters: 10, durationSeconds: NaN, geometry: { type: "LineString", coordinates: [[0, 0], [1, 1]] }, provider: "fake" };
+    },
+  };
+  it.each([-1, 1.5, NaN, Infinity])("rejeita limite de rotas inválido %s", async limit => {
+    await expect(rankTeamCandidates(point, [candidate], provider, limit)).rejects.toThrow(/Limite/);
+  });
+  it("preserva candidato sem ETA quando o provedor retorna duração inválida", async () => {
+    const [result] = await rankTeamCandidates(point, [candidate], provider);
+    expect(result.route).toBeUndefined();
+    expect(result.routeError).toMatch(/Métricas/);
+  });
+  it("mantém classificação sem rota quando limite é zero", async () => {
+    const [result] = await rankTeamCandidates(point, [candidate], provider, 0);
+    expect(result.route).toBeUndefined();
+    expect(result.straightLineDistanceMeters).toBe(0);
+  });
+});

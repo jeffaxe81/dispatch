@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import { createAssetContextRequestScope } from "./assetContextRequestScope";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -23,7 +24,13 @@ export interface AssetContextPanelProps {
   onLocateAsset?: (asset: AssetContextSummary) => void;
 }
 
-export default function AssetContextPanel({ incidentReference, searchAssets, loadAsset, linkAsset, inventoryUrl, onLocateAsset }: AssetContextPanelProps) {
+export default function AssetContextPanel(props: AssetContextPanelProps) {
+  // Changing occurrence must discard selection, confirmation and pending reads
+  // even when React reuses the surrounding page instead of unmounting it.
+  return <AssetContextForOccurrence key={props.incidentReference} {...props} />;
+}
+
+function AssetContextForOccurrence({ incidentReference, searchAssets, loadAsset, linkAsset, inventoryUrl, onLocateAsset }: AssetContextPanelProps) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<AssetContextSummary[]>([]);
   const [selected, setSelected] = useState<AssetContextSummary | null>(null);
@@ -33,46 +40,84 @@ export default function AssetContextPanel({ incidentReference, searchAssets, loa
   const [linked, setLinked] = useState(false);
   const [error, setError] = useState(false);
 
+  const [requests] = useState(createAssetContextRequestScope);
+  useEffect(() => () => requests.reset(), [requests]);
+
+  const changeQuery = (value: string) => {
+    if (!requests.invalidateRead()) return;
+    setQuery(value);
+    setResults([]);
+    setSelected(null);
+    setLinked(false);
+    setLoading(false);
+    setSearched(false);
+    setError(false);
+  };
+
   const runSearch = async () => {
     const normalized = query.trim();
     if (!normalized) return;
+    const ticket = requests.begin("read");
+    if (!ticket) return;
+    setSelected(null);
+    setLinked(false);
+    setResults([]);
     setLoading(true);
     setSearched(true);
     setError(false);
     try {
-      setResults(await searchAssets(normalized));
+      const next = await searchAssets(normalized);
+      if (requests.isCurrent(ticket)) setResults(next);
     } catch {
-      setResults([]);
-      setError(true);
+      if (requests.isCurrent(ticket)) {
+        setResults([]);
+        setError(true);
+      }
     } finally {
-      setLoading(false);
+      if (requests.finish(ticket)) setLoading(false);
     }
   };
 
   const selectAsset = async (asset: AssetContextSummary) => {
+    if (!results.some(result => result.id === asset.id)) return;
+    const ticket = requests.begin("read");
+    if (!ticket) return;
     setLoading(true);
     setError(false);
+    setLinked(false);
     try {
-      setSelected(loadAsset ? await loadAsset(asset.id) : asset);
-      setLinked(false);
+      const next = loadAsset ? await loadAsset(asset.id) : asset;
+      if (!requests.isCurrent(ticket)) return;
+      if (next.id !== asset.id) throw new Error("Invalid asset detail");
+      setSelected(next);
     } catch {
-      setError(true);
+      if (requests.isCurrent(ticket)) setError(true);
     } finally {
-      setLoading(false);
+      if (requests.finish(ticket)) setLoading(false);
     }
   };
 
+  const switchAsset = () => {
+    if (!requests.invalidateRead()) return;
+    setSelected(null);
+    setLinked(false);
+    setLoading(false);
+    setError(false);
+  };
+
   const handleLink = async () => {
-    if (!selected) return;
+    if (!selected || linked) return;
+    const ticket = requests.begin("link");
+    if (!ticket) return;
     setLinking(true);
     setError(false);
     try {
       await linkAsset(selected.id, incidentReference);
-      setLinked(true);
+      if (requests.isCurrent(ticket)) setLinked(true);
     } catch {
-      setError(true);
+      if (requests.isCurrent(ticket)) setError(true);
     } finally {
-      setLinking(false);
+      if (requests.finish(ticket)) setLinking(false);
     }
   };
 
@@ -89,14 +134,14 @@ export default function AssetContextPanel({ incidentReference, searchAssets, loa
         <p className="mt-1 text-xs text-slate-500">Contexto do Inventário. A ocorrência continua operável mesmo se este serviço estiver indisponível.</p>
 
         <div className="mt-4 flex gap-2">
-          <Input value={query} onChange={event => setQuery(event.target.value)} placeholder="Buscar ativo por código ou nome" onKeyDown={event => { if (event.key === "Enter") void runSearch(); }} />
-          <Button type="button" variant="outline" onClick={() => void runSearch()} disabled={loading || !query.trim()}>{loading ? "Buscando..." : "Buscar"}</Button>
+          <Input value={query} onChange={event => changeQuery(event.target.value)} disabled={linking} placeholder="Buscar ativo por código ou nome" onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void runSearch(); } }} />
+          <Button type="button" variant="outline" onClick={() => void runSearch()} disabled={loading || linking || !query.trim()}>{loading ? "Buscando..." : "Buscar"}</Button>
         </div>
 
         {error && (
           <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
             <p>Inventário indisponível no momento. O fluxo da ocorrência permanece disponível.</p>
-            <Button type="button" variant="ghost" size="sm" className="mt-2" onClick={() => void runSearch()}><RefreshCw className="mr-2 h-3.5 w-3.5" />Tentar novamente</Button>
+            <Button type="button" variant="ghost" size="sm" className="mt-2" disabled={loading || linking || !query.trim()} onClick={() => void runSearch()}><RefreshCw className="mr-2 h-3.5 w-3.5" />Tentar novamente</Button>
           </div>
         )}
 
@@ -124,10 +169,10 @@ export default function AssetContextPanel({ incidentReference, searchAssets, loa
                 <p className="mt-1 text-xs text-slate-500">{selected.assetType} · {selected.status}</p>
                 {linked && <p className="mt-2 text-xs font-medium text-emerald-700">Ocorrência vinculada: {incidentReference}</p>}
               </div>
-              <Button type="button" variant="ghost" size="sm" onClick={() => { setSelected(null); setLinked(false); }}>Trocar ativo</Button>
+              <Button type="button" variant="ghost" size="sm" onClick={switchAsset} disabled={linking}>Trocar ativo</Button>
             </div>
             <div className="mt-4 flex flex-wrap gap-2">
-              <Button type="button" size="sm" onClick={() => void handleLink()} disabled={linking || linked}><Link2 className="mr-2 h-3.5 w-3.5" />{linked ? "Vinculado" : linking ? "Vinculando..." : "Vincular à ocorrência"}</Button>
+              <Button type="button" size="sm" onClick={() => void handleLink()} disabled={loading || linking || linked}><Link2 className="mr-2 h-3.5 w-3.5" />{linked ? "Vinculado" : linking ? "Vinculando..." : "Vincular à ocorrência"}</Button>
               <Button type="button" size="sm" variant="outline" disabled={!canLocate} onClick={() => selected && onLocateAsset?.(selected)}><MapPin className="mr-2 h-3.5 w-3.5" />Ver no mapa</Button>
               {inventoryBase && <Button type="button" size="sm" variant="outline" asChild><a href={`${inventoryBase}/assets/${encodeURIComponent(selected.id)}`} target="_blank" rel="noreferrer"><ExternalLink className="mr-2 h-3.5 w-3.5" />Abrir prontuário</a></Button>}
             </div>

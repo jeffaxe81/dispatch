@@ -6,7 +6,7 @@ import {
   type WorkShiftSessionPatch,
 } from "./workShiftDomain";
 import type { ResolvedUserWorkShiftPlan } from "./workShiftScheduleService";
-import { publishWorkShiftOperationalEvent } from "./workShiftAnomalyService";
+import { publishWorkShiftOperationalEvent, type WorkShiftOperationalEventPublisher } from "./workShiftAnomalyService";
 
 export type WorkShiftCreateSession = {
   userId: number;
@@ -93,15 +93,16 @@ function snapshotUpdatedSession(current: OpenWorkShiftSnapshot, patch: WorkShift
   return { id:current.id, startedAt:current.startedAt.toISOString(), pausedAt:patch.pausedAt === undefined ? current.pausedAt?.toISOString() ?? null : patch.pausedAt?.toISOString() ?? null, endedAt:patch.endedAt?.toISOString() ?? current.endedAt?.toISOString() ?? null, status:patch.status, pausedSeconds:patch.pausedSeconds ?? current.pausedSeconds, scheduleAssignmentId:current.scheduleAssignmentId ?? null, scheduledStartAt:current.scheduledStartAt?.toISOString() ?? null, scheduledEndAt:current.scheduledEndAt?.toISOString() ?? null, lateStartSeconds:current.lateStartSeconds ?? 0, earlyEndSeconds:patch.earlyEndSeconds ?? current.earlyEndSeconds ?? 0, overtimeSeconds:patch.overtimeSeconds ?? current.overtimeSeconds ?? 0, ...(patch.workedSeconds === undefined ? {} : { workedSeconds:patch.workedSeconds }) };
 }
 
-async function publishPersistedOperationalEvent(input: { tenantId?: number; userId: number; teamId: number | null; sessionId: number; eventType: WorkShiftEventType; occurredAt: Date; snapshot: WorkShiftEventSnapshot }) {
+async function publishPersistedOperationalEvent(publisher: WorkShiftOperationalEventPublisher, input: { tenantId?: number; userId: number; teamId: number | null; sessionId: number; eventType: WorkShiftEventType; occurredAt: Date; snapshot: WorkShiftEventSnapshot }) {
   if (input.tenantId === undefined) return;
-  await publishWorkShiftOperationalEvent({ tenantId:input.tenantId, userId:input.userId, teamId:input.teamId, sessionId:input.sessionId, eventType:input.eventType, occurredAt:input.occurredAt, snapshot:input.snapshot });
+  await publisher({ tenantId:input.tenantId, userId:input.userId, teamId:input.teamId, sessionId:input.sessionId, eventType:input.eventType, occurredAt:input.occurredAt, snapshot:input.snapshot });
 }
 
 export async function executeOwnWorkShiftAction(
   store: WorkShiftStore,
   input: { tenantId?: number; userId: number; teamId: number | null; action: WorkShiftAction; source?: WorkShiftSource; now?: Date },
   planningResolver?: WorkShiftPlanningResolver,
+  publisher: WorkShiftOperationalEventPublisher = publishWorkShiftOperationalEvent,
 ) {
   const now = input.now ?? new Date();
   const source = input.source ?? "self";
@@ -114,8 +115,8 @@ export async function executeOwnWorkShiftAction(
     const created = await store.createSession(createInput);
     const afterData = snapshotCreatedSession(created.id, createInput);
     await store.appendEvent({ sessionId:created.id, eventType:transition.eventType, actorUserId:input.userId, occurredAt:now, beforeData:null, afterData });
-    await publishPersistedOperationalEvent({ tenantId:input.tenantId, userId:input.userId, teamId:input.teamId, sessionId:created.id, eventType:transition.eventType, occurredAt:now, snapshot:afterData });
     if (input.teamId !== null) await store.mirrorTeam(input.teamId, transition.legacyPatch);
+    await publishPersistedOperationalEvent(publisher, { tenantId:input.tenantId, userId:input.userId, teamId:input.teamId, sessionId:created.id, eventType:transition.eventType, occurredAt:now, snapshot:afterData });
     return { sessionId:created.id, eventType:transition.eventType };
   }
 
@@ -125,7 +126,7 @@ export async function executeOwnWorkShiftAction(
   await store.updateSession(effectiveCurrent.id, sessionPatch);
   const afterData = snapshotUpdatedSession(effectiveCurrent, sessionPatch);
   await store.appendEvent({ sessionId:effectiveCurrent.id, eventType:transition.eventType, actorUserId:input.userId, occurredAt:now, beforeData:snapshotOpenSession(effectiveCurrent), afterData });
-  await publishPersistedOperationalEvent({ tenantId:input.tenantId, userId:input.userId, teamId:input.teamId, sessionId:effectiveCurrent.id, eventType:transition.eventType, occurredAt:now, snapshot:afterData });
   if (input.teamId !== null) await store.mirrorTeam(input.teamId, transition.legacyPatch);
+  await publishPersistedOperationalEvent(publisher, { tenantId:input.tenantId, userId:input.userId, teamId:input.teamId, sessionId:effectiveCurrent.id, eventType:transition.eventType, occurredAt:now, snapshot:afterData });
   return { sessionId:effectiveCurrent.id, eventType:transition.eventType };
 }

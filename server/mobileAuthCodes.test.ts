@@ -164,8 +164,24 @@ describe("durable mobile authorization-code protocol (not wired to routes)",()=>
   it("rejects malformed code before calling the transactional store",async()=>{
     const store=memoryStore();
     const take=vi.spyOn(store,"take");
-    await expect(redeemMobileAuthorizationCode(store,redeemInput("INVALID"),actor,at)).rejects.toThrow();
+    for(const bad of ["INVALID","B".repeat(43),"A".repeat(43)+"=", "A".repeat(43)+"\n"]){
+      await expect(redeemMobileAuthorizationCode(store,redeemInput(bad),actor,at)).rejects.toThrow();
+    }
     expect(take).not.toHaveBeenCalled();
+  });
+  it("rejects a substituted record even if its scope and PKCE are otherwise identical",async()=>{
+    const store=memoryStore();
+    const {code}=await issueMobileAuthorizationCode(store,request,config,actor,at);
+    const take=store.take.bind(store);
+    store.take=async(hash,time)=>{const row=await take(hash,time);return row?{...row,codeHash:"f".repeat(64)}:null;};
+    await expect(redeemMobileAuthorizationCode(store,redeemInput(code),actor,at+1)).rejects.toThrow();
+  });
+  it("rejects visually similar and high-bit client or redirect representations",async()=>{
+    for(const patch of [{clientId:"\u00e1xe-despacho-android"},{redirectUri:config.redirectUri.replace("app","\u00e1pp")}]) {
+      const store=memoryStore();
+      const {code}=await issueMobileAuthorizationCode(store,request,config,actor,at);
+      await expect(redeemMobileAuthorizationCode(store,{...redeemInput(code),...patch},actor,at+1)).rejects.toThrow();
+    }
   });
   it("never treats a storage outage as a successful issue or exchange",async()=>{
     const unavailable:MobileCodeStore={

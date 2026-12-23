@@ -29,6 +29,10 @@ export function createWorkShiftOperationsAlerting(deps: WorkShiftOperationsAlert
   return {
     async processWorkShiftAnomaly(anomaly: WorkShiftAnomalyCandidate) {
       const pending = await deps.upsertPendingFromAnomaly(anomaly);
+      if (pending.tenantId !== anomaly.tenantId || pending.userId !== anomaly.userId ||
+          pending.dedupeKey !== anomaly.dedupeKey) {
+        throw new Error("Pendência de jornada fora do escopo da anomalia.");
+      }
       const alert: WorkShiftInternalAlert = { kind:"anomaly", tenantId:pending.tenantId, pendingId:pending.id, severity:pending.severity, anomalyType:pending.anomalyType };
       await deps.publishInternalAlert(alert);
       return { pending, externalDelivery: await publishExternalSafely(alert) };

@@ -52,8 +52,16 @@ describe("AXED-F011 — estágio de ocorrência é derivado de histórico audita
     expect(stage).toContain("groupBy(incidentEvents.incidentId, incidentEvents.nextStatus)");
     expect(stage).toContain("STAGE_ENTRY_EVENTS");
     expect(stage).not.toContain("stageEnteredAt: row.incident.createdAt");
-    const narrowed = tenant.slice(tenant.indexOf("export async function listIncidentsForTenant"), tenant.indexOf("export async function getIncidentForTenant"));
-    expect(narrowed).toContain("eq(incidentTenantScopes.organizationId, tenantId)");
+    const filters = tenant.slice(tenant.indexOf("function incidentTenantListFilters("), tenant.indexOf("export async function listIncidentsForTenant("));
+    expect(filters).toContain("eq(incidentTenantScopes.organizationId, tenantId)");
+    expect(filters).toContain("eq(incidents.status, input.status)");
+    expect(filters).toContain("return and(...filters)");
+    const narrowed = tenant.slice(tenant.indexOf("export async function listIncidentsForTenant("), tenant.indexOf("type TenantIncidentRow"));
+    expect(narrowed).toContain("const where = incidentTenantListFilters(tenantId, input)");
+    expect(narrowed).toContain(".where(where)");
+    expect(narrowed).toContain("fetchIncidentStageSummary(db, where, tenantId)");
+    expect(narrowed).toContain(".limit(input.pageSize)");
+    expect(narrowed).toContain("withIncidentStageEntry(db, rows)");
     expect(narrowed.indexOf(".limit(input.pageSize)")).toBeLessThan(narrowed.indexOf("withIncidentStageEntry(db, rows)"));
     expect(legacy.slice(legacy.indexOf("export async function listIncidents("), legacy.indexOf("export async function getIncidentById("))).toContain("withIncidentStageEntry(db, rows)");
   });

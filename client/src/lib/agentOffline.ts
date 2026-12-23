@@ -32,8 +32,8 @@ export function agentOfflineKey(scope: AgentOfflineScope, type: "list" | "note",
     "." + type + (type === "note" ? "." + incidentId : "");
 }
 function write<T>(storage: StoragePort, key: string, scope: AgentOfflineScope, payload: T, now: number) {
-  if (!Number.isFinite(now) || now < 0) throw new Error("Relógio inválido.");
-  const value: Envelope<T> = { version: 1, scope, createdAt: now, expiresAt: now + AGENT_OFFLINE_TTL_MS, payload };
+  if (!Number.isSafeInteger(now) || now < 0 || now > Number.MAX_SAFE_INTEGER - AGENT_OFFLINE_TTL_MS) throw new Error("Relógio inválido.");
+  const value: Envelope<T> = { version: 1, scope: { userId: scope.userId, organizationId: scope.organizationId, teamId: scope.teamId }, createdAt: now, expiresAt: now + AGENT_OFFLINE_TTL_MS, payload };
   storage.setItem(key, JSON.stringify(value));
 }
 function read<T>(storage: StoragePort, key: string, scope: AgentOfflineScope, validator: (value: unknown) => value is T, now: number): Envelope<T> | null {
@@ -48,7 +48,8 @@ function read<T>(storage: StoragePort, key: string, scope: AgentOfflineScope, va
     if (e.version !== 1 || !e.scope || !validScope(e.scope) ||
       e.scope.userId !== scope.userId || e.scope.organizationId !== scope.organizationId || e.scope.teamId !== scope.teamId ||
       typeof e.createdAt !== "number" || typeof e.expiresAt !== "number" ||
-      !Number.isFinite(now) || e.createdAt > now || e.expiresAt !== e.createdAt + AGENT_OFFLINE_TTL_MS ||
+      !Number.isSafeInteger(e.createdAt) || e.createdAt < 0 || !Number.isSafeInteger(e.expiresAt) ||
+      !Number.isSafeInteger(now) || now < 0 || e.createdAt > now || e.expiresAt !== e.createdAt + AGENT_OFFLINE_TTL_MS ||
       now >= e.expiresAt || !validator(e.payload)) throw new Error("Cache expirado ou não autorizado.");
     return e as Envelope<T>;
   } catch {
@@ -57,13 +58,15 @@ function read<T>(storage: StoragePort, key: string, scope: AgentOfflineScope, va
   }
 }
 function validList(value: unknown): value is AgentOfflineAssignment[] {
-  return Array.isArray(value) && value.length <= MAX_SNAPSHOT && value.every(validAssignment);
+  return Array.isArray(value) && value.length <= MAX_SNAPSHOT && value.every(validAssignment) &&
+    new Set(value.map(item => item.id)).size === value.length;
+}
+function redactAssignment({ id, code, category, status }: AgentOfflineAssignment): AgentOfflineAssignment {
+  return { id, code, category, status };
 }
 /** F041: capture only explicitly authorized, redacted rows after a successful server query. */
 export function saveLastAuthorizedAssignments(storage: StoragePort, scope: AgentOfflineScope, rows: AgentOfflineAssignment[], now = Date.now()) {
-  const safe = rows.slice(0, MAX_SNAPSHOT).map(item => ({
-    id: item.id, code: item.code, category: item.category, status: item.status,
-  }));
+  const safe = rows.slice(0, MAX_SNAPSHOT).map(redactAssignment);
   if (!validList(safe)) throw new Error("Lista offline inválida.");
   write(storage, agentOfflineKey(scope, "list"), scope, safe, now);
 }
@@ -73,7 +76,7 @@ export function loadLastAuthorizedAssignments(storage: StoragePort, scope: Agent
 /** Return the original deadline so the UI can erase already-open snapshots on expiry. */
 export function loadAuthorizedAssignmentSnapshot(storage: StoragePort, scope: AgentOfflineScope, now = Date.now()): { rows: AgentOfflineAssignment[]; expiresAt: number } | null {
   const envelope = read(storage, agentOfflineKey(scope, "list"), scope, validList, now);
-  return envelope ? { rows: envelope.payload, expiresAt: envelope.expiresAt } : null;
+  return envelope ? { rows: envelope.payload.map(redactAssignment), expiresAt: envelope.expiresAt } : null;
 }
 /** F042: manual in-tab note draft, never a server event or a queued mutation. */
 export function saveAgentNoteDraft(storage: StoragePort, scope: AgentOfflineScope, incidentId: number, note: string, now = Date.now()) {

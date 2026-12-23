@@ -18,7 +18,8 @@ import {
 } from "./mobileAuthContract";
 
 export const MOBILE_SESSION_TTL_MS = 15 * 60_000;
-const HANDLE_RE = /^[A-Za-z0-9_-]{43}$/;
+// Canonical unpadded base64url for a 32-byte session handle.
+const HANDLE_RE = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const DEVICE_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
 export type MobileSessionRow = {
@@ -30,6 +31,7 @@ export type MobileSessionRow = {
   issuedAtMs: number;
   expiresAtMs: number;
   revokedAtMs: number | null;
+  familyHash?: string | null;
 };
 
 /**
@@ -54,8 +56,8 @@ function hash(value: string): string {
   return createHash("sha256").update(value, "ascii").digest("hex");
 }
 function equal(a: string, b: string): boolean {
-  const left=Buffer.from(a, "ascii");
-  const right=Buffer.from(b, "ascii");
+  const left=Buffer.from(a, "utf8");
+  const right=Buffer.from(b, "utf8");
   return left.length===right.length && timingSafeEqual(left,right);
 }
 
@@ -77,6 +79,7 @@ export async function issueSessionAfterCodeRedemption(
   const handle=randomBytes(32).toString("base64url");
   const record:MobileSessionRow={
     sessionHash:hash(handle),
+    familyHash:hash(handle),
     deviceHash:hash(principal.deviceId),
     userId:binding.userId,
     organizationId:binding.organizationId,
@@ -101,9 +104,12 @@ export async function verifyMobileSession(
   now=Date.now(),
 ): Promise<NativeSessionBinding> {
   checkNow(now);
-  if (!HANDLE_RE.test(handle) || !DEVICE_RE.test(principal.deviceId))deny();
+  if (typeof handle!=="string" || typeof principal.deviceId!=="string" ||
+      !HANDLE_RE.test(handle) || !DEVICE_RE.test(principal.deviceId))deny();
   const record=await sessions.readActive(hash(handle),now);
-  if (!record || record.revokedAtMs!==null ||
+  if (!record || typeof record.sessionHash!=="string" || typeof record.deviceHash!=="string" ||
+      !/^[0-9a-f]{64}$/.test(record.sessionHash) || !/^[0-9a-f]{64}$/.test(record.deviceHash) ||
+      !equal(record.sessionHash,hash(handle)) || record.revokedAtMs!==null ||
       !Number.isSafeInteger(record.issuedAtMs) ||
       !Number.isSafeInteger(record.expiresAtMs) ||
       record.expiresAtMs<=now || record.issuedAtMs>now ||
@@ -125,7 +131,7 @@ export async function revokeMobileSession(
   sessions: MobileSessionStore,handle:string,now=Date.now(),
 ):Promise<void> {
   checkNow(now);
-  if(!HANDLE_RE.test(handle))deny();
+  if(typeof handle!=="string" || !HANDLE_RE.test(handle))deny();
   await sessions.revokeSession(hash(handle),now);
 }
 
@@ -133,6 +139,6 @@ export async function revokeMobileDeviceSessions(
   sessions: MobileSessionStore,deviceId:string,now=Date.now(),
 ):Promise<void> {
   checkNow(now);
-  if(!DEVICE_RE.test(deviceId))deny();
+  if(typeof deviceId!=="string" || !DEVICE_RE.test(deviceId))deny();
   await sessions.revokeDevice(hash(deviceId),now);
 }

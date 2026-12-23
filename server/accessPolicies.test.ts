@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canUpdateRoleDefinition, filterCanonicalGlobalPermissions, isCanonicalGlobalScope, isRoleScopeAssignmentValid } from "./accessPolicies";
+import { assertRoleScopeRelationships, canUpdateRoleDefinition, filterCanonicalGlobalPermissions, isCanonicalGlobalScope, isRoleScopeAssignmentValid } from "./accessPolicies";
 
 describe("proteção de perfis padrão", () => {
   it("impede desativação e alteração da matriz de perfis padrão", () => {
@@ -53,5 +53,33 @@ describe("proteção de perfis padrão", () => {
     expect(isRoleScopeAssignmentValid({ defaultScope: "unidade", organizationId: 1 })).toBe(false);
     expect(isRoleScopeAssignmentValid({ defaultScope: "unidade", organizationId: 1, organizationalUnitId: 2 })).toBe(true);
     expect(isRoleScopeAssignmentValid({ defaultScope: "equipe", teamId: 3 })).toBe(true);
+  });
+});
+
+describe("S02.4b — consistência dos vínculos RBAC", () => {
+  it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+    "rejeita identificador inválido %s em qualquer nível fornecido", id => {
+      expect(isRoleScopeAssignmentValid({ defaultScope: "organizacao", organizationId: id })).toBe(false);
+      expect(isRoleScopeAssignmentValid({ defaultScope: "unidade", organizationId: 10, organizationalUnitId: id })).toBe(false);
+      expect(isRoleScopeAssignmentValid({ defaultScope: "equipe", teamId: 7, organizationId: id })).toBe(false);
+    },
+  );
+
+  it("preserva vínculo composto válido e equipe sem empresa explícita", () => {
+    expect(() => assertRoleScopeRelationships({
+      defaultScope: "equipe", organizationId: 10, organizationalUnitId: 20, teamId: 7,
+    }, { unit: { organizationId: 10 }, team: { organizationId: 10, organizationalUnitId: 20 } })).not.toThrow();
+    expect(() => assertRoleScopeRelationships({
+      defaultScope: "equipe", teamId: 7,
+    }, { team: { organizationId: 10, organizationalUnitId: 20 } })).not.toThrow();
+  });
+
+  it("nega combinação de empresa, unidade ou equipe incompatível", () => {
+    const scope = { defaultScope: "equipe" as const, organizationId: 10, organizationalUnitId: 20, teamId: 7 };
+    expect(() => assertRoleScopeRelationships(scope, { unit: { organizationId: 11 }, team: { organizationId: 10, organizationalUnitId: 20 } })).toThrow("unidade");
+    expect(() => assertRoleScopeRelationships(scope, { unit: { organizationId: 10 }, team: { organizationId: 11, organizationalUnitId: 20 } })).toThrow("equipe");
+    expect(() => assertRoleScopeRelationships(scope, { unit: { organizationId: 10 }, team: { organizationId: 10, organizationalUnitId: 21 } })).toThrow("equipe");
+    expect(() => assertRoleScopeRelationships(scope, { unit: { organizationId: 10 }, team: null })).toThrow("equipe");
+    expect(() => assertRoleScopeRelationships(scope, { unit: null, team: { organizationId: 10, organizationalUnitId: 20 } })).toThrow("unidade");
   });
 });

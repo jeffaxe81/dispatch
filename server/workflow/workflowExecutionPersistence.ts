@@ -12,6 +12,8 @@ import {
   buildSimulatedExecutionPlan,
   getDb,
   validateWorkflowDefinition,
+  lockConfigurationPermission,
+  type GlobalUserAdministrationAuthorization,
 } from "../dbLegacy";
 import { assertLegacyExecutorSupportsDefinition } from "./workflowHumanTaskPolicy";
 import { workflowPublicationPointers } from "./workflowPublicationSchema";
@@ -60,7 +62,7 @@ async function assertExecutionTenant(
 async function processSimulatedWorkflowExecution(executionId: number, actorUserId: number) {
   const db = await requireDb();
   return db.transaction(async tx => {
-    const execution = (await tx.select().from(workflowExecutions).where(eq(workflowExecutions.id, executionId)).limit(1))[0];
+    const execution = (await tx.select().from(workflowExecutions).where(eq(workflowExecutions.id, executionId)).limit(1).for("update"))[0];
     if (!execution) throw new Error("Execução não encontrada.");
     if (execution.mode !== "simulacao") throw new Error("Este executor aceita somente execuções em modo de simulação.");
     if (execution.status !== "pendente") return { executionId, status: execution.status, skipped: true };
@@ -150,11 +152,13 @@ export async function executeSimulatedWorkflow(input: {
   inputData?: Record<string, unknown> | null;
   attemptsBefore?: number;
   retrySourceExecutionId?: number;
-}) {
+}, authorization?: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   const queued = await db.transaction(async tx => {
-    await assertWorkflowTenant(tx, input.workflowId, input.organizationId);
-    const workflow = (await tx.select().from(workflows).where(eq(workflows.id, input.workflowId)).limit(1))[0];
+    const check = authorization ? await lockConfigurationPermission(tx, input.actorUserId, authorization, "workflow.execute") : undefined;
+    const workflow = (await tx.select().from(workflows).where(eq(workflows.id, input.workflowId)).limit(1).for("update"))[0];
+    await assertWorkflowTenant(tx, input.workflowId, input.organizationId, true);
+    if (check) await check(input.organizationId);
     if (!workflow) throw new Error("Workflow não encontrado.");
     if (!workflow.simulationOnly) throw new Error("Esta entrega executa somente workflows em modo de simulação.");
     if (!workflow.active) throw new Error("Publique e ative o workflow antes de executar uma simulação.");
@@ -174,6 +178,7 @@ export async function executeSimulatedWorkflow(input: {
 
     const attemptsBefore = input.attemptsBefore ?? 0;
     const triggerType = input.retrySourceExecutionId ? "manual_retry" : "manual";
+    if (check) await check(input.organizationId);
     const [created] = await tx.insert(workflowExecutions).values({
       workflowId: input.workflowId,
       workflowVersionId: version.id,
@@ -229,9 +234,11 @@ export async function executeSimulatedWorkflow(input: {
   return processSimulatedWorkflowExecution(queued, input.actorUserId);
 }
 
-export async function retrySimulatedWorkflowExecution(input: { executionId: number; organizationId: number; actorUserId: number }) {
+export async function retrySimulatedWorkflowExecution(input: { executionId: number; organizationId: number; actorUserId: number }, authorization?: GlobalUserAdministrationAuthorization) {
   const db = await requireDb();
   const source = await db.transaction(async tx => {
+    const check = authorization ? await lockConfigurationPermission(tx, input.actorUserId, authorization, "workflow.execute") : undefined;
+    if (check) await check(input.organizationId);
     await assertExecutionTenant(tx, input.executionId, input.organizationId);
     const current = (await tx.select().from(workflowExecutions).where(eq(workflowExecutions.id, input.executionId)).limit(1))[0];
     if (!current) throw new Error("Execução não encontrada.");
@@ -250,7 +257,7 @@ export async function retrySimulatedWorkflowExecution(input: { executionId: numb
       inputData: source.inputData,
       attemptsBefore: source.attempts,
       retrySourceExecutionId: source.id,
-    });
+    }, authorization);
   } catch (error) {
     if (error instanceof Error && error.message.includes("workflow_executions_retry_source_unique")) {
       throw new Error("Esta falha já foi reprocessada por outra solicitação. Atualize o histórico para usar a tentativa mais recente.");

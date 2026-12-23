@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { mustUseDynamicAuthorization } from "../shared/homologationProfiles";
-import { evaluatePermission, evaluateTeamScope, hasAdministratorAssignment, hasAdministratorAssignmentForOrganization, hasSuperAdministratorAssignment, requiresExplicitTeamSelection, resolveEffectivePermissions } from "./accessControl";
+import { evaluatePermission, evaluateTeamScope, hasBaseSuperAdministratorAccess, hasAdministratorAssignment, hasAdministratorAssignmentForOrganization, hasSuperAdministratorAssignment, requiresExplicitTeamSelection, resolveEffectivePermissions, selectPermissionGrants, assertLockedMutationTarget, type LockedMutationPermissionScope } from "./accessControl";
 
 describe("R003 — access.me must not show legacy grants after QA expiry", () => {
   const catalog = ["system.configure", "occurrences.create", "audit.view"];
@@ -146,5 +146,116 @@ describe("decisão de permissões RBAC", () => {
     expect(hasAdministratorAssignmentForOrganization(otherTenantAdmin as any, 10)).toBe(false);
     expect(hasAdministratorAssignmentForOrganization(supervisor as any, 10)).toBe(false);
     expect(hasAdministratorAssignmentForOrganization(tenantAdmin as any, 0)).toBe(false);
+  });
+});
+
+describe("F02 — contas inativas", () => {
+  it("nega permissões efetivas legadas e dinâmicas, inclusive catálogo vazio", () => {
+    for (const hasDynamicAssignments of [false, true]) {
+      for (const catalog of [[], ["system.configure", "users.edit"]]) {
+        expect(resolveEffectivePermissions({ active: false, operationalRole: "administrador", hasDynamicAssignments, dynamicPermissions: ["system.configure", "users.edit"] }, catalog)).toEqual([]);
+      }
+    }
+  });
+});
+
+describe("F03 — consistência de escopo multi-tenant", () => {
+  const team = { id: 7, organizationId: 10, organizationalUnitId: 20 };
+  const grant = { roleCode: "agente_campo", defaultScope: "equipe" as const, organizationId: 10, organizationalUnitId: 20, teamId: 7 };
+
+  it("preserva o acesso de equipe com vínculos consistentes e o grant legado sem vínculos opcionais", () => {
+    expect(evaluateTeamScope([grant], team, 10)).toBe(true);
+    expect(evaluateTeamScope([{ ...grant, organizationId: null, organizationalUnitId: null }], team, 10)).toBe(true);
+  });
+
+  it("nega vínculo de outra organização mesmo quando o ID da equipe coincide", () => {
+    expect(evaluateTeamScope([{ ...grant, organizationId: 11 }], team, 10)).toBe(false);
+    expect(evaluateTeamScope([{ ...grant, organizationId: 11 }], team)).toBe(false);
+  });
+
+  it("nega vínculo de outra unidade mesmo quando o ID da equipe coincide", () => {
+    expect(evaluateTeamScope([{ ...grant, organizationalUnitId: 21 }], team, 10)).toBe(false);
+  });
+
+  it("nega identificadores de escopo inválidos e preserva a fronteira do tenant ativo", () => {
+    expect(evaluateTeamScope([{ ...grant, organizationId: 0 }], team)).toBe(false);
+    expect(evaluateTeamScope([{ ...grant, organizationalUnitId: -1 }], team)).toBe(false);
+    expect(evaluateTeamScope([grant], team, 11)).toBe(false);
+  });
+});
+
+describe("F02/F03 — recuperação administrativa e escopos inválidos", () => {
+  it("exige conta ativa e proprietário explicitamente configurado", () => {
+    const user = { active: true, role: "user" as const, openId: "" };
+    expect(hasBaseSuperAdministratorAccess(user, "")).toBe(false);
+    expect(hasBaseSuperAdministratorAccess({ ...user, openId: "owner" }, "owner")).toBe(true);
+    expect(hasBaseSuperAdministratorAccess({ ...user, openId: "other" }, "owner")).toBe(false);
+    expect(hasBaseSuperAdministratorAccess({ ...user, role: "admin" }, "")).toBe(true);
+    expect(hasBaseSuperAdministratorAccess({ ...user, active: false, role: "admin" }, "")).toBe(false);
+    expect(hasBaseSuperAdministratorAccess({ ...user, active: false, openId: "owner" }, "owner")).toBe(false);
+  });
+
+  it("rejeita escopos administrativos estruturalmente inválidos", () => {
+    const grant = { roleCode: "administrador", defaultScope: "organizacao" as const, organizationId: 10, organizationalUnitId: null, teamId: null };
+    expect(hasAdministratorAssignment([grant])).toBe(true);
+    expect(hasAdministratorAssignmentForOrganization([grant], 10)).toBe(true);
+    for (const malformed of [
+      { ...grant, organizationId: null },
+      { ...grant, teamId: -1 },
+      { ...grant, defaultScope: "unidade" as const },
+      { ...grant, defaultScope: "equipe" as const },
+    ]) {
+      expect(hasAdministratorAssignment([malformed])).toBe(false);
+      expect(hasAdministratorAssignmentForOrganization([malformed], 10)).toBe(false);
+    }
+    expect(hasAdministratorAssignmentForOrganization([{ ...grant, organizationId: Number.MAX_SAFE_INTEGER + 1 }], Number.MAX_SAFE_INTEGER + 1)).toBe(false);
+  });
+});
+
+describe("T07 — não combina permissão e escopo de papéis distintos", () => {
+  const team = { id: 7, organizationId: 10, organizationalUnitId: 20 };
+  const manage = { code: "work_shift_operations.manage", roleCode: "gestor",
+    defaultScope: "equipe" as const, organizationId: 10, organizationalUnitId: 20, teamId: 8 };
+  const view = { ...manage, code: "work_shift_operations.view", roleCode: "observador", teamId: 7 };
+  const globalView = { ...view, defaultScope: "global" as const, organizationId: null, organizationalUnitId: null, teamId: null };
+  it("não herda escopo de consulta para gerência nem filtro global de outro papel", () => {
+    const grants = selectPermissionGrants([manage, view, globalView], manage.code, "production", "false");
+    expect(grants).toEqual([manage]);
+    expect(evaluateTeamScope(grants, team, 10)).toBe(false);
+    expect(requiresExplicitTeamSelection(grants)).toBe(true);
+    expect(evaluateTeamScope(grants, {...team,id:8}, 10)).toBe(true);
+  });
+  it("mantém identificadores explícitos como restrições mesmo em papéis organizacionais", () => {
+    const orgGrant = {...manage,defaultScope:"organizacao" as const};
+    expect(evaluateTeamScope([orgGrant],team,10)).toBe(false);
+    expect(evaluateTeamScope([orgGrant],{...team,id:8},10)).toBe(true);
+    expect(evaluateTeamScope([{...orgGrant,teamId:null,organizationalUnitId:21}],team,10)).toBe(false);
+  });
+  it("não recupera grants inválidos ou de homologação inativa", () => {
+    const qa = {...manage,roleCode:"homolog_executor"};
+    expect(selectPermissionGrants([qa,{...manage,teamId:0}],manage.code,"production","false")).toEqual([]);
+    expect(selectPermissionGrants([qa],manage.code,"homologation","true")).toEqual([qa]);
+  });
+});
+
+describe("locked dynamic mutation scope",()=>{
+  const now=Date.UTC(2026,11,17);
+  const team={id:9,organizationId:8,organizationalUnitId:4};
+  const unitGrant={code:"occurrences.transition",roleCode:"unit_field",defaultScope:"unidade" as const,
+    organizationId:8,organizationalUnitId:4,teamId:null,expiresAt:new Date(now+1000)};
+  const scope:LockedMutationPermissionScope={usesDynamicRoles:true,grants:[unitGrant]};
+  it("allows the locked unit only while the exact grant is live",()=>{
+    expect(()=>assertLockedMutationTarget(scope,team,8,now)).not.toThrow();
+    expect(()=>assertLockedMutationTarget(scope,{...team,organizationalUnitId:5},8,now)).toThrow(/Escopo/);
+    expect(()=>assertLockedMutationTarget(scope,team,8,now+1000)).toThrow(/expirado/);
+    expect(()=>assertLockedMutationTarget(scope,team,9,now)).toThrow(/empresa/);
+  });
+  it("never expands a team/unit grant to a teamless incident",()=>{
+    expect(()=>assertLockedMutationTarget(scope,undefined,8,now)).toThrow(/Escopo/);
+    const orgScope:LockedMutationPermissionScope={usesDynamicRoles:true,grants:[{...unitGrant,
+      defaultScope:"organizacao",organizationalUnitId:null}]};
+    expect(()=>assertLockedMutationTarget(orgScope,undefined,8,now)).not.toThrow();
+    expect(()=>assertLockedMutationTarget(orgScope,undefined,9,now)).toThrow(/Escopo/);
+    expect(()=>assertLockedMutationTarget({...orgScope,grants:[]},undefined,8,now)).toThrow(/Escopo/);
   });
 });

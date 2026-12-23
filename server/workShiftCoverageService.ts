@@ -149,7 +149,7 @@ function scheduleWindowOverlaps(schedule: WorkShiftCoverageSchedule, start: Date
 
 function enumerate12x36(assignment: WorkShiftCoverageAssignment, from: Date, until: Date): PlannedWindow[] {
   const schedule = assignment.schedule;
-  if (!schedule.cycleAnchorAt) throw new Error("cycleAnchorAt é obrigatório para escala 12x36");
+  if (!schedule.cycleAnchorAt || !Number.isFinite(schedule.cycleAnchorAt.getTime())) throw new Error("cycleAnchorAt válido é obrigatório para escala 12x36");
   if (schedule.plannedDurationMinutes !== 720 || schedule.cycleWorkMinutes !== 720 || schedule.cycleRestMinutes !== 2160) {
     throw new Error("Escala 12x36 deve usar 720 minutos de trabalho e 2160 minutos de descanso.");
   }
@@ -179,7 +179,7 @@ function enumerate12x36(assignment: WorkShiftCoverageAssignment, from: Date, unt
 function enumerateFixed(assignment: WorkShiftCoverageAssignment, from: Date, until: Date): PlannedWindow[] {
   const schedule = assignment.schedule;
   if (!schedule.weekdays?.length) throw new Error("Escala fixa deve informar weekdays.");
-  if (schedule.plannedDurationMinutes <= 0) throw new Error("plannedDurationMinutes deve ser positivo.");
+  if (!Number.isSafeInteger(schedule.plannedDurationMinutes) || schedule.plannedDurationMinutes <= 0) throw new Error("plannedDurationMinutes deve ser positivo.");
   const { hour, minute } = parseTime(schedule.startTimeLocal);
   const seenDates = new Set<string>();
   const windows: PlannedWindow[] = [];
@@ -242,6 +242,7 @@ function applyExceptions(
     if (exception.exceptionType !== "extra_call") continue;
     if (!overlaps(exception.startsAt, exception.endsAt, from, until)) continue;
     if (!assignmentWindowOverlaps(assignment, exception.startsAt, exception.endsAt)) continue;
+    if (!scheduleWindowOverlaps(assignment.schedule, exception.startsAt, exception.endsAt)) continue;
     output.push({ plannedStartAt: exception.startsAt, plannedEndAt: exception.endsAt, source: "exception" });
   }
 
@@ -287,12 +288,17 @@ export function listWorkShiftCoverage(input: {
 }): WorkShiftCoverageRow[] {
   assertRange(input.from, input.until);
   const now = input.now ?? new Date();
+  if (!Number.isFinite(now.getTime())) throw new Error("Instante de cobertura inválido.");
   const rows: WorkShiftCoverageRow[] = [];
 
   for (const assignment of input.assignments) {
+    if (!assignment.active || !assignment.schedule.active) continue;
     const base = enumerateBaseWindows(assignment, input.from, input.until);
     const windows = applyExceptions(assignment, base, input.exceptions, input.from, input.until);
     for (const window of windows) {
+      if (!overlaps(window.plannedStartAt, window.plannedEndAt, input.from, input.until) ||
+          !assignmentWindowOverlaps(assignment, window.plannedStartAt, window.plannedEndAt) ||
+          !scheduleWindowOverlaps(assignment.schedule, window.plannedStartAt, window.plannedEndAt)) continue;
       if (window.plannedStartAt > now) continue;
       const session = matchSession(assignment, window, input.sessions);
       rows.push({

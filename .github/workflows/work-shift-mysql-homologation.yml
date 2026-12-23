@@ -1,0 +1,71 @@
+name: Work shift MySQL 8.4 homologation (isolated)
+on:
+  push:
+    branches: [integration/master-30-frentes]
+    paths:
+      - 'server/workShiftOperations*'
+      - 'server/accessControl*'
+      - 'server/accessPolicies*'
+      - 'server/productHomologation1000.test.ts'
+      - 'server/workShiftSchedule*'
+      - 'server/workShiftService*'
+      - 'server/test/workShiftMysqlEnvironment.ts'
+      - 'server/localAuth*'
+      - 'drizzle/**'
+      - 'vitest.work-shift-mysql.config.ts'
+      - '.github/workflows/work-shift-mysql-homologation.yml'
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: work-shift-mysql-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  work-shift-mysql:
+    name: Concurrency, RBAC, session revocation and audit / MySQL 8.4
+    if: github.ref == 'refs/heads/integration/master-30-frentes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: dispatch_work_shift_homologation
+          MYSQL_USER: work_shift_test
+          MYSQL_PASSWORD: disposable-work-shift-test-only
+          MYSQL_ROOT_PASSWORD: disposable-work-shift-root-only
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      CI: "true"
+      NODE_ENV: test
+      AXE_RUNTIME_ENV: homologation
+      AXE_WORK_SHIFT_MYSQL_TESTS: "true"
+      AXE_WORK_SHIFT_MYSQL_TEST_DATABASE_URL: mysql://work_shift_test:disposable-work-shift-test-only@127.0.0.1:3306/dispatch_work_shift_homologation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: corepack enable
+      - run: corepack pnpm install --frozen-lockfile
+      - name: Generate per-run JWT key
+        run: echo "JWT_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+      - name: Run isolated real MySQL tests
+        run: corepack pnpm exec vitest run --config vitest.work-shift-mysql.config.ts
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: work-shift-mysql-${{ github.sha }}
+          path: artifacts/work-shift-mysql
+          if-no-files-found: error
+          retention-days: 14

@@ -24,8 +24,11 @@ describe("workflow de qualidade do GitHub", () => {
   it("valida PRs empilhadas D-012I/J e push da série J, mantendo execução manual", () => {
     expect(workflow.on).toEqual({
       pull_request: { branches: ["main", "feat/d012i-*", "feat/d012j-*"] },
-      push: { branches: ["main", "feat/d012j-*"] },
-      workflow_dispatch: {},
+      push: { branches: ["main", "feat/d012j-*", "integration/master-30-frentes"] },
+      workflow_dispatch: { inputs: { reconcile_r7: {
+        description: "Gerar proposta R7 de lockfile sem publicar alterações",
+        type: "boolean", default: false,
+      } } },
     });
   });
 
@@ -52,6 +55,7 @@ describe("workflow de qualidade do GitHub", () => {
     const checkout = actionSteps[0];
     expect(checkout.with).toEqual({
       ref: "${{ github.sha }}",
+      "persist-credentials": false,
     });
 
     const setupNode = actionSteps[1];
@@ -68,23 +72,24 @@ describe("workflow de qualidade do GitHub", () => {
       .filter((step: { run?: string }) => step.run)
       .map((step: { run: string }) => step.run);
 
-    expect(commands).toHaveLength(10);
-    expect(commands.slice(0, 6)).toEqual([
+    expect(commands).toHaveLength(11);
+    expect(commands.slice(0, 7)).toEqual([
       "corepack enable",
       "corepack pnpm install --frozen-lockfile",
+      "git diff --exit-code -- package.json pnpm-lock.yaml pnpm-workspace.yaml",
       "corepack pnpm security:check",
       "corepack pnpm check",
       "corepack pnpm test",
       "corepack pnpm readiness:dispatch",
     ]);
-    expect(commands[6]).toContain("node --test scripts/quality/phase-handoff-audit.nodecheck.mjs");
-    expect(commands[6]).toContain("node scripts/quality/phase-handoff-audit.mjs");
-    expect(commands.slice(7, 9)).toEqual([
+    expect(commands[7]).toContain("node --test scripts/quality/phase-handoff-audit.nodecheck.mjs");
+    expect(commands[7]).toContain("node scripts/quality/phase-handoff-audit.mjs");
+    expect(commands.slice(8, 10)).toEqual([
       "node --test scripts/inventory-external-preflight.test.mjs",
       "corepack pnpm build",
     ]);
-    expect(commands[9]).toContain("docker compose config");
-    expect(commands[9]).toContain("docker compose build app migrate");
+    expect(commands[10]).toContain("docker compose config");
+    expect(commands[10]).toContain("docker compose build app migrate");
   });
 
   it("não usa segredos, integração, escrita ou entrega", () => {
@@ -92,5 +97,30 @@ describe("workflow de qualidade do GitHub", () => {
     expect(workflowSource).not.toContain("test:integration");
     expect(workflowSource).not.toMatch(/\b(write|deploy|publish)\b/i);
     expect(workflowSource).not.toContain("pull_request_target");
+  });
+});
+
+describe("isolated MySQL authentication gates on the integration branch", () => {
+  it.each([
+    ["mobile-auth-mysql.yml", "dispatch_mobile_auth_ci", "scripts/security/mobile-auth-mysql-smoke.ts"],
+    ["local-auth-session-mysql.yml", "dispatch_auth_ci", "scripts/security/session-mysql-smoke.ts"],
+  ])("%s runs authenticated-session regressions before integration", (file, db, smoke) => {
+    const source = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8");
+    const config = YAML.parse(source);
+    expect(config.on.push.branches).toContain("integration/master-30-frentes");
+    expect(config.on.push.paths).toContain(smoke);
+    expect(config.permissions).toEqual({ contents: "read" });
+    if (file === "mobile-auth-mysql.yml") expect(config.concurrency["cancel-in-progress"]).toBe(false);
+    const job = Object.values(config.jobs)[0] as {
+      env: Record<string, string>;
+      services: { mysql: { image: string } };
+      steps: Array<{ uses?: string; with?: Record<string, unknown>; run?: string }>;
+    };
+    expect(job.services.mysql.image).toBe("mysql:8.4");
+    expect(job.env.DATABASE_URL).toContain("127.0.0.1:3306/" + db);
+    expect(job.env.NODE_ENV).toBe("test");
+    expect(job.steps.find(step => step.uses?.startsWith("actions/checkout@"))?.with?.["persist-credentials"]).toBe(false);
+    expect(job.steps.some(step => step.run?.includes(smoke))).toBe(true);
+    expect(source).not.toMatch(/\bsecrets\s*\./i);
   });
 });

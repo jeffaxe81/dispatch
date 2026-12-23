@@ -12,8 +12,8 @@ export function evaluateTeamPositionFreshness(
 ): PositionFreshness {
   if (!Number.isSafeInteger(staleAfterMinutes) || staleAfterMinutes < 1 || staleAfterMinutes > 1440)
     throw new Error("O limite de atualização da posição deve estar entre 1 e 1440 minutos.");
-  const lat = position.lastLatitude === null ? NaN : Number(position.lastLatitude);
-  const lon = position.lastLongitude === null ? NaN : Number(position.lastLongitude);
+  const lat = position.lastLatitude === null || position.lastLatitude.trim() === "" ? NaN : Number(position.lastLatitude);
+  const lon = position.lastLongitude === null || position.lastLongitude.trim() === "" ? NaN : Number(position.lastLongitude);
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180)
     return "unavailable";
   if (!position.lastLocationAt) return "unknown";

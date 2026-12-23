@@ -48,7 +48,7 @@ describe("D-012E workflow tenant access", () => {
   it("exige organizationId e valida tenant antes de ler publicação/versão", async () => {
     const { default: persistence } = await loadWorkflowPersistence();
     const signature = persistence.indexOf("workflowId: number; organizationId: number; active: boolean; actorUserId: number");
-    const guard = persistence.indexOf("await assertWorkflowTenant(tx, input.workflowId, input.organizationId)");
+    const guard = persistence.indexOf("await assertWorkflowTenant(tx, input.workflowId, input.organizationId, true)");
     const publicationRead = persistence.indexOf("const pointer =");
 
     expect(signature).toBeGreaterThan(-1);

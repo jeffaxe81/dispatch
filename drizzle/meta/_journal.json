@@ -183,6 +183,69 @@
       "when": 1793980800000,
       "tag": "0025_mobile_auth_registry",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "5",
+      "when": 1793984400000,
+      "tag": "0026_evidence_upload_reservations",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "5",
+      "when": 1793988000000,
+      "tag": "0027_mobile_rotation_gps_capture",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "5",
+      "when": 1793991600000,
+      "tag": "0028_mobile_homologation_enrollment_nonce",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "5",
+      "when": 1793995200000,
+      "tag": "0029_gps_capture_actor_lookup",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "5",
+      "when": 1793998800000,
+      "tag": "0030_gps_millisecond_precision",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "5",
+      "when": 1794002400000,
+      "tag": "0031_profile_photo_upload_reservations",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "5",
+      "when": 1794006000000,
+      "tag": "0032_profile_photo_integrity",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "5",
+      "when": 1794009600000,
+      "tag": "0033_form_attachment_upload_reservations",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "5",
+      "when": 1794013200000,
+      "tag": "0034_team_location_sequence_receipts",
+      "breakpoints": true
     }
   ]
 }

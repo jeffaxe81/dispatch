@@ -43,3 +43,19 @@ Os testes usam identidades e dispositivos **sintéticos de CI**, sem cadastro de
 ## CI
 
 O pipeline `Qualidade` executa TypeScript, testes, build e Docker. O novo workflow `Native mobile auth MySQL 8.4 smoke (isolated)` é acionado por mudanças em schema e código móvel, em PR e na main, usando credenciais exclusivas de CI. Somente integrar à `main` com todos os gates obrigatórios aprovados no mesmo SHA.
+
+## Fronteira transacional de autorização nativa (laboratório)
+
+A emissão do código PKCE, seu consumo, criação/consulta de sessão, rotação e prova
+de nonce usam a mesma verificação bloqueante de usuário, grants RBAC, equipe,
+organização e unidade. Na emissão HTTP, também é bloqueada e revalidada a sessão
+local do navegador que originou o código. Ordem: usuário → sessão local (quando
+aplicável) → grants → equipe → organização/unidade → dispositivo → código/sessão
+→ nonce. Revogação de dispositivo continua serializada pelo registro do dispositivo.
+A expiração é checada novamente após a espera pelos locks; a rotação conserva a
+expiração absoluta e não restaura um código já consumido.
+
+Os smokes usam usuários, organizações e equipes sintéticos persistidos e verificam
+a retirada concorrente do usuário entre consumo e INSERT, retirada da organização
+antes da rotação e logout concorrente do navegador antes da emissão. O endpoint
+continua limitado ao loopback de laboratório; não autoriza operação nativa de campo.

@@ -9,7 +9,7 @@ export const MAX_LOCATION_FUTURE_SKEW_MS=30_000;
 
 export function assertRecentTeamLocation(capturedAt:Date,nowMs=Date.now()):void{
   const capturedMs=capturedAt instanceof Date?capturedAt.getTime():NaN;
-  if(!Number.isFinite(nowMs)||!Number.isFinite(capturedMs)||
+  if(!Number.isSafeInteger(nowMs)||!Number.isSafeInteger(capturedMs)||
      capturedMs<0||nowMs<0||
      capturedMs<nowMs-MAX_LOCATION_SAMPLE_AGE_MS||
      capturedMs>nowMs+MAX_LOCATION_FUTURE_SKEW_MS){

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { TRPCError } from "@trpc/server";
 import { and, eq, gt, isNull, lt } from "drizzle-orm";
 import { localAuthSessions } from "../drizzle/localAuthSessionsSchema";
 import { users } from "../drizzle/schema";
@@ -23,6 +24,9 @@ export function sessionRegistryAllows(
   now = new Date(),
 ): boolean {
   return Boolean(
+    Number.isSafeInteger(identity.userId) && identity.userId > 0 &&
+    Number.isFinite(now.getTime()) &&
+    Number.isFinite(identity.expiresAt.getTime()) &&
     row &&
     row.userId === identity.userId &&
     row.revokedAt === null &&
@@ -48,14 +52,14 @@ export async function assertOperationalSessionAtWriteBoundary(input: {
 }): Promise<void> {
   const { identity, actorUserId } = input;
   if (!Number.isSafeInteger(actorUserId) || actorUserId <= 0 || identity.userId !== actorUserId)
-    throw new Error("Sessão de operação inválida. Entre novamente.");
+    throw new TRPCError({code:"UNAUTHORIZED",message:"Sessão de operação inválida. Entre novamente."});
   hashLocalSessionId(identity.jti);
   const user = await input.lockUser();
   if (!user?.active || user.id !== actorUserId)
-    throw new Error("Acesso operacional revogado. Entre novamente.");
+    throw new TRPCError({code:"FORBIDDEN",message:"Acesso operacional revogado. Entre novamente."});
   const record = await input.lockSession();
   if (!sessionRegistryAllows(identity, record, input.now))
-    throw new Error("Sessão expirada ou revogada. Entre novamente.");
+    throw new TRPCError({code:"UNAUTHORIZED",message:"Sessão expirada ou revogada. Entre novamente."});
 }
 
 export function hashLocalSessionId(jti: string): string {
@@ -82,6 +86,7 @@ export function credentialSnapshotMatches(
   now = new Date(),
 ): boolean {
   return Boolean(
+    Number.isFinite(now.getTime()) &&
     snapshot?.active &&
     snapshot.passwordHash &&
     snapshot.passwordHash === expectedPasswordHash &&
@@ -94,6 +99,9 @@ export async function registerLocalAuthSession(
   expectedPasswordHash: string,
 ): Promise<void> {
   const hash = hashLocalSessionId(identity.jti);
+  if (!Number.isSafeInteger(identity.userId) || identity.userId <= 0 ||
+      !(identity.expiresAt instanceof Date) || !Number.isFinite(identity.expiresAt.getTime()))
+    throw new Error("Identidade de sessão inválida.");
   if (!expectedPasswordHash || typeof expectedPasswordHash !== "string")
     throw new Error("Credenciais de sessão inválidas.");
   const db = await requireSessionDb();
@@ -109,8 +117,11 @@ export async function registerLocalAuthSession(
       .where(eq(users.id, identity.userId))
       .limit(1)
       .for("update"))[0];
-    if (!credentialSnapshotMatches(current, expectedPasswordHash))
+    const now = new Date();
+    if (!credentialSnapshotMatches(current, expectedPasswordHash, now))
       throw new Error("Credenciais alteradas durante a autenticação. Entre novamente.");
+    if (identity.expiresAt.getTime() <= now.getTime())
+      throw new Error("Sessão expirada durante a autenticação. Entre novamente.");
     await tx.insert(localAuthSessions).values({
       sessionHash: hash,
       userId: identity.userId,
@@ -152,17 +163,28 @@ export async function revokeLocalAuthSession(identity: LocalSessionIdentity): Pr
 export async function revokeAllLocalAuthSessions(userId: number): Promise<void> {
   if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error("Usuário inválido.");
   const db = await requireSessionDb();
-  await db.update(localAuthSessions)
-    .set({ revokedAt: new Date() })
-    .where(and(
-      eq(localAuthSessions.userId, userId),
-      isNull(localAuthSessions.revokedAt),
-      gt(localAuthSessions.expiresAt, new Date()),
-    ));
+  // Use the same user-first lock as registration and the RBAC write
+  // boundary. An already-started registration must commit before this
+  // revocation runs; a subsequent login may issue a new session.
+  await db.transaction(async tx => {
+    const user = (await tx.select({ id: users.id }).from(users)
+      .where(eq(users.id, userId)).limit(1).for("update"))[0];
+    if (!user) return; // Idempotent for a deleted account.
+    const now = new Date();
+    await tx.update(localAuthSessions)
+      .set({ revokedAt: now })
+      .where(and(
+        eq(localAuthSessions.userId, userId),
+        isNull(localAuthSessions.revokedAt),
+        gt(localAuthSessions.expiresAt, now),
+      ));
+  });
 }
 
 /** Only expired records may be expunged, never active revocations. */
 export async function purgeExpiredLocalAuthSessions(now = new Date()): Promise<void> {
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime()) || now.getTime() > Date.now())
+    throw new Error("Limite de expiração inválido.");
   const db = await requireSessionDb();
   await db.delete(localAuthSessions).where(lt(localAuthSessions.expiresAt, now));
 }

@@ -1,5 +1,7 @@
-import { and, eq } from "drizzle-orm";
-import { workShiftSchedules } from "../drizzle/workShiftSchema";
+import { isCanonicalGlobalScope, isRoleScopeAssignmentValid } from "./accessPolicies";
+import { and, eq, gt, isNull, or } from "drizzle-orm";
+import { accessRoles, teams, users, userRoleAssignments } from "../drizzle/schema";
+import { workShiftAssignments, workShiftSchedules } from "../drizzle/workShiftSchema";
 import { getEffectiveAccess } from "./accessControl";
 import { getDb } from "./db";
 import { requireActiveTenant } from "./tenantOperational";
@@ -32,7 +34,7 @@ async function requireScheduleDb() {
 async function resolveActor(user: Parameters<typeof getEffectiveAccess>[0]): Promise<WorkShiftScheduleActor> {
   const access = await getEffectiveAccess(user);
   const legacyAdministrator = !access.usesDynamicRoles && user.operationalRole === "administrador";
-  const globalAssignment = access.assignments.some(assignment => assignment.defaultScope === "global");
+  const globalAssignment = access.assignments.some(isCanonicalGlobalScope);
 
   if (access.isSuperAdministrator || legacyAdministrator || globalAssignment) {
     return { userId: user.id, organizationId: null, organizationalUnitId: null, permissions: ["*"] };
@@ -106,12 +108,58 @@ export const workShiftSchedulesRouterDependencies: WorkShiftSchedulesRouterDepen
 
   async assignSchedule(input, actor) {
     const db = await requireScheduleDb();
-    return createWorkShiftScheduleService(createWorkShiftScheduleDbStore(db)).createAssignment(input, actor);
+    return db.transaction(async tx => {
+      // Serialize assignment creation on the same user row, even when no assignment exists yet.
+      const [user] = await tx.select({ id: users.id, active: users.active, teamId: users.teamId }).from(users)
+        .where(eq(users.id, input.userId)).limit(1).for("update");
+      if (!user) throw new Error("Usuário não encontrado.");
+      if (!user.active) throw new Error("Usuário inativo.");
+      const store = createWorkShiftScheduleDbStore(tx);
+      const schedule = await store.findScheduleById(input.scheduleId);
+      if (!schedule || !schedule.active) throw new Error("Escala não encontrada ou inativa.");
+      assertActorScope(actor, schedule.organizationId, schedule.organizationalUnitId);
+      if (input.teamId !== null && user.teamId !== input.teamId) {
+        throw new Error("Equipe informada não corresponde ao vínculo atual do usuário.");
+      }
+      if (input.teamId !== null) {
+        const [team] = await tx.select({ organizationId: teams.organizationId, organizationalUnitId: teams.organizationalUnitId, active: teams.active })
+          .from(teams).where(eq(teams.id, input.teamId)).limit(1).for("update");
+        if (!team || !team.active || team.organizationId !== schedule.organizationId ||
+            (schedule.organizationalUnitId !== null && team.organizationalUnitId !== schedule.organizationalUnitId)) {
+          throw new Error("Equipe inativa ou fora do escopo da escala.");
+        }
+      }
+      if (input.teamId === null) {
+        const grants = await tx.select({
+          defaultScope: accessRoles.defaultScope,
+          organizationId: userRoleAssignments.organizationId,
+          organizationalUnitId: userRoleAssignments.organizationalUnitId,
+          teamId: userRoleAssignments.teamId,
+        }).from(userRoleAssignments)
+          .innerJoin(accessRoles, eq(accessRoles.id, userRoleAssignments.roleId))
+          .where(and(eq(userRoleAssignments.userId, user.id),
+            eq(userRoleAssignments.active, true), eq(accessRoles.active, true),
+            or(isNull(userRoleAssignments.expiresAt), gt(userRoleAssignments.expiresAt, new Date()))))
+          .for("update");
+        if (!grants.some(grant => isRoleScopeAssignmentValid(grant) &&
+            grant.organizationId === schedule.organizationId &&
+            grant.teamId === null &&
+            (grant.organizationalUnitId === null || grant.organizationalUnitId === schedule.organizationalUnitId))) {
+          throw new Error("Usuário sem atribuição organizacional compatível com a escala.");
+        }
+      }
+      return createWorkShiftScheduleService(store).createAssignment(input, actor);
+    });
   },
 
   async addException(input, actor) {
     const db = await requireScheduleDb();
-    return createWorkShiftScheduleService(createWorkShiftScheduleDbStore(db)).createException(input, actor);
+    return db.transaction(async tx => {
+      const [assignment] = await tx.select({ id: workShiftAssignments.id }).from(workShiftAssignments)
+        .where(eq(workShiftAssignments.id, input.assignmentId)).limit(1).for("update");
+      if (!assignment) throw new Error("Associação de escala não encontrada.");
+      return createWorkShiftScheduleService(createWorkShiftScheduleDbStore(tx)).createException(input, actor);
+    });
   },
 
   async resolveForUser(input, actor) {

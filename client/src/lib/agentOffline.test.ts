@@ -64,3 +64,40 @@ describe("AXED-F041/F042/F045/F046 — campo offline contido e sem replay", () =
     expect(() => saveAgentNoteDraft(s, scope, 15, "a".repeat(1001), 100)).toThrow();
   });
 });
+
+it("retorna somente campos permitidos ao ler um snapshot antigo", () => {
+  const storage = memory();
+  storage.setItem(agentOfflineKey(scope, "list"), JSON.stringify({
+    version: 1, scope, createdAt: 100, expiresAt: 100 + AGENT_OFFLINE_TTL_MS, payload: rows,
+  }));
+  expect(loadLastAuthorizedAssignments(storage, scope, 110)).toEqual([
+    { id: 15, code: "OCO-15", category: "Atendimento", status: "aceita" },
+  ]);
+});
+
+it("não aceita IDs duplicados na leitura nem na gravação do snapshot", () => {
+  const storage = memory();
+  const key = agentOfflineKey(scope, "list");
+  const duplicated = [rows[0], { ...rows[0], status: "pausada" }];
+  storage.setItem(key, JSON.stringify({
+    version: 1, scope, createdAt: 100, expiresAt: 100 + AGENT_OFFLINE_TTL_MS, payload: duplicated,
+  }));
+  expect(loadLastAuthorizedAssignments(storage, scope, 110)).toEqual([]);
+  expect(storage.getItem(key)).toBeNull();
+  expect(() => saveLastAuthorizedAssignments(storage, scope, duplicated, 110)).toThrow(/Lista offline inválida/);
+});
+
+describe("F09/F10 — paridade de gravação offline", () => {
+  it.each([-1, NaN, Infinity, 1000.5, Number.MAX_SAFE_INTEGER])("rejeita relógio inválido %s antes de persistir", now => {
+    const s = memory();
+    expect(() => saveLastAuthorizedAssignments(s, scope, rows, now)).toThrow(/Relógio/);
+    expect(s.raw.size).toBe(0);
+  });
+  it("não persiste campos adicionais do escopo recebido", () => {
+    const s = memory();
+    const extendedScope = { ...scope, token: "NUNCA_PERSISTIR" };
+    saveLastAuthorizedAssignments(s, extendedScope, rows, 1000);
+    expect(s.getItem(agentOfflineKey(scope, "list"))).not.toContain("NUNCA_PERSISTIR");
+    expect(loadLastAuthorizedAssignments(s, scope, 1001)).toHaveLength(1);
+  });
+});

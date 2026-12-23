@@ -353,4 +353,39 @@ describe("executeOwnWorkShiftAction", () => {
       overtimeSeconds: 1800,
     }));
   });
+
+  it("não registra evento nem espelha equipe quando a criação falha", async () => {
+    const { store, createSession, appendEvent, mirrorTeam } = makeStore(null);
+    createSession.mockRejectedValueOnce(new Error("create failed"));
+    await expect(executeOwnWorkShiftAction(store, {
+      userId: 7, teamId: 3, action: "start",
+      now: new Date("2026-09-04T08:00:00Z"),
+    })).rejects.toThrow("create failed");
+    expect(appendEvent).not.toHaveBeenCalled();
+    expect(mirrorTeam).not.toHaveBeenCalled();
+  });
+
+  it("não espelha equipe quando o registro do evento falha", async () => {
+    const { store, appendEvent, mirrorTeam } = makeStore(null);
+    appendEvent.mockRejectedValueOnce(new Error("event failed"));
+    await expect(executeOwnWorkShiftAction(store, {
+      userId: 7, teamId: 3, action: "start",
+      now: new Date("2026-09-04T08:00:00Z"),
+    })).rejects.toThrow("event failed");
+    expect(mirrorTeam).not.toHaveBeenCalled();
+  });
+
+  it("não registra evento nem espelha equipe quando a atualização falha", async () => {
+    const { store, updateSession, appendEvent, mirrorTeam } = makeStore({
+      id: 10, startedAt: new Date("2026-09-04T08:00:00Z"),
+      pausedAt: null, endedAt: null, status: "active", pausedSeconds: 0,
+    });
+    updateSession.mockRejectedValueOnce(new Error("update failed"));
+    await expect(executeOwnWorkShiftAction(store, {
+      userId: 7, teamId: 3, action: "pause",
+      now: new Date("2026-09-04T10:00:00Z"),
+    })).rejects.toThrow("update failed");
+    expect(appendEvent).not.toHaveBeenCalled();
+    expect(mirrorTeam).not.toHaveBeenCalled();
+  });
 });

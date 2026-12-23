@@ -1,0 +1,2 @@
+# Instruções AXE Dispatch
+Trabalhar exclusivamente em `integration/master-30-frentes`. Preservar main e produção. Antes de modificar código, consultar `docs/development/MASTER-PROMPT.md`, `TRACEABILITY-PROTOCOL.md`, `STATUS.md`, `BACKLOG.md`, `HANDOFF.md` e `TRACEABILITY.md` (todos em docs/development). Reconciliar estado remoto, corrigir falhas comprovadas, testar, publicar commits e registrar evidências sanitizadas. Não repetir trabalho aprovado nem inventar resultados. Sem WSL, force push ou deploy produtivo.

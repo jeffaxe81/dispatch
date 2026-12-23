@@ -35,9 +35,38 @@ export function filterCanonicalGlobalPermissions<T extends RoleScopeAssignment>(
   return rows.filter(row => row.defaultScope !== "global" || isCanonicalGlobalScope(row));
 }
 
+function isScopeId(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
 export function isRoleScopeAssignmentValid(input: RoleScopeAssignment) {
   if (input.defaultScope === "global") return isCanonicalGlobalScope(input);
-  if (input.defaultScope === "organizacao") return input.organizationId !== null && input.organizationId !== undefined;
-  if (["unidade", "departamento", "grupo"].includes(input.defaultScope)) return input.organizationId !== null && input.organizationId !== undefined && input.organizationalUnitId !== null && input.organizationalUnitId !== undefined;
-  return input.teamId !== null && input.teamId !== undefined;
+  // Preserve valid composite organization/unit/team grants, including PWA
+  // and QA team grants. Every supplied identifier must be canonical.
+  for (const id of [input.organizationId, input.organizationalUnitId, input.teamId]) {
+    if (id != null && !isScopeId(id)) return false;
+  }
+  if (input.defaultScope === "organizacao") return isScopeId(input.organizationId);
+  if (["unidade", "departamento", "grupo"].includes(input.defaultScope))
+    return isScopeId(input.organizationId) && isScopeId(input.organizationalUnitId);
+  return input.defaultScope === "equipe" && isScopeId(input.teamId);
+}
+
+/** Validate relationships from freshly read rows before a grant is written.
+ * Missing optional IDs are not inferred into additional permissions.
+ */
+export function assertRoleScopeRelationships(input: RoleScopeAssignment, rows: {
+  unit?: { organizationId: number } | null;
+  team?: { organizationId: number | null; organizationalUnitId: number | null } | null;
+}) {
+  if (!isRoleScopeAssignmentValid(input))
+    throw new Error("O escopo informado não atende ao nível exigido pelo perfil.");
+  if (input.organizationalUnitId != null && (!rows.unit ||
+      (input.organizationId != null && rows.unit.organizationId !== input.organizationId)))
+    throw new Error("A unidade do perfil pertence a outra organização ou não existe.");
+  if (input.teamId != null && (!rows.team ||
+      (input.organizationId != null && rows.team.organizationId !== input.organizationId) ||
+      (input.organizationalUnitId != null && rows.team.organizationalUnitId !== input.organizationalUnitId) ||
+      (rows.unit && rows.team.organizationId !== rows.unit.organizationId)))
+    throw new Error("A equipe do perfil possui vínculo organizacional incompatível.");
 }

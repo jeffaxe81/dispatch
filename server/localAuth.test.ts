@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Request } from "express";
 import { COOKIE_NAME } from "@shared/const";
-import { registerLocalAuthSession, revokeLocalAuthSession } from "./localAuthSessions";
+import { isLocalAuthSessionActive, registerLocalAuthSession, revokeLocalAuthSession } from "./localAuthSessions";
 
 // Tests keep the database write isolated while exercising real JWT signing.
 vi.mock("./localAuthSessions", () => ({
@@ -9,7 +9,7 @@ vi.mock("./localAuthSessions", () => ({
   isLocalAuthSessionActive: vi.fn(async () => true),
   revokeLocalAuthSession: vi.fn(async () => {}),
 }));
-import { createLocalSessionToken, hashLocalPassword, nextLoginFailure, normalizeUsername, revokeLocalSessionFromRequest, verifyLocalPassword, verifyLocalSessionToken } from "./localAuth";
+import { authenticateLocalRequest, createLocalSessionToken, hashLocalPassword, nextLoginFailure, normalizeUsername, revokeLocalSessionFromRequest, verifyLocalPassword, verifyLocalSessionToken } from "./localAuth";
 import { getMenuItems } from "../client/src/components/DashboardLayout";
 
 describe("autenticação local", () => {
@@ -92,6 +92,20 @@ describe("autenticação local", () => {
     await expect(createLocalSessionToken(Number.MAX_SAFE_INTEGER + 1, verifiedHash)).rejects.toThrow("Usuário inválido");
   });
 
+  it("nega autenticação HTTP quando a sessão foi revogada", async () => {
+    const token = await createLocalSessionToken(42, verifiedHash);
+    const req = { headers: { cookie: `${COOKIE_NAME}=${token}` } } as unknown as Request;
+    vi.mocked(isLocalAuthSessionActive).mockResolvedValueOnce(false);
+    await expect(authenticateLocalRequest(req)).resolves.toBeNull();
+  });
+
+  it("não autentica quando o registro persistente está indisponível", async () => {
+    const token = await createLocalSessionToken(42, verifiedHash);
+    const req = { headers: { cookie: `${COOKIE_NAME}=${token}` } } as unknown as Request;
+    vi.mocked(isLocalAuthSessionActive).mockRejectedValueOnce(new Error("DB indisponível"));
+    await expect(authenticateLocalRequest(req)).rejects.toThrow("DB indisponível");
+  });
+
   it("mantém a navegação adequada para administrador, despachador e agente", () => {
     const administrator = getMenuItems([], "administrador", true).map(item => item.label);
     const dispatcher = getMenuItems(undefined, "despachador", false).map(item => item.label);
@@ -100,5 +114,18 @@ describe("autenticação local", () => {
     expect(dispatcher).toEqual(expect.arrayContaining(["Central", "Kanban"]));
     expect(fieldAgent).toContain("Aplicativo Agente");
     expect(fieldAgent).not.toContain("Central");
+  });
+});
+
+ describe("M10 password verification bounds", () => {
+  it("rejects an otherwise valid hash with trailing fields", async () => {
+    const password = "senha-local-segura";
+    const hash = await hashLocalPassword(password);
+    await expect(verifyLocalPassword(password, hash + "$extra")).resolves.toBe(false);
+    await expect(verifyLocalPassword(password, hash)).resolves.toBe(true);
+  });
+  it.each([11,257])("rejects password length %i", async length => {
+    const hash = await hashLocalPassword("senha-local-segura");
+    await expect(verifyLocalPassword("a".repeat(length), hash)).resolves.toBe(false);
   });
 });

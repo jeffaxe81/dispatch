@@ -77,6 +77,57 @@ describe("D-008 runtime context", () => {
     await expect(ctx.hasPermission("forms.publish")).resolves.toBe(false);
   });
 
+  it("não restaura permissões legadas depois de revogar o último vínculo gerenciado", async () => {
+    const managed = { ...user, role: "user", openId: "synthetic-managed", operationalRole: "supervisor" };
+    const snapshot = { assignments: [], permissions: new Set<string>(), hasAssignmentHistory: true, hasHistoricQaRole: false };
+    const factory = createFormsRuntimeContextFactory({
+      findTeamOrganizationId: vi.fn(async () => 7),
+      getAccessSnapshot: vi.fn(async () => snapshot),
+      createService: vi.fn(() => ({})),
+      assertIncidentScope: vi.fn(),
+      assertFieldActivityScope: vi.fn(),
+      assertSubmissionScope: vi.fn(),
+    });
+    const ctx = await factory({ user: managed });
+    for (const permission of ["forms.view", "forms.fill", "forms.responses.view", "forms.responses.correct"] as const) {
+      await expect(ctx.hasPermission(permission)).resolves.toBe(false);
+    }
+  });
+
+  it("não restaura permissões legadas para conta com histórico QA, inclusive administrador base", async () => {
+    const qa = { ...user, role: "admin", openId: "synthetic-qa", operationalRole: "administrador" };
+    const factory = createFormsRuntimeContextFactory({
+      findTeamOrganizationId: vi.fn(async () => 7),
+      getAccessSnapshot: vi.fn(async () => ({
+        assignments: [], permissions: new Set<string>(), hasAssignmentHistory: true, hasHistoricQaRole: true,
+      })),
+      createService: vi.fn(() => ({})),
+      assertIncidentScope: vi.fn(),
+      assertFieldActivityScope: vi.fn(),
+      assertSubmissionScope: vi.fn(),
+    });
+    const ctx = await factory({ user: qa });
+    await expect(ctx.hasPermission("forms.view")).resolves.toBe(false);
+    await expect(ctx.hasPermission("forms.responses.view")).resolves.toBe(false);
+  });
+
+  it("preserva recuperação de administrador base sem histórico QA", async () => {
+    const admin = { ...user, role: "admin", openId: "synthetic-admin", operationalRole: "administrador" };
+    const factory = createFormsRuntimeContextFactory({
+      findTeamOrganizationId: vi.fn(async () => 7),
+      getAccessSnapshot: vi.fn(async () => ({
+        assignments: [], permissions: new Set<string>(), hasAssignmentHistory: true, hasHistoricQaRole: false,
+      })),
+      createService: vi.fn(() => ({})),
+      assertIncidentScope: vi.fn(),
+      assertFieldActivityScope: vi.fn(),
+      assertSubmissionScope: vi.fn(),
+    });
+    const ctx = await factory({ user: admin });
+    await expect(ctx.hasPermission("forms.view")).resolves.toBe(true);
+    await expect(ctx.hasPermission("forms.responses.view")).resolves.toBe(true);
+  });
+
   it("falha fechado sem usuário ou tenant", async () => {
     const factory = createFormsRuntimeContextFactory({
       findTeamOrganizationId: vi.fn(async () => null),

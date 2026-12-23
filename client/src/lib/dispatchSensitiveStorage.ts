@@ -16,11 +16,15 @@ const SENSITIVE_PREFIXES = [
  */
 export function clearSensitiveDispatchStorage(storage: LocalKeys): string[] {
   const keys: string[] = [];
-  for (let i = 0; i < storage.length; i++) {
-    const key = storage.key(i);
-    if (key && (SENSITIVE_EXACT_KEYS.has(key) ||
-      SENSITIVE_PREFIXES.some(prefix => key.startsWith(prefix)))) keys.push(key);
-  }
+  try {
+    const length = storage.length;
+    for (let i = 0; i < length; i++) {
+      let key: string | null;
+      try { key = storage.key(i); } catch { continue; }
+      if (key && (SENSITIVE_EXACT_KEYS.has(key) ||
+        SENSITIVE_PREFIXES.some(prefix => key.startsWith(prefix)))) keys.push(key);
+    }
+  } catch { /* storage enumeration unavailable */ }
   const cleared: string[] = [];
   for (const key of keys) {
     try { storage.removeItem(key); cleared.push(key); } catch { /* retry on next logout */ }
@@ -33,4 +37,13 @@ export function clearDispatchDataOnLogout(local: LocalKeys, session: LocalKeys) 
     local: clearSensitiveDispatchStorage(local),
     session: clearSensitiveDispatchStorage(session),
   };
+}
+
+/** A blocked storage getter must not prevent clearing the other store or finishing logout. */
+export function clearBrowserDispatchDataOnLogout(browser: Pick<Window, "localStorage" | "sessionStorage">) {
+  const clear = (key: "localStorage" | "sessionStorage") => {
+    try { return clearSensitiveDispatchStorage(browser[key]); }
+    catch { return []; }
+  };
+  return { local: clear("localStorage"), session: clear("sessionStorage") };
 }

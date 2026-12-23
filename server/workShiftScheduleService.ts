@@ -119,6 +119,11 @@ export function createWorkShiftScheduleService(store: WorkShiftScheduleStore) {
       if (!schedule || !schedule.active) throw new Error("Escala não encontrada ou inativa.");
       assertScheduleScope(schedule, actor);
 
+      if (input.effectiveFrom < schedule.effectiveFrom ||
+          (schedule.effectiveUntil !== null && (input.effectiveUntil === null || input.effectiveUntil > schedule.effectiveUntil))) {
+        throw new Error("Vigência da associação fora da vigência da escala.");
+      }
+
       const overlapUntil = input.effectiveUntil ?? new Date("9999-12-31T23:59:59.999Z");
       const overlaps = await store.findAssignmentsForUser(input.userId, input.effectiveFrom, overlapUntil);
       if (overlaps.length > 0) throw new WorkShiftAssignmentOverlapError();
@@ -151,6 +156,15 @@ export function createWorkShiftScheduleService(store: WorkShiftScheduleStore) {
       if (!schedule || !schedule.active) throw new Error("Escala não encontrada ou inativa.");
       assertScheduleScope(schedule, actor);
 
+      if (input.startsAt < assignment.effectiveFrom || input.startsAt < schedule.effectiveFrom ||
+          (assignment.effectiveUntil !== null && input.endsAt > assignment.effectiveUntil) ||
+          (schedule.effectiveUntil !== null && input.endsAt > schedule.effectiveUntil)) {
+        throw new Error("Vigência da exceção fora da associação ou escala.");
+      }
+
+      const existing = await store.findExceptions(assignment.id, input.startsAt, input.endsAt);
+      if (existing.length > 0) throw new Error("Já existe uma exceção de escala sobreposta para esta associação.");
+
       return store.insertException({
         assignmentId: input.assignmentId,
         exceptionType: input.exceptionType,
@@ -168,13 +182,25 @@ export function createWorkShiftScheduleService(store: WorkShiftScheduleStore) {
       if (!assignment) return null;
 
       const schedule = await store.findScheduleById(assignment.scheduleId);
-      if (!schedule || !schedule.active) return null;
+      if (!schedule || !schedule.active ||
+          instant < schedule.effectiveFrom ||
+          (schedule.effectiveUntil !== null && instant >= schedule.effectiveUntil)) return null;
 
       const baseWindow = resolvePlannedShift(schedule, instant);
       const searchFrom = new Date(instant.getTime() - 48 * 60 * 60_000);
       const searchUntil = new Date(instant.getTime() + 48 * 60 * 60_000);
       const exceptions = await store.findExceptions(assignment.id, searchFrom, searchUntil);
-      const resolved = applyScheduleExceptions(baseWindow, exceptions);
+      const relevantExceptions = exceptions.filter(exception => {
+        if (exception.exceptionType !== "replacement_shift" && exception.exceptionType !== "extra_call") return true;
+        // A previously valid exception can outlive a shortened assignment or
+        // schedule. Never use that stale exception to authorize an extra shift.
+        return exception.startsAt >= assignment.effectiveFrom &&
+          exception.startsAt >= schedule.effectiveFrom &&
+          (assignment.effectiveUntil === null || exception.endsAt <= assignment.effectiveUntil) &&
+          (schedule.effectiveUntil === null || exception.endsAt <= schedule.effectiveUntil) &&
+          exception.startsAt <= instant && instant < exception.endsAt;
+      });
+      const resolved = applyScheduleExceptions(baseWindow, relevantExceptions);
 
       return {
         assignmentId: assignment.id,

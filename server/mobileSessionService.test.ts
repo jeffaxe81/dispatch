@@ -190,10 +190,13 @@ describe("dormant durable Android mobile sessions (no routes enabled)",()=>{
   it("fails closed on malformed handles without touching the repository",async()=>{
     const env=stores();
     const reader=vi.spyOn(env.sessions,"readActive");
-    for(const handle of ["", "short", "A".repeat(44), "A".repeat(42)+"!"]){
+    const revoker=vi.spyOn(env.sessions,"revokeSession");
+    for(const handle of ["", "short", "A".repeat(44), "A".repeat(42)+"!", "B".repeat(43), "A".repeat(43)+"=", "A".repeat(43)+"\n"]){
       await expect(verifyMobileSession(env.sessions,handle,actor,now)).rejects.toThrow();
+      await expect(revokeMobileSession(env.sessions,handle,now)).rejects.toThrow();
     }
     expect(reader).not.toHaveBeenCalled();
+    expect(revoker).not.toHaveBeenCalled();
   });
   it("rejects malformed device identifiers before querying MySQL",async()=>{
     const env=await activeSession();
@@ -227,6 +230,14 @@ describe("dormant durable Android mobile sessions (no routes enabled)",()=>{
         return row?{...row,expiresAtMs:row.expiresAtMs+1}:null;
       },
     };
+    await expect(verifyMobileSession(fake,env.handle,actor,now+200)).rejects.toThrow();
+  });
+  it("rejects a substituted session hash even with an otherwise valid row",async()=>{
+    const env=await activeSession();
+    const old=env.sessions.readActive;
+    const fake:MobileSessionStore={...env.sessions,readActive:async(hash,time)=>{
+      const row=await old(hash,time);return row?{...row,sessionHash:"f".repeat(64)}:null;
+    }};
     await expect(verifyMobileSession(fake,env.handle,actor,now+200)).rejects.toThrow();
   });
   it("revocation is durable: already-issued handles remain denied after client relaunch",async()=>{

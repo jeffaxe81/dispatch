@@ -50,24 +50,24 @@ export async function revokeRegisteredMobileDeviceHash(
   if(!MOBILE_DEVICE_HASH_RE.test(deviceHash))
     throw new Error("Hash de dispositivo móvel inválido.");
   const db=await database();
-  await db.transaction(async tx=>{
-    const device=(await tx.select().from(mobileRegisteredDevices)
-      .where(eq(mobileRegisteredDevices.deviceHash,deviceHash))
-      .limit(1).for("update"))[0];
-    if(!device)throw new Error("Dispositivo móvel não cadastrado.");
-    if(device.revokedAtMs===null) {
-      await tx.update(mobileRegisteredDevices)
-        .set({revokedAtMs:now})
-        .where(and(eq(mobileRegisteredDevices.deviceHash,deviceHash),
-          isNull(mobileRegisteredDevices.revokedAtMs)));
-    }
-    await tx.update(mobileAuthorizationCodes)
-      .set({revokedAtMs:device.revokedAtMs??now})
-      .where(and(eq(mobileAuthorizationCodes.deviceHash,deviceHash),
-        isNull(mobileAuthorizationCodes.revokedAtMs)));
-    await tx.update(mobileSessions)
-      .set({revokedAtMs:device.revokedAtMs??now})
-      .where(and(eq(mobileSessions.deviceHash,deviceHash),
-        isNull(mobileSessions.revokedAtMs)));
-  });
+  await db.transaction(tx=>revokeRegisteredMobileDeviceInTransaction(tx,deviceHash,()=>now));
+}
+type Tx=Parameters<Parameters<NonNullable<Awaited<ReturnType<typeof getDb>>>["transaction"]>[0]>[0];
+/** Authorize only after the same device lock used by rotation; caller's
+ * administrator/session/tenant locks stay held until the whole family is revoked. */
+export async function revokeRegisteredMobileDeviceInTransaction(tx:Tx,deviceHash:string,
+  authorize:(device:typeof mobileRegisteredDevices.$inferSelect)=>number){
+  if(!MOBILE_DEVICE_HASH_RE.test(deviceHash))throw new Error("Hash de dispositivo móvel inválido.");
+  const device=(await tx.select().from(mobileRegisteredDevices)
+    .where(eq(mobileRegisteredDevices.deviceHash,deviceHash)).limit(1).for("update"))[0];
+  if(!device)throw new Error("Dispositivo móvel não cadastrado.");
+  const now=authorize(device);checkNow(now);
+  if(device.revokedAtMs===null){
+    await tx.update(mobileRegisteredDevices).set({revokedAtMs:now})
+      .where(and(eq(mobileRegisteredDevices.deviceHash,deviceHash),isNull(mobileRegisteredDevices.revokedAtMs)));
+  }
+  await tx.update(mobileAuthorizationCodes).set({revokedAtMs:device.revokedAtMs??now})
+    .where(and(eq(mobileAuthorizationCodes.deviceHash,deviceHash),isNull(mobileAuthorizationCodes.revokedAtMs)));
+  await tx.update(mobileSessions).set({revokedAtMs:device.revokedAtMs??now})
+    .where(and(eq(mobileSessions.deviceHash,deviceHash),isNull(mobileSessions.revokedAtMs)));
 }

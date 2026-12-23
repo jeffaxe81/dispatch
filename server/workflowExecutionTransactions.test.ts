@@ -67,7 +67,8 @@ function createExecutionHarness() {
     select: () => ({
       from: (table: unknown) => ({
         where: (condition: unknown) => ({
-          limit: async () => {
+          limit: () => {
+            const read = async () => {
             if (table === workflowTenantScopes) return [{ organizationId }];
             if (table === workflowExecutionTenantScopes) {
               const requestedId = conditionNumber(condition);
@@ -84,6 +85,8 @@ function createExecutionHarness() {
               return matching.slice(0, 1);
             }
             return [];
+            };
+            return Object.assign(read(), { for: read });
           },
         }),
       }),
@@ -123,6 +126,7 @@ function createPublishedVersionExecutionHarness() {
   const steps: Array<Record<string, unknown>> = [];
   const logs: Array<Record<string, unknown>> = [];
   const audits: Array<Record<string, unknown>> = [];
+  const locks: Array<{ table: unknown; mode: string }> = [];
 
   const tx = {
     insert: (table: unknown) => ({
@@ -138,7 +142,8 @@ function createPublishedVersionExecutionHarness() {
     select: () => ({
       from: (table: unknown) => ({
         where: (condition: unknown) => ({
-          limit: async () => {
+          limit: () => {
+            const read = async () => {
             if (table === workflowTenantScopes) return [{ organizationId }];
             if (table === workflowExecutionTenantScopes) {
               const requestedId = conditionNumber(condition);
@@ -155,6 +160,8 @@ function createPublishedVersionExecutionHarness() {
               return executions.filter(execution => execution.id === requestedId).slice(0, 1);
             }
             return [];
+            };
+            return Object.assign(read(), { for: (mode: string) => { locks.push({ table, mode }); return read(); } });
           },
         }),
       }),
@@ -168,7 +175,7 @@ function createPublishedVersionExecutionHarness() {
     }),
   };
 
-  return { db: { transaction: async (callback: (transaction: typeof tx) => unknown) => callback(tx) }, organizationId, executions, executionTenantScopes, steps };
+  return { db: { transaction: async (callback: (transaction: typeof tx) => unknown) => callback(tx) }, organizationId, executions, executionTenantScopes, steps, locks };
 }
 
 let originalNodeEnv: string | undefined;
@@ -212,5 +219,10 @@ describe("transações do executor simulado", () => {
     expect(harness.executions[0]).toMatchObject({ workflowId: 1, workflowVersionId: 101 });
     expect(harness.executionTenantScopes).toEqual([{ executionId: 1, organizationId: harness.organizationId }]);
     expect(harness.steps.map(step => step.nodeId)).toEqual(["trigger-1", "notification-1"]);
+    expect(harness.locks).toEqual(expect.arrayContaining([
+      { table: workflows, mode: "update" },
+      { table: workflowTenantScopes, mode: "share" },
+      { table: workflowExecutions, mode: "update" },
+    ]));
   });
 });

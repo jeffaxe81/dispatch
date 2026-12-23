@@ -2,8 +2,10 @@ import type { Express, Request } from "express";
 import { timingSafeEqual } from "node:crypto";
 import {
   createAssetInventoryEventConsumer,
-  type AssetInventoryEvent,
 } from "./assetInventoryEventConsumer";
+import type { AssetEventState } from "./assetInventoryEventState";
+import { createSqliteAssetEventState } from "./assetInventorySqliteState";
+import { createM15HomologationPool, createMysqlAssetInventoryConsumer } from "./assetInventoryMysqlHomologation";
 
 type Projection = Parameters<Parameters<typeof createAssetInventoryEventConsumer>[0]["upsertProjection"]>[0];
 type AuditEntry = Parameters<Parameters<typeof createAssetInventoryEventConsumer>[0]["audit"]>[0];
@@ -14,6 +16,9 @@ type HomologationOptions = {
   apiKey: string;
   upsertProjection?: (projection: Projection) => Promise<void> | void;
   audit?: (entry: AuditEntry) => Promise<void> | void;
+  state?: AssetEventState;
+  statePath?: string;
+  mysqlUrl?: string;
 };
 
 function safeSecretEquals(expected: string, supplied: string) {
@@ -46,10 +51,18 @@ export function registerAssetInventoryHomologationRoutes(
 ) {
   if (!options.enabled || options.isProduction || !options.apiKey) return false;
 
-  const consumer = createAssetInventoryEventConsumer({
-    upsertProjection: options.upsertProjection ?? (() => undefined),
-    audit: options.audit ?? (() => undefined),
-  });
+  // The application supplies an explicit durable path. Programmatic test fixtures
+  // may inject a state or use the in-memory default. Do not open files if disabled.
+  if (options.mysqlUrl && (options.statePath || options.state || options.upsertProjection || options.audit)) {
+    throw new Error("M15 MySQL mode cannot be combined with SQLite or external sinks");
+  }
+  const consumer = options.mysqlUrl
+    ? createMysqlAssetInventoryConsumer(createM15HomologationPool(options.mysqlUrl))
+    : createAssetInventoryEventConsumer({
+      state: options.state ?? (options.statePath !== undefined ? createSqliteAssetEventState(options.statePath) : undefined),
+      upsertProjection: options.upsertProjection ?? (() => undefined),
+      audit: options.audit ?? (() => undefined),
+    });
 
   app.post("/homologation/events", async (req, res) => {
     if (!safeSecretEquals(options.apiKey, homologationKey(req))) {
@@ -58,7 +71,7 @@ export function registerAssetInventoryHomologationRoutes(
     }
 
     try {
-      const result = await consumer.consume(req.body as AssetInventoryEvent);
+      const result = await consumer.consume(req.body);
       res.status(200).json(result);
     } catch (error) {
       const code = errorCode(error);
@@ -70,13 +83,20 @@ export function registerAssetInventoryHomologationRoutes(
         res.status(400).json({ code });
         return;
       }
-      console.error("Asset inventory homologation adapter failure", {
-        code,
-        correlationId: req.body?.correlationId ?? null,
-      });
+      if (code === "asset_event.conflict") {
+        res.status(409).json({ code });
+        return;
+      }
+      if (code === "asset_event.reconciliation_required") {
+        res.status(503).json({ code });
+        return;
+      }
+      // Never log unvalidated envelope contents or dependency error details.
+      console.error("Asset inventory homologation adapter failure", { code: "asset_event.internal_error" });
       res.status(500).json({ code: "asset_event.internal_error" });
     }
   });
 
   return true;
 }
+

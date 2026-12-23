@@ -104,12 +104,12 @@ export async function verifyRestoredPackage(
   const manifestTime = new Date(options.manifest.createdAt).getTime();
   const rpoMs = options.recoveryReferenceTime.getTime() - manifestTime;
   const rtoMs = now.getTime() - options.startedAt.getTime();
-  if (rpoMs < 0) {
+  if (!Number.isFinite(rpoMs) || rpoMs < 0) {
     failedChecks.add("recovery point timestamp is invalid");
   } else if (rpoMs > RPO_TARGET_MS) {
     failedChecks.add(`RPO exceeds ${RPO_TARGET_MS} ms`);
   }
-  if (rtoMs < 0) {
+  if (!Number.isFinite(rtoMs) || rtoMs < 0) {
     failedChecks.add("recovery duration is invalid");
   } else if (rtoMs > RTO_TARGET_MS) {
     failedChecks.add(`RTO exceeds ${RTO_TARGET_MS} ms`);

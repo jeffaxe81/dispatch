@@ -11,6 +11,10 @@ import type { MobileSessionRow } from "./mobileSessionService";
 
 const {dbRef}=vi.hoisted(()=>({dbRef:{current:null as unknown}}));
 vi.mock("./dbLegacy",()=>({getDb:vi.fn(async()=>dbRef.current)}));
+// Isolate registry/query wiring; physical MySQL smokes exercise the actual RBAC locks.
+vi.mock("./mobileNativeAuthorizationBoundary",()=>({lockNativeSessionAuthorization:async(tx:{lockAuthorization:()=>void;recheckAuthorization:()=>void})=>{
+  tx.lockAuthorization();return ()=>tx.recheckAuthorization();
+}}));
 
 const now=1_800_000_000_000;
 const deviceHash=hashMobileDeviceIdentifier("DEVICE_TEST_UUID_ABC_12345");
@@ -40,6 +44,8 @@ function simulatedDb(options:{
   code?:MobileCodeRecord|null;
   session?:MobileSessionRow|null;
   failUpdate?:boolean;
+  failAuthorization?:boolean;
+  failBoundary?:boolean;
 }={}) {
   let device=options.device===undefined?{...active}:options.device?{...options.device}:null;
   let code=options.code===undefined?{...grant}:options.code?{...options.code}:null;
@@ -55,6 +61,8 @@ function simulatedDb(options:{
     table===mobileAuthorizationCodes?"code":
     table===mobileSessions?"session":"other";
   const tx={
+    lockAuthorization:()=>{calls.push("auth:lock");if(options.failAuthorization)throw new Error("Autorização revogada");},
+    recheckAuthorization:()=>{calls.push("auth:recheck");if(options.failBoundary)throw new Error("Autorização expirada");},
     select:()=>({
       from:(table:unknown)=>({
         where:()=>({
@@ -115,13 +123,13 @@ describe("MySQL mobile device gate (adapter-level query/locking tests)",()=>{
   it("locks registered device before inserting an authorization code",async()=>{
     const db=simulatedDb({code:null});
     await createMySqlMobileCodeStore().put(grant);
-    expect(db.calls).toEqual(["BEGIN","lock:device:update","insert:code","COMMIT"]);
+    expect(db.calls).toEqual(["BEGIN","auth:lock","lock:device:update","auth:recheck","insert:code","COMMIT"]);
     expect(db.code).toMatchObject({codeHash,userId:11,teamId:33});
   });
   it("cannot issue a new code after device revocation",async()=>{
     const db=simulatedDb({device:{...active,revokedAtMs:now-1},code:null});
     await expect(createMySqlMobileCodeStore().put(grant)).rejects.toThrow(/revogado/);
-    expect(db.calls).toEqual(["BEGIN","lock:device:update","ROLLBACK"]);
+    expect(db.calls).toEqual(["BEGIN","auth:lock","lock:device:update","ROLLBACK"]);
     expect(db.code).toBeNull();
   });
   it("cannot issue a code to an unregistered device or a different team",async()=>{
@@ -138,7 +146,7 @@ describe("MySQL mobile device gate (adapter-level query/locking tests)",()=>{
     const db=simulatedDb();
     const consumed=await createMySqlMobileCodeStore().take(codeHash,now);
     expect(consumed?.consumedAtMs).toBe(now);
-    expect(db.calls.slice(0,4)).toEqual(["BEGIN","lock:device:update","lock:code:update","update:code"]);
+    expect(db.calls.slice(0,6)).toEqual(["BEGIN","auth:lock","lock:device:update","lock:code:update","auth:recheck","update:code"]);
   });
   it("refuses code consumption when the owning device has been revoked",async()=>{
     const db=simulatedDb({device:{...active,revokedAtMs:now-2}});
@@ -149,7 +157,7 @@ describe("MySQL mobile device gate (adapter-level query/locking tests)",()=>{
   it("locks registered device before inserting a native session",async()=>{
     const db=simulatedDb({session:null});
     await createMySqlMobileSessionStore().create(session);
-    expect(db.calls).toEqual(["BEGIN","lock:device:update","insert:session","COMMIT"]);
+    expect(db.calls).toEqual(["BEGIN","auth:lock","lock:device:update","auth:recheck","insert:session","COMMIT"]);
   });
   it("prevents a redeemed code from creating a session after revocation",async()=>{
     const db=simulatedDb({device:{...active,revokedAtMs:now-2},session:null});
@@ -161,13 +169,29 @@ describe("MySQL mobile device gate (adapter-level query/locking tests)",()=>{
     const db=simulatedDb();
     const verified=await createMySqlMobileSessionStore().readActive(sessionHash,now);
     expect(verified?.sessionHash).toBe(sessionHash);
-    expect(db.calls).toEqual(["BEGIN","lock:device:update","lock:session:update","COMMIT"]);
+    expect(db.calls).toEqual(["BEGIN","auth:lock","lock:device:update","lock:session:update","auth:recheck","COMMIT"]);
   });
   it("refuses sessions already issued when the device registry is revoked",async()=>{
     const db=simulatedDb({device:{...active,revokedAtMs:now-2}});
     await expect(createMySqlMobileSessionStore().readActive(sessionHash,now))
       .rejects.toThrow(/revogado/);
     expect(db.calls).not.toContain("lock:session:update");
+  });
+  it("fails before device lock or insertion when current actor authorization is denied",async()=>{
+    const db=simulatedDb({code:null,failAuthorization:true});
+    await expect(createMySqlMobileCodeStore().put(grant)).rejects.toThrow(/revogada/);
+    expect(db.calls).toEqual(["BEGIN","auth:lock","ROLLBACK"]);
+    expect(db.code).toBeNull();
+  });
+  it("does not insert or rotate a session when grant expiry is reached after locking",async()=>{
+    const db=simulatedDb({session:null,failBoundary:true});
+    await expect(createMySqlMobileSessionStore().create(session)).rejects.toThrow(/expirada/);
+    expect(db.calls).not.toContain("insert:session");
+    const rotation=simulatedDb({failBoundary:true});
+    await expect(createMySqlMobileSessionStore().rotate(sessionHash,{...session,sessionHash:"c".repeat(64),issuedAtMs:now},now))
+      .rejects.toThrow(/expirada/);
+    expect(rotation.calls).not.toContain("update:session");
+    expect(rotation.session?.revokedAtMs).toBeNull();
   });
   it("permanently revokes enrollment, codes and sessions in one transaction",async()=>{
     const db=simulatedDb();
@@ -203,6 +227,23 @@ describe("MySQL mobile device gate (adapter-level query/locking tests)",()=>{
     expect(db.code?.revokedAtMs).toBe(now);
     await createMySqlMobileSessionStore().revokeDevice(deviceHash,now+1);
     expect(db.device?.revokedAtMs).toBe(now);
+  });
+  it("rejects malformed direct session revocations before any SQL",async()=>{
+    const db=simulatedDb();
+    const store=createMySqlMobileSessionStore();
+    for(const hash of ["", "bad", "B".repeat(64), "b".repeat(65)])
+      await expect(store.revokeSession(hash,now)).rejects.toThrow(/recusada/);
+    for(const time of [0,-1,NaN,Infinity,now+0.5,Number.MAX_SAFE_INTEGER+1])
+      await expect(store.revokeSession(sessionHash,time)).rejects.toThrow(/recusada/);
+    expect(db.calls).toEqual([]);
+    expect(db.session?.revokedAtMs).toBeNull();
+  });
+  it("locks device before session revocation and rolls back failed writes",async()=>{
+    const db=simulatedDb({failUpdate:true});
+    await expect(createMySqlMobileSessionStore().revokeSession(sessionHash,now))
+      .rejects.toThrow("MySQL write failed");
+    expect(db.calls).toEqual(["BEGIN","lock:device:update","lock:session:update","update:session","ROLLBACK"]);
+    expect(db.session?.revokedAtMs).toBeNull();
   });
   it.each(["bad","", "x".repeat(65), "X".repeat(64)])(
     "rejects invalid device hashes before any SQL: %s",async hash=>{

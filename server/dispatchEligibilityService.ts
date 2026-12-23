@@ -52,6 +52,9 @@ export function resolveDispatchMemberEligibility(
 ): DispatchMemberEligibility {
   if (!input.active) return toMemberEligibility(input, false, "USER_INACTIVE");
   if (!input.isTeamMember) return toMemberEligibility(input, false, "NOT_TEAM_MEMBER");
+  if (input.session && (!Number.isSafeInteger(input.session.id) || input.session.id <= 0)) {
+    return toMemberEligibility({...input, session: null}, false, "NO_ACTIVE_WORK_SHIFT");
+  }
 
   if (input.planning?.kind === "day_off") {
     return toMemberEligibility(input, false, "DAY_OFF");
@@ -72,6 +75,9 @@ export function resolveDispatchMemberEligibility(
     }
     if (input.session.status === "ended") {
       return toMemberEligibility(input, false, "SHIFT_ENDED");
+    }
+    if (input.session.status !== "active") {
+      return toMemberEligibility(input, false, "NO_ACTIVE_WORK_SHIFT");
     }
     return toMemberEligibility(input, true);
   }

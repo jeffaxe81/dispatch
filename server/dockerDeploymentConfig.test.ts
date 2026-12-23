@@ -25,10 +25,68 @@ describe("empacotamento Docker para produção", () => {
     expect(dockerfile).not.toContain("node:22-bookworm-slim");
   });
 
+  it("mantém o workspace nos dois estágios de instalação e executa o runtime sem root", () => {
+    expect(dockerfile.match(/COPY package\.json pnpm-lock\.yaml pnpm-workspace\.yaml \.\//g)).toHaveLength(2);
+    const runtime = dockerfile.slice(dockerfile.indexOf(" AS runtime"));
+    expect(runtime).toContain("USER node");
+    expect(runtime).toContain('CMD ["node", "dist/index.js"]');
+    expect(compose.services?.app?.build?.target).toBe("runtime");
+  });
+
   it("expõe um alvo de migração explícito e reproduzível", () => {
     expect(manifest.scripts?.["db:migrate"]).toBe("drizzle-kit migrate");
     expect(dockerfile).toContain("AS migration");
     expect(dockerfile).toContain('CMD ["pnpm", "db:migrate"]');
+  });
+
+  it("mantém migração sem root e cache Corepack acessível ao executor", () => {
+    const migration = dockerfile.split("FROM dependencies AS migration")[1].split("\nFROM ")[0];
+    expect(dockerfile).toContain("ENV COREPACK_HOME=/opt/corepack");
+    expect(migration).toContain("chown -R node:node /opt/corepack");
+    expect(migration).toContain("USER node");
+    expect(migration).toContain('CMD ["pnpm", "db:migrate"]');
+  });
+
+  it("separa o build da CLI de recuperação e remove gerenciadores do runtime", () => {
+    const recovery = dockerfile.split("FROM dependencies AS recovery-build")[1].split("\nFROM ")[0];
+    expect(recovery).toContain("pnpm exec esbuild server/recovery/cli.ts");
+    expect(recovery).toContain("--outfile=/app/recovery-dist/cli.mjs");
+    const runtime = dockerfile.split("FROM node:24-bookworm-slim AS runtime")[1];
+    expect(runtime).toContain("RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack");
+    expect(runtime).toContain('CMD ["node", "dist/index.js"]');
+  });
+
+  it("mantém o executor de recuperação isolado e sob demanda", () => {
+    const recovery = compose.services?.recovery;
+    expect(recovery.profiles).toEqual(["recovery"]);
+    expect(recovery.build.target).toBe("recovery");
+    expect(recovery.command).toEqual(["--help"]);
+    expect(recovery.restart).toBe("no");
+    expect(recovery.read_only).toBe(true);
+    expect(recovery.cap_drop).toEqual(["ALL"]);
+    expect(recovery.security_opt).toContain("no-new-privileges:true");
+    expect(recovery.ports).toBeUndefined();
+    expect(recovery.depends_on).toBeUndefined();
+    expect(recovery.env_file).toEqual([{ path: "${RECOVERY_ENV_FILE:-.env.recovery}", required: false }]);
+    expect(recovery.tmpfs).toEqual([
+      "/tmp:rw,noexec,nosuid,nodev,size=128m",
+      "/var/lib/mysql:rw,noexec,nosuid,nodev,size=16m",
+    ]);
+    const stage = dockerfile.split("FROM ${RECOVERY_MYSQL_BASE} AS recovery")[1].split("\nFROM ")[0];
+    expect(stage).toContain("USER 1000:1000");
+    expect(stage).toContain("rpm -e --test mysql-shell");
+    expect(stage).toContain('ENTRYPOINT ["/usr/local/bin/node", "/work/cli.mjs"]');
+    expect(stage).toContain('CMD ["--help"]');
+  });
+
+  it("homologa a imagem de recuperação somente na integração e sem rede durante a execução", () => {
+    const job = YAML.parse(qualityWorkflow).jobs["integration-recovery-image"];
+    expect(job.if).toBe("github.ref == 'refs/heads/integration/master-30-frentes'");
+    const command = job.steps[1].run;
+    expect(command).toContain("docker build --target recovery");
+    expect(command).toContain("--network none --read-only --cap-drop ALL");
+    expect(command).toContain("mysqldump --version");
+    expect(command).toContain("invalid-command");
   });
 
   it("mantém os nomes explícitos de constraints dentro do limite de 64 caracteres do MySQL", () => {

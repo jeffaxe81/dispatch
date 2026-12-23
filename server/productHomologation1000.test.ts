@@ -78,12 +78,20 @@ describe("Module C: 100 tenant/team authorization scope cases",()=>{
     };
     const team={id:7,organizationId:2,organizationalUnitId:9};
     const allowedOrg=activeOrg===undefined||activeOrg===null||activeOrg===2;
-    // A malformed global grant (non-null org/unit/team) is always denied,
-    // even if its team happens to match the requested target. Non-global
-    // legacy scope semantics remain the same in this compatibility matrix.
-    const allowed=(scope!=="global"&&match.team===7)||
-      scope==="organizacao"&&match.org===2||
-      ["unidade","departamento","grupo"].includes(scope)&&match.org===2&&match.unit===9;
+    // Explicit fixture truth table: matchModes order is same tenant/unit/team,
+    // foreign tenant, foreign unit with same team, other team, foreign tenant.
+    // Every supplied scope identifier constrains the grant, including optional
+    // unit/team identifiers on organization, unit and group roles.
+    // Neither an equal team nor a broader role can override a mismatch.
+    // Malformed global grants are denied.
+    const expectedMatches: Record<(typeof scopes)[number], readonly boolean[]> = {
+      global: [false, false, false, false, false],
+      organizacao: [true, false, false, false, false],
+      unidade: [true, false, false, false, false],
+      equipe: [true, false, false, false, false],
+      grupo: [true, false, false, false, false],
+    };
+    const allowed = expectedMatches[scope][matchModes.indexOf(match)];
     expect(evaluateTeamScope([assigned],team,activeOrg)).toBe(allowedOrg&&allowed);
   });
 });

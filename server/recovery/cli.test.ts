@@ -1,8 +1,8 @@
-import { mkdtemp, mkdir, rm, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runCli, type RecoveryCliOperations } from "./cli";
+import { runCli, writeOperationReport, type RecoveryCliOperations } from "./cli";
 
 describe("recovery CLI", () => {
   let root: string;
@@ -135,5 +135,34 @@ describe("recovery CLI", () => {
     expect(result.stderr).not.toMatch(
       /database-secret|target-storage-secret|token=secret|mysql:\/\//
     );
+  });
+  it("writes complete JSON and removes temporary directories", async () => {
+    await writeOperationReport(root, "verify", { status: "approved" });
+    const reports = join(root, "reports");
+    expect(JSON.parse(await readFile(join(reports, "verify-report.json"), "utf8"))).toEqual({ status: "approved" });
+    expect(await readdir(reports)).toEqual(["verify-report.json"]);
+  });
+  it("isolates concurrent report writes", async () => {
+    await Promise.all(Array.from({length: 12}, (_, id) => writeOperationReport(root, "restore", { id })));
+    const reports = join(root, "reports");
+    const result = JSON.parse(await readFile(join(reports, "restore-report.json"), "utf8"));
+    expect(Number.isInteger(result.id)).toBe(true);
+    expect(result.id).toBeGreaterThanOrEqual(0);
+    expect(result.id).toBeLessThan(12);
+    expect(await readdir(reports)).toEqual(["restore-report.json"]);
+  });
+  it("rejects symlinked report directories without touching their contents", async () => {
+    const target = join(root, "external");
+    await mkdir(target);
+    await writeFile(join(target, "verify-report.json"), "sentinel");
+    await symlink(target, join(root, "reports"), "dir");
+    await expect(writeOperationReport(root, "verify", {})).rejects.toThrow();
+    expect(await readFile(join(target, "verify-report.json"), "utf8")).toBe("sentinel");
+  });
+  it("cleans temporary files when report publication fails", async () => {
+    const reports = join(root, "reports");
+    await mkdir(join(reports, "restore-report.json"), { recursive: true });
+    await expect(writeOperationReport(root, "restore", {})).rejects.toThrow();
+    expect(await readdir(reports)).toEqual(["restore-report.json"]);
   });
 });

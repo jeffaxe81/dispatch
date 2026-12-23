@@ -24,7 +24,9 @@ describe("D-012E workflow tenant facade", () => {
     ]) {
       expect(source).toContain(operation);
     }
-    expect(source.match(/assertWorkflowTenant\(/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+    expect(source).toContain("assertWorkflowTenant(db as any, workflowId, organizationId)");
+    expect(source).toContain("updateSimulatedWorkflow(input, authorization)");
+    expect(source).toContain("deleteSimulatedWorkflow(input, authorization)");
     expect(source).toContain("createSimulatedWorkflowWithTenant");
     expect(source).not.toContain("createWorkflowTenantScope");
     expect(source).toContain("createSimulatedWorkflowForTenant");

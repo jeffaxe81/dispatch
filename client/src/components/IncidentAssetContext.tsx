@@ -1,8 +1,8 @@
 import AssetContextPanel, { type AssetContextSummary } from "@/components/AssetContextPanel";
-import LeafletOperationalMap from "@/components/LeafletOperationalMap";
+import LeafletOperationalMap from "@/components/LazyLeafletOperationalMap";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { trpc } from "@/lib/trpc";
-import { useState } from "react";
+import React, { useState } from "react";
 
 export interface IncidentAssetContextProps {
   incident: {
@@ -14,7 +14,12 @@ export interface IncidentAssetContextProps {
   };
 }
 
-export default function IncidentAssetContext({ incident }: IncidentAssetContextProps) {
+export default function IncidentAssetContext(props: IncidentAssetContextProps) {
+  // The contextual map and mutation observers belong to this occurrence too.
+  return <IncidentAssetContextForOccurrence key={props.incident.code} {...props} />;
+}
+
+function IncidentAssetContextForOccurrence({ incident }: IncidentAssetContextProps) {
   const config = trpc.assetInventory.config.useQuery(undefined, { retry: false });
   const search = trpc.assetInventory.search.useMutation();
   const detail = trpc.assetInventory.detail.useMutation();

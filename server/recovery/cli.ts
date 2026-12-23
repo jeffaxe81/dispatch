@@ -1,4 +1,4 @@
-import { lstat, mkdir, realpath, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runBackup } from "./backup";
@@ -109,17 +109,26 @@ async function validatePackageRoot(packageRoot: string): Promise<void> {
   }
 }
 
-async function writeOperationReport(
+export async function writeOperationReport(
   packageRoot: string,
   name: "restore" | "verify",
   report: unknown
 ): Promise<void> {
   const reportsRoot = join(packageRoot, "reports");
   const reportPath = join(reportsRoot, `${name}-report.json`);
-  const partialPath = `${reportPath}.partial`;
   await mkdir(reportsRoot, { recursive: true, mode: 0o700 });
-  await writeFile(partialPath, JSON.stringify(report), { mode: 0o600 });
-  await rename(partialPath, reportPath);
+  const stat = await lstat(reportsRoot);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (await realpath(reportsRoot)) !== reportsRoot) {
+    throw new Error("invalid recovery reports directory");
+  }
+  const temporaryRoot = await mkdtemp(join(reportsRoot, ".report-"));
+  try {
+    const partialPath = join(temporaryRoot, "report.json");
+    await writeFile(partialPath, JSON.stringify(report), { mode: 0o600, flag: "wx" });
+    await rename(partialPath, reportPath);
+  } finally {
+    await rm(temporaryRoot, { recursive: true, force: true });
+  }
 }
 
 function createDefaultOperations(): RecoveryCliOperations {

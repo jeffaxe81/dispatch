@@ -18,7 +18,10 @@ export const incidentListInputSchema = z.object({
   teamId: z.number().int().positive().optional(),
   openedFrom: z.coerce.date().optional(),
   openedBefore: z.coerce.date().optional(),
+  snapshot: z.literal(true).optional(),
+  cursor: z.string().max(100).optional(),
 }).refine(
   input => !input.openedFrom || !input.openedBefore || input.openedFrom < input.openedBefore,
   { path: ["openedBefore"], message: "O fim do período deve ser posterior ao início." },
-);
+).refine(input => (input.cursor === undefined || input.snapshot === true) && (!input.snapshot || input.page === 1),
+  { path: ["cursor"], message: "Cursor requer snapshot e página inicial." });
