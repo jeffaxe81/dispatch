@@ -37,7 +37,7 @@ jobs:
       LOCAL_AUTH_BOOTSTRAP_USERNAME: r004_ci_not_used
       LOCAL_AUTH_BOOTSTRAP_PASSWORD: r004-ci-disposable-bootstrap-only
       EXPECTED_CENTRAL_SHA: 9ba908150d83794335fbf3f1cf33c27daad74b59
-      EXPECTED_MOBILE_SHA: baaab293ff2e2113e0087667755ba408473bf910
+      EXPECTED_MOBILE_SHA: d8685c742f3d9af335985683321bca32450e939d
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
