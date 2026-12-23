@@ -134,13 +134,20 @@ function check(group:Group,x:number,i:number):boolean {
       assignment.organizationalUnitId=null;
       assignment.teamId=null;
     }
+    // Organization grants may be broad or narrowed to a unit/team.
+    if(assignment.defaultScope==="organizacao" && (x&128)===0) assignment.teamId=null;
+    if(assignment.defaultScope!=="global" && (x&256)===0) assignment.organizationalUnitId=null;
     team.organizationId=(x&16)===0?2:3;
+    team.organizationalUnitId=(x&512)===0?10:9;
     const activeOrg=(x&32)===0?2:null;
     const permittedOrg=activeOrg===null||activeOrg===team.organizationId;
+    // Independent oracle: matching a team ID never grants cross-tenant
+    // access, and optional narrower identifiers constrain org grants.
     const permitted=assignment.defaultScope==="global"
-      ? isCanonicalGlobalScope(assignment)
-      : assignment.teamId===team.id||
-        assignment.defaultScope==="organizacao"&&assignment.organizationId===team.organizationId;
+      ? assignment.organizationId===null && assignment.organizationalUnitId===null && assignment.teamId===null
+      : assignment.organizationId===team.organizationId &&
+        (assignment.organizationalUnitId===null || assignment.organizationalUnitId===team.organizationalUnitId) &&
+        (assignment.teamId===null || assignment.teamId===team.id);
     return evaluateTeamScope([assignment],team,activeOrg)===(permittedOrg&&permitted);
   }
   case "gis_coordinates": {
