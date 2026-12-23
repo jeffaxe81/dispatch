@@ -3423,3 +3423,146 @@ describe("R004 Inventory boundary with real MySQL", () => {
     console.log("AXD_INVENTORY_LOCAL_BOUNDARY_PASS");
   }, 30_000);
 });
+
+
+describe("R004 exact Mobile PWA GPS sequence over HTTPS", () => {
+  it.skipIf(process.env.AXE_GPS_PWA_HTTPS_TEST !== "1")("F06 authenticates the compiled Mobile, persists sequence across reload and deduplicates HTTPS replay", async () => {
+    // Explicit isolated opt-in: this is a real browser with synthetic position,
+    // a loopback TLS probe and disposable MySQL, not Android or production.
+    const browserModule=process.env.AXE_FIELD_BROWSER;
+    const chrome=process.env.AXE_FIELD_CHROME;
+    const tlsDirectory=process.env.AXE_V8_TLS_DIR;
+    const spki=process.env.AXE_GPS_TLS_SPKI;
+    if(!browserModule||!chrome||!tlsDirectory||!process.env.AXE_V8_BROWSER_DIST||
+       !spki||!(/^[A-Za-z0-9+/]{43}=$/).test(spki))throw Error("F06 HTTPS test prerequisites missing");
+    const suffix=randomUUID().replaceAll("-","").slice(0,20);
+    const username="f06-gps-"+suffix;
+    const password="F06-disposable-"+randomBytes(18).toString("hex");
+    const passwordHash=await hashLocalPassword(password);
+    const [org]=await db.insert(organizations).values({code:"f06-gps-"+suffix,name:"Synthetic GPS organization"}).$returningId();
+    const [team]=await db.insert(teams).values({code:"f06-gps-"+suffix,name:"Synthetic GPS team",agency:"Test only",organizationId:org.id}).$returningId();
+    const [agent]=await db.insert(users).values({openId:username,username,passwordHash,operationalRole:"agente",teamId:team.id}).$returningId();
+    const [role]=await db.insert(accessRoles).values({code:"f06-gps-"+suffix,name:"Synthetic GPS agent",defaultScope:"equipe"}).$returningId();
+    for(const code of ["occurrences.view","occurrences.transition"]){
+      const [existing]=await db.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,code)).limit(1);
+      const permission=existing??(await db.insert(accessPermissions).values({code,resource:"occurrences",action:code.split(".")[1]}).$returningId())[0];
+      await db.insert(rolePermissions).values({roleId:role.id,permissionId:permission.id});
+    }
+    await assignUserRole({userId:agent.id,roleId:role.id,organizationId:org.id,teamId:team.id,actorUserId:agent.id});
+    const session=identity(agent.id);
+    await registerLocalAuthSession(session,passwordHash);
+    const incident=await createIncidentForTenant(org.id,{actorUserId:agent.id,session,category:"Synthetic F06 GPS",
+      priority:"media",origin:"central",description:"Synthetic F06 GPS",address:"Synthetic address",latitude:0,longitude:0});
+    await assignTeamToIncident({incidentId:incident.id,teamId:team.id,actorUserId:agent.id,session});
+    const {chromium}=await import(browserModule);
+    const node=await startProbe();
+    let browser:any;
+    let stage="browser startup";
+    const statuses:number[]=[];
+    try{
+      const origin="https://127.0.0.1:"+node.port;
+      // Only the disposable certificate's public-key hash is trusted by
+      // this Chrome process; no global certificate-error bypass.
+      browser=await chromium.launch({headless:true,executablePath:chrome,args:["--ignore-certificate-errors-spki-list="+spki]});
+      const context=await browser.newContext({serviceWorkers:"block",viewport:{width:412,height:915},
+        geolocation:{latitude:0,longitude:0,accuracy:10}});
+      await context.grantPermissions(["geolocation"],{origin});
+      await context.route("**/*",(route:any)=>route.request().url().startsWith(origin+"/")?route.continue():route.abort());
+      const page=await context.newPage();
+      page.setDefaultTimeout(12000);
+      page.on("response",(response:any)=>{if(response.url().startsWith(origin+"/api/trpc/"))statuses.push(response.status());});
+      const button=(name:string)=>page.getByRole("button",{name,exact:true});
+      stage="login";
+      await page.goto(origin+"/");
+      expect(await page.evaluate(()=>location.protocol==="https:"&&window.isSecureContext)).toBe(true);
+      await page.locator('input[autocomplete="username"]').fill(username);
+      await page.locator('input[autocomplete="current-password"]').fill(password);
+      await button("Entrar").click();
+      const organization=page.locator("#organization");
+      await organization.waitFor();
+      if(await organization.inputValue()!==String(org.id))await organization.selectOption(String(org.id));
+      const cookie=(await context.cookies(origin)).find((entry:any)=>entry.name===COOKIE_NAME);
+      expect(Boolean(cookie?.httpOnly&&cookie?.secure&&cookie?.sameSite==="Lax")).toBe(true);
+      stage="accept and start";
+      await page.locator("button.incident-card").filter({hasText:incident.code}).click();
+      await button("Aceitar despacho").click();
+      await page.locator("textarea.note-input, .note-label textarea").fill("Synthetic GPS start");
+      await button("Iniciar/Retomar").click();
+      await button("Pausar").waitFor();
+      const gpsToggle=page.getByRole("checkbox",{name:"Compartilhar localização enquanto o aplicativo estiver ativo",exact:true});
+      const captureUrl=origin+"/api/trpc/teams.recordLocation";
+      type Capture={teamId:number;deviceId:string;sequence:number;captureId:string;capturedAt:Date;latitude:number;longitude:number;accuracyMeters:number};
+      const capture=async(latitude:number)=>{
+        // Update the synthetic provider while the real hook registers its
+        // watcher; this avoids relying on a cached pre-consent fix.
+        const timer=setInterval(()=>{void context.setGeolocation({latitude,longitude:0,accuracy:10}).catch(()=>{});},250);
+        try{
+          const [response]=await Promise.all([
+            page.waitForResponse((r:any)=>r.url().split("?")[0]===captureUrl&&r.request().method()==="POST"),
+            gpsToggle.check(),
+          ]);
+          expect(response.status()).toBe(200);
+          const body=response.request().postData();
+          expect(typeof body).toBe("string");
+          const input=superjson.deserialize<Capture>(JSON.parse(body!));
+          expect(input.teamId).toBe(team.id);
+          expect(input.captureId).toMatch(/^[0-9a-f-]{36}$/);
+          expect(input.deviceId).toMatch(/^[A-Za-z0-9_-]{16,128}$/);
+          expect(Number.isSafeInteger(input.sequence)&&input.sequence>0).toBe(true);
+          expect(input.capturedAt).toBeInstanceOf(Date);
+          const result=superjson.deserialize<{success:boolean;captureId:string}>((await response.json()).result.data);
+          expect(result).toMatchObject({success:true,captureId:input.captureId});
+          await gpsToggle.uncheck();
+          return {input,body};
+        }finally{clearInterval(timer);}
+      };
+      stage="first GPS";
+      const first=await capture(0.123);
+      stage="GPS after reload";
+      await page.reload();
+      await gpsToggle.waitFor();
+      const second=await capture(0.456);
+      expect(second.input.deviceId).toBe(first.input.deviceId);
+      expect(second.input.sequence).toBeGreaterThan(first.input.sequence);
+      expect(second.input.captureId).not.toBe(first.input.captureId);
+      expect((await context.cookies(origin)).find((entry:any)=>entry.name===COOKIE_NAME)?.value===cookie.value).toBe(true);
+      const read=async()=>({
+        locations:await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id)).orderBy(teamLocations.id),
+        receipts:await db.select().from(teamLocationSequenceReceipts).where(eq(teamLocationSequenceReceipts.teamId,team.id)).orderBy(teamLocationSequenceReceipts.sequence),
+        audits:await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"))).orderBy(auditLogs.id),
+        team:(await db.select({lastLocationAt:teams.lastLocationAt,lastLatitude:teams.lastLatitude}).from(teams).where(eq(teams.id,team.id)))[0],
+      });
+      const committed=await read();
+      expect(committed.locations).toHaveLength(2);
+      expect(committed.receipts).toHaveLength(2);
+      expect(committed.audits).toHaveLength(2);
+      for(const [i,fix] of [first.input,second.input].entries()){
+        const hash=gpsCapturePayloadHash(fix);
+        expect(committed.locations[i]).toMatchObject({captureId:fix.captureId,capturedAt:fix.capturedAt,capturePayloadHash:hash,captureScopeOrgId:org.id});
+        expect(committed.receipts[i]).toMatchObject({sequence:fix.sequence,captureId:fix.captureId,payloadHash:hash,organizationId:org.id,teamId:team.id});
+      }
+      expect(committed.receipts[0].sessionHash).toBe(committed.receipts[1].sessionHash);
+      expect(committed.receipts[0].deviceHash).toBe(committed.receipts[1].deviceHash);
+      expect(committed.receipts[0].deviceHash).not.toBe(first.input.deviceId);
+      expect(committed.team.lastLocationAt).toEqual(second.input.capturedAt);
+      expect(Number(committed.team.lastLatitude)).toBe(second.input.latitude);
+      stage="exact HTTPS replay";
+      // Deliberate test-only replay of the observed request from the same
+      // authenticated browser origin; this is not an automatic UI retry.
+      const replay=await page.evaluate(async({body,tenant}:{body:string;tenant:string})=>{
+        const response=await fetch("/api/trpc/teams.recordLocation",{method:"POST",credentials:"same-origin",
+          headers:{"content-type":"application/json","x-organization-id":tenant},body});
+        return {status:response.status,body:await response.json()};
+      },{body:second.body!,tenant:String(org.id)});
+      expect(replay.status).toBe(200);
+      expect(superjson.deserialize(replay.body.result.data)).toMatchObject({success:true,captureId:second.input.captureId});
+      expect(await read()).toEqual(committed);
+      console.log("AXD_PWA_GPS_HTTPS_SEQUENCE_PASS");
+    }catch{
+      // Avoid logging request bodies, cookies, coordinates or credentials.
+      throw Error("AXD_PWA_GPS_HTTPS_FAILED stage="+stage+" HTTP="+statuses.slice(-12).join(","));
+    }finally{
+      try{await browser?.close();}finally{await stopProbe(node.child);}
+    }
+  },90_000);
+});
