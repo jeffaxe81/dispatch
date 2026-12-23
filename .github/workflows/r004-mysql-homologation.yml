@@ -143,6 +143,7 @@ jobs:
             grep -Fxq 'AXD_CLOSURE_FORM_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_FIELD_UI_CYCLE_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_GPS_SEQUENCE_PERSISTENT_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+            grep -Fxq 'AXD_GPS_SEQUENCE_ROLLBACK_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_LOST_ACK_NO_REPLAY_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             # Bind the real browser/MySQL proof to the exact checked-out pair.
             test "$(git rev-parse HEAD)" = "$GITHUB_SHA"

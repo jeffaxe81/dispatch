@@ -29,6 +29,7 @@ import { readOperationalScopeInventory } from "./operations/operationalScopeInve
 import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant, listTeamsForTenant, listVehiclesForTenant } from "./tenantOperational";
 import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, consumeAlrtDistributedRateLimit, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
+import { gpsCapturePayloadHash } from "./teamLocationCapture";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
 // explicitly opted-in, empty, loopback-only MySQL 8.4 schema.
@@ -1074,8 +1075,69 @@ async function pwaCase() {
     const writeSequence=(node:Probe,input:typeof sequenced|typeof gps)=>centralRequest(node,"teams.recordLocation",{...authorized,mutation:true,input});
     const results=await Promise.all(Array.from({length:8},(_,i)=>writeSequence(i%2===0?a:b!,sequenced)));
     expect(results.map(result=>result.status)).toEqual(Array(8).fill(200));
-    const next={...sequenced,captureId:randomUUID(),sequence:5,capturedAt:new Date(gpsNow+322)};
-    expect((await writeSequence(b,next)).status).toBe(200);
+    const next={...sequenced,captureId:randomUUID(),sequence:5,latitude:-27.44,longitude:-48.44,
+      capturedAt:new Date(gpsNow+322)};
+
+    // #266: fail the final audit INSERT in the actual HTTP transaction,
+    // after history, durable receipt and map position have been written.
+    // The dedicated, empty loopback MySQL 8.4 schema is enforced in beforeAll.
+    const readGpsState=async()=>{
+      const [position]=await db.select({
+        lastLatitude:teams.lastLatitude,lastLongitude:teams.lastLongitude,lastLocationAt:teams.lastLocationAt,
+      }).from(teams).where(eq(teams.id,team.id));
+      const history=await db.select().from(teamLocations)
+        .where(eq(teamLocations.teamId,team.id)).orderBy(teamLocations.id);
+      const receipts=await db.select().from(teamLocationSequenceReceipts)
+        .where(eq(teamLocationSequenceReceipts.teamId,team.id)).orderBy(teamLocationSequenceReceipts.sequence);
+      const audits=await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
+        eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"))).orderBy(auditLogs.id);
+      return {position,history,receipts,audits};
+    };
+    const beforeRollback=await readGpsState();
+    expect(beforeRollback.history).toHaveLength(5);
+    expect(beforeRollback.receipts.map(row=>row.sequence)).toEqual([3]);
+    expect(beforeRollback.audits).toHaveLength(5);
+    expect(beforeRollback.position.lastLocationAt).toEqual(sequenced.capturedAt);
+    expect(Number(beforeRollback.position.lastLatitude)).toBe(sequenced.latitude);
+    expect(Number(beforeRollback.position.lastLongitude)).toBe(sequenced.longitude);
+    expect(Number.isSafeInteger(team.id)&&team.id>0).toBe(true);
+    // Scope the temporary CHECK to this fixture and its exact ISO timestamp,
+    // leaving prior audit rows and every other team unaffected.
+    await connection!.query(
+      `ALTER TABLE audit_logs ADD CONSTRAINT r004_gps_sequence_rollback CHECK (resource_type <> 'team' OR action <> 'location_received' OR resource_id <> ${team.id} OR JSON_UNQUOTE(JSON_EXTRACT(after_data, '$.capturedAt')) <> '${next.capturedAt.toISOString()}')`
+    );
+    try {
+      expect((await writeSequence(a,next)).status).toBe(500);
+      // Read from the independent fixture connection, not the failing pool.
+      expect(await readGpsState()).toEqual(beforeRollback);
+    } finally {
+      await connection!.query("ALTER TABLE audit_logs DROP CHECK r004_gps_sequence_rollback");
+    }
+    // Retry the exact same UUID, sequence, payload and millisecond timestamp
+    // on another Central process. Then verify idempotent ACK on the first.
+    const retry=await writeSequence(b,next);
+    expect(retry.status).toBe(200);
+    expect(retry.data).toMatchObject({success:true,captureId:next.captureId});
+    const committed=await readGpsState();
+    const hash=gpsCapturePayloadHash(next);
+    expect(committed.history).toHaveLength(6);
+    expect(committed.history.filter(row=>row.captureId===next.captureId)).toEqual([
+      expect.objectContaining({capturePayloadHash:hash,capturedAt:next.capturedAt,captureScopeOrgId:orgA.id}),
+    ]);
+    expect(committed.receipts.map(row=>row.sequence)).toEqual([3,5]);
+    expect(committed.receipts[1]).toMatchObject({captureId:next.captureId,payloadHash:hash,
+      sessionHash:beforeRollback.receipts[0].sessionHash,organizationId:orgA.id,teamId:team.id,
+      deviceHash:beforeRollback.receipts[0].deviceHash});
+    expect(committed.position.lastLocationAt).toEqual(next.capturedAt);
+    expect(Number(committed.position.lastLatitude)).toBe(next.latitude);
+    expect(Number(committed.position.lastLongitude)).toBe(next.longitude);
+    expect(committed.audits).toHaveLength(6);
+    expect(committed.audits[5].afterData).toEqual({locationStored:true,capturedAt:next.capturedAt.toISOString()});
+    const replay=await writeSequence(a,next);
+    expect(replay.status).toBe(200);
+    expect(replay.data).toMatchObject({success:true,captureId:next.captureId});
+    expect(await readGpsState()).toEqual(committed);
+    console.log("AXD_GPS_SEQUENCE_ROLLBACK_PASS");
     expect((await writeSequence(a,sequenced)).status).toBe(200);
     expect((await writeSequence(a,{...sequenced,latitude:-27.42})).status).toBe(409);
     expect((await writeSequence(b,{...next,captureId:randomUUID(),sequence:4})).status).toBe(409);
