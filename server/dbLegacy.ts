@@ -76,7 +76,7 @@ import type {LockedMutationPermissionScope} from "./accessControl";
 import { TRPCError } from "@trpc/server";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { GPS_CAPTURE_ID_RE, gpsCapturePayloadHash } from "./teamLocationCapture";
-import { decideLocationSequence, parseLocationSequence } from "./teamLocationSequence";
+import { decideLocationSequence, parseLocationSequence, GPS_MAX_WRITES_PER_WINDOW, GPS_WRITE_WINDOW_SECONDS } from "./teamLocationSequence";
 import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import { executeOwnWorkShiftAction, type WorkShiftStore } from "./workShiftService";
 import { publishWorkShiftOperationalEvent, type WorkShiftOperationalEvent } from "./workShiftAnomalyService";
@@ -1135,6 +1135,19 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
       }
     }
     // Even a duplicate lookup can wait behind a database lock.
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    assertRecentTeamLocation(input.capturedAt);
+    // Bound new durable writes (legacy and sequenced), after exact replay
+    // resolution, using server receipt time rather than client-controlled GPS
+    // timestamps. The actor row lock above serializes every session/node for
+    // this actor. A current locking read sees prior committed writes under RR.
+    const recentWrites=await tx.select({id:teamLocations.id}).from(teamLocations)
+      .where(and(eq(teamLocations.userId,input.userId),
+        gte(teamLocations.receivedAt,sql`TIMESTAMPADD(SECOND, ${-GPS_WRITE_WINDOW_SECONDS}, CURRENT_TIMESTAMP(3))`)))
+      .limit(GPS_MAX_WRITES_PER_WINDOW).for("update");
+    if(recentWrites.length>=GPS_MAX_WRITES_PER_WINDOW)
+      throw new TRPCError({code:"TOO_MANY_REQUESTS",message:"Limite de gravações GPS atingido. Aguarde e tente novamente."});
+    // Recheck freshness/authorization after the locking quota read.
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     assertRecentTeamLocation(input.capturedAt);
     await tx.insert(teamLocations).values(fix);

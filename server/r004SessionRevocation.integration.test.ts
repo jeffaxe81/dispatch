@@ -30,6 +30,7 @@ import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant, l
 import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, consumeAlrtDistributedRateLimit, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 import { gpsCapturePayloadHash } from "./teamLocationCapture";
+import { GPS_MAX_WRITES_PER_WINDOW, GPS_WRITE_WINDOW_SECONDS } from "./teamLocationSequence";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
 // explicitly opted-in, empty, loopback-only MySQL 8.4 schema.
@@ -1157,6 +1158,38 @@ async function pwaCase() {
       eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received")))).toHaveLength(6);
     console.log("AXD_GPS_SEQUENCE_PERSISTENT_PASS");
 
+    // Seed only storage quota consumption in the isolated schema, on another
+    // team for the same actor. The real HTTP paths must enforce the shared
+    // quota across two processes without breaking authorized idempotent ACKs.
+    const quotaBefore=await readGpsState();
+    const quotaSeed=Array.from({length:GPS_MAX_WRITES_PER_WINDOW},()=>({
+      teamId:otherGpsTeam.id,userId:agent.id,latitude:"-27.0000000",longitude:"-48.0000000",
+      capturedAt:new Date(gpsNow+123),
+    }));
+    await db.insert(teamLocations).values(quotaSeed);
+    const limited={...next,captureId:randomUUID(),sequence:6,capturedAt:new Date(gpsNow+323)};
+    try {
+      const denied=await Promise.all([writeSequence(a,limited),writeSequence(b,limited)]);
+      expect(denied.map(x=>x.status)).toEqual([429,429]);
+      expect((await writeSequence(b,next)).status).toBe(200);
+      expect(await readGpsState()).toEqual(quotaBefore);
+      // Shift only the synthetic seed out of the rolling window. An actual
+      // HTTP retry can now write once; replay on the other instance is free.
+      await db.update(teamLocations).set({
+        receivedAt:new Date(Date.now()-(GPS_WRITE_WINDOW_SECONDS+10)*1000),
+      }).where(and(eq(teamLocations.teamId,otherGpsTeam.id),eq(teamLocations.userId,agent.id)));
+      expect((await writeSequence(a,limited)).status).toBe(200);
+      expect((await writeSequence(b,limited)).status).toBe(200);
+      const quotaAfter=await readGpsState();
+      expect(quotaAfter.history).toHaveLength(7);
+      expect(quotaAfter.audits).toHaveLength(7);
+      expect(quotaAfter.receipts.map(row=>row.sequence)).toEqual([3,5,6]);
+      expect(quotaAfter.position.lastLocationAt).toEqual(limited.capturedAt);
+    } finally {
+      await db.delete(teamLocations).where(and(eq(teamLocations.teamId,otherGpsTeam.id),eq(teamLocations.userId,agent.id)));
+    }
+    console.log("AXD_GPS_ACTOR_WRITE_QUOTA_PASS");
+
     // Grant users.view to a distinct synthetic administrator; never grant it
     // to the PWA agent. Test both listing endpoints with real MySQL data.
     const adminName = "r004-admin-" + suffix;
@@ -1461,10 +1494,10 @@ async function pwaCase() {
     ))).toHaveLength(3);
     const locations = await db.select({ id: teamLocations.id }).from(teamLocations)
       .where(eq(teamLocations.teamId, team.id));
-    expect(locations).toHaveLength(6);
+    expect(locations).toHaveLength(7);
     expect(await db.select().from(auditLogs).where(and(
       eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"),
-    ))).toHaveLength(6);
+    ))).toHaveLength(7);
 
     const again = await centralRequest(a, "auth.login", { mutation: true, input: { username, password } });
     expect(again.status).toBe(200);

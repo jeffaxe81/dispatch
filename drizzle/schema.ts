@@ -194,7 +194,8 @@ export const teamLocations = mysqlTable(
   },
   table => [index("locations_team_captured_idx").on(table.teamId, table.capturedAt), index("locations_user_captured_idx").on(table.userId, table.capturedAt),
     uniqueIndex("locations_scope_capture_uidx").on(table.captureScopeOrgId,table.teamId,table.userId,table.captureId),
-    index("locations_actor_capture_idx").on(table.teamId,table.userId,table.captureId)],
+    index("locations_actor_capture_idx").on(table.teamId,table.userId,table.captureId),
+    index("locations_actor_received_idx").on(table.userId,table.receivedAt)],
 );
 
 export const incidentEvents = mysqlTable(
