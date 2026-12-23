@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  check,
   decimal,
   foreignKey,
   index,
@@ -205,6 +206,13 @@ export const gpsActorRequestQuotas=mysqlTable("gps_actor_request_quotas",{
   windowStartedAt:timestamp("window_started_at",{fsp:3}).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
   requestCount:int("request_count").notNull().default(0),
 });
+
+/** Singleton admission counter shared by all Central nodes. No IP or GPS data. */
+export const gpsClusterIngressQuota=mysqlTable("gps_cluster_ingress_quota",{
+  id:int("id").primaryKey(),
+  windowStartedAt:timestamp("window_started_at",{fsp:3}).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+  reservedCount:int("reserved_count").notNull().default(0),
+},table=>[check("gps_cluster_ingress_singleton",sql`${table.id} = 1`),check("gps_cluster_ingress_count",sql`${table.reservedCount} >= 0`)]);
 
 export const incidentEvents = mysqlTable(
   "incident_events",

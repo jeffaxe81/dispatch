@@ -22,6 +22,7 @@ import {
   type User,
   teamLocations,
   gpsActorRequestQuotas,
+  gpsClusterIngressQuota,
   teams,
   organizations,
   organizationalUnits,
@@ -77,6 +78,7 @@ import type {LockedMutationPermissionScope} from "./accessControl";
 import { TRPCError } from "@trpc/server";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { GPS_CAPTURE_ID_RE, gpsCapturePayloadHash } from "./teamLocationCapture";
+import { GPS_CLUSTER_INGRESS_POLICY, type GpsClusterLease } from "./_core/gpsClusterIngress";
 import { decideLocationSequence, parseLocationSequence, GPS_MAX_WRITES_PER_WINDOW, GPS_WRITE_WINDOW_SECONDS, GPS_REQUEST_WINDOW_SECONDS, GPS_MAX_REQUESTS_PER_WINDOW } from "./teamLocationSequence";
 import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import { executeOwnWorkShiftAction, type WorkShiftStore } from "./workShiftService";
@@ -1060,6 +1062,36 @@ export async function assertGpsRequestQuota(actorUserId:number):Promise<void>{
     return true;
   });
   if(!allowed)throw new TRPCError({code:"TOO_MANY_REQUESTS",message:"Limite de requisições GPS atingido. Aguarde e tente novamente."});
+}
+
+/** Reserve cluster capacity in a short independent transaction. The singleton
+ * row lock serializes replicas; the database clock is sampled after locking.
+ * A lost commit response or crashed replica forfeits the grant, never refunds.
+ */
+export async function reserveGpsClusterIngress(requested:number):Promise<GpsClusterLease>{
+  const {limit,windowSeconds}=GPS_CLUSTER_INGRESS_POLICY;
+  if(!Number.isSafeInteger(requested)||requested<=0||requested>limit)throw Error("Invalid GPS cluster reservation");
+  const db=await requireDb();
+  return db.transaction(async tx=>{
+    await tx.insert(gpsClusterIngressQuota).values({id:1}).onDuplicateKeyUpdate({set:{id:1}});
+    const [row]=await tx.select({
+      reservedCount:gpsClusterIngressQuota.reservedCount,
+      remainingMs:sql<number>`TIMESTAMPDIFF(MICROSECOND, CURRENT_TIMESTAMP(3), TIMESTAMPADD(SECOND, ${windowSeconds}, ${gpsClusterIngressQuota.windowStartedAt})) DIV 1000`,
+    }).from(gpsClusterIngressQuota).where(eq(gpsClusterIngressQuota.id,1)).limit(1).for("update");
+    if(!row)throw Error("GPS cluster quota unavailable");
+    const remainingMs=Number(row.remainingMs);
+    if(!Number.isSafeInteger(remainingMs)||!Number.isSafeInteger(row.reservedCount)||row.reservedCount<0)
+      throw Error("Invalid GPS cluster quota");
+    if(remainingMs<=0){
+      await tx.update(gpsClusterIngressQuota).set({windowStartedAt:sql`CURRENT_TIMESTAMP(3)`,reservedCount:requested})
+        .where(eq(gpsClusterIngressQuota.id,1));
+      return {granted:requested,remainingMs:windowSeconds*1000};
+    }
+    const granted=Math.min(requested,Math.max(0,limit-row.reservedCount));
+    if(granted)await tx.update(gpsClusterIngressQuota).set({reservedCount:row.reservedCount+granted})
+      .where(eq(gpsClusterIngressQuota.id,1));
+    return {granted,remainingMs:Math.min(remainingMs,windowSeconds*1000)};
+  });
 }
 
 export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date; captureId?: string; sequence?: number; deviceId?: string; session: LocalSessionIdentity; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot }) {

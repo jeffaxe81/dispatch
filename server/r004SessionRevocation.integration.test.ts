@@ -11,14 +11,14 @@ import { createConnection, createPool, type Connection } from "mysql2/promise";
 import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { profilePhotoUploadAttempts } from "../drizzle/profilePhotoUploadSchema";
 import { assertGlobalPermission, assertOrganizationPermission, assertIntegrationApprovalAdministrator } from "./accessControl";
 import { workflowTenantScopes } from "./workflow/workflowTenantScopeSchema";
 import { createSimulatedWorkflowForTenant, updateSimulatedWorkflowForTenant, deleteSimulatedWorkflowForTenant } from "./workflow/workflowTenantFacade";
 import { setSimulatedWorkflowActive } from "./workflow/workflowPersistence";
 import { executeSimulatedWorkflow, retrySimulatedWorkflowExecution } from "./workflow/workflowExecutionPersistence";
-import { accessPermissions, accessRoles, alrtIncomingEvents, externalIncidentReviews, workflows, workflowVersions, workflowExecutions, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, gpsActorRequestQuotas, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
+import { accessPermissions, accessRoles, alrtIncomingEvents, externalIncidentReviews, workflows, workflowVersions, workflowExecutions, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, gpsActorRequestQuotas, gpsClusterIngressQuota, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
 import { localAuthSessions, teamLocationSequenceReceipts } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
@@ -27,9 +27,10 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant, listTeamsForTenant, listVehiclesForTenant } from "./tenantOperational";
-import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, consumeAlrtDistributedRateLimit, setDbForTesting } from "./dbLegacy";
+import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, consumeAlrtDistributedRateLimit, reserveGpsClusterIngress, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 import { gpsCapturePayloadHash } from "./teamLocationCapture";
+import { GPS_CLUSTER_INGRESS_POLICY } from "./_core/gpsClusterIngress";
 import { GPS_MAX_WRITES_PER_WINDOW, GPS_WRITE_WINDOW_SECONDS, GPS_MAX_REQUESTS_PER_WINDOW, GPS_REQUEST_WINDOW_SECONDS } from "./teamLocationSequence";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
@@ -3494,4 +3495,35 @@ describe("R004 Inventory boundary with real MySQL", () => {
     await expect(authorizeInventoryBoundary(write)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     console.log("AXD_INVENTORY_LOCAL_BOUNDARY_PASS");
   }, 30_000);
+});
+
+describe("R004 distributed pre-auth GPS admission",()=>{
+  it("serializes the last admission across two HTTP processes and recovers after the database window",async()=>{
+    const probes:Probe[]=[];
+    const {limit,leaseSize,windowSeconds}=GPS_CLUSTER_INGRESS_POLICY;
+    try{
+      probes.push(await startProbe());
+      probes.push(await startProbe());
+      // Fresh independent replicas have no local lease. Force one remaining
+      // operation in the disposable MySQL schema, with a full DB-clock window.
+      await db.insert(gpsClusterIngressQuota).values({id:1,reservedCount:limit-1})
+        .onDuplicateKeyUpdate({set:{reservedCount:limit-1,windowStartedAt:sql`CURRENT_TIMESTAMP(3)`}});
+      const request=(node:Probe)=>centralRequest(node,"teams.recordLocation",{mutation:true,input:{teamId:1,latitude:0,longitude:0,capturedAt:new Date()}});
+      const results=await Promise.all(probes.map(request));
+      expect(results.map(r=>r.status).sort((a,b)=>a-b)).toEqual([401,429]);
+      const [row]=await db.select().from(gpsClusterIngressQuota).where(eq(gpsClusterIngressQuota.id,1));
+      expect(row.reservedCount).toBe(limit);
+      expect((await Promise.all(probes.map(request))).map(r=>r.status)).toEqual([429,429]);
+      for(const node of probes)expect(await centralRequest(node,"auth.me")).toMatchObject({status:200,data:null});
+      await db.update(gpsClusterIngressQuota).set({windowStartedAt:sql`TIMESTAMPADD(SECOND, -${windowSeconds+1}, CURRENT_TIMESTAMP(3))`})
+        .where(eq(gpsClusterIngressQuota.id,1));
+      expect(await reserveGpsClusterIngress(leaseSize)).toMatchObject({granted:leaseSize,remainingMs:windowSeconds*1000});
+      const [renewed]=await db.select().from(gpsClusterIngressQuota).where(eq(gpsClusterIngressQuota.id,1));
+      expect(renewed.reservedCount).toBe(leaseSize);
+      console.log("AXD_GPS_CLUSTER_INGRESS_PASS");
+    }finally{
+      await Promise.allSettled(probes.map(probe=>stopProbe(probe.child)));
+      await db.delete(gpsClusterIngressQuota).where(eq(gpsClusterIngressQuota.id,1));
+    }
+  },30_000);
 });

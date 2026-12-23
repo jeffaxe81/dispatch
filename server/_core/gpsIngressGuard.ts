@@ -55,7 +55,8 @@ function sourceKey(address:string|undefined):string{
  *
  * Only ephemeral salted source digests are retained; no request data is
  * logged. Actor/storage quotas remain authoritative in MySQL. An external
- * reverse proxy/WAF is still required for deployment-wide traffic control.
+ * reverse proxy/WAF is still required for network-level traffic control; the
+ * separate cluster guard reserves GPS admission capacity across replicas.
  */
 export function createGpsIngressGuard(
   policy:Policy=GPS_INGRESS_POLICY,now:()=>number=()=>performance.now(),
