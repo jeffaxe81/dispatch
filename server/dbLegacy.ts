@@ -21,6 +21,8 @@ import {
   type InsertUser,
   type User,
   teamLocations,
+  gpsActorRequestQuotas,
+  gpsClusterIngressQuota,
   teams,
   organizations,
   organizationalUnits,
@@ -76,7 +78,8 @@ import type {LockedMutationPermissionScope} from "./accessControl";
 import { TRPCError } from "@trpc/server";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
 import { GPS_CAPTURE_ID_RE, gpsCapturePayloadHash } from "./teamLocationCapture";
-import { decideLocationSequence, parseLocationSequence } from "./teamLocationSequence";
+import { GPS_CLUSTER_INGRESS_POLICY, type GpsClusterLease } from "./_core/gpsClusterIngress";
+import { decideLocationSequence, parseLocationSequence, GPS_MAX_WRITES_PER_WINDOW, GPS_WRITE_WINDOW_SECONDS, GPS_REQUEST_WINDOW_SECONDS, GPS_MAX_REQUESTS_PER_WINDOW } from "./teamLocationSequence";
 import { assertAcceptableTeamLocationAccuracy } from "./teamLocationAccuracy";
 import { executeOwnWorkShiftAction, type WorkShiftStore } from "./workShiftService";
 import { publishWorkShiftOperationalEvent, type WorkShiftOperationalEvent } from "./workShiftAnomalyService";
@@ -1030,6 +1033,67 @@ export function teamLocationAdvancePredicate(teamId: number, capturedAt: Date) {
   );
 }
 
+/**
+ * Admission for authenticated, schema-valid GPS HTTP mutations. Commit this
+ * short transaction separately so a replay, validation error or rolled-back
+ * location write cannot undo the charge. No tenant, device or session supplied
+ * by the request can reset it. The protected router owns actor identity.
+ */
+export async function assertGpsRequestQuota(actorUserId:number):Promise<void>{
+  const db=await requireDb();
+  const allowed=await db.transaction(async tx=>{
+    // The unique actor row serializes independent application processes.
+    // The no-op upsert also handles the first-request race atomically.
+    await tx.insert(gpsActorRequestQuotas).values({actorUserId})
+      .onDuplicateKeyUpdate({set:{actorUserId}});
+    const [quota]=await tx.select({
+      requestCount:gpsActorRequestQuotas.requestCount,
+      expired:sql<number>`CASE WHEN TIMESTAMPADD(SECOND, ${GPS_REQUEST_WINDOW_SECONDS}, ${gpsActorRequestQuotas.windowStartedAt}) <= CURRENT_TIMESTAMP(3) THEN 1 ELSE 0 END`,
+    }).from(gpsActorRequestQuotas).where(eq(gpsActorRequestQuotas.actorUserId,actorUserId)).limit(1).for("update");
+    if(!quota)throw Error("Reserva de requisição GPS indisponível.");
+    if(Number(quota.expired)===1){
+      await tx.update(gpsActorRequestQuotas).set({windowStartedAt:sql`CURRENT_TIMESTAMP(3)`,requestCount:1})
+        .where(eq(gpsActorRequestQuotas.actorUserId,actorUserId));
+      return true;
+    }
+    if(quota.requestCount>=GPS_MAX_REQUESTS_PER_WINDOW)return false;
+    await tx.update(gpsActorRequestQuotas).set({requestCount:quota.requestCount+1})
+      .where(eq(gpsActorRequestQuotas.actorUserId,actorUserId));
+    return true;
+  });
+  if(!allowed)throw new TRPCError({code:"TOO_MANY_REQUESTS",message:"Limite de requisições GPS atingido. Aguarde e tente novamente."});
+}
+
+/** Reserve cluster capacity in a short independent transaction. The singleton
+ * row lock serializes replicas; the database clock is sampled after locking.
+ * A lost commit response or crashed replica forfeits the grant, never refunds.
+ */
+export async function reserveGpsClusterIngress(requested:number):Promise<GpsClusterLease>{
+  const {limit,windowSeconds}=GPS_CLUSTER_INGRESS_POLICY;
+  if(!Number.isSafeInteger(requested)||requested<=0||requested>limit)throw Error("Invalid GPS cluster reservation");
+  const db=await requireDb();
+  return db.transaction(async tx=>{
+    await tx.insert(gpsClusterIngressQuota).values({id:1}).onDuplicateKeyUpdate({set:{id:1}});
+    const [row]=await tx.select({
+      reservedCount:gpsClusterIngressQuota.reservedCount,
+      remainingMs:sql<number>`TIMESTAMPDIFF(MICROSECOND, CURRENT_TIMESTAMP(3), TIMESTAMPADD(SECOND, ${windowSeconds}, ${gpsClusterIngressQuota.windowStartedAt})) DIV 1000`,
+    }).from(gpsClusterIngressQuota).where(eq(gpsClusterIngressQuota.id,1)).limit(1).for("update");
+    if(!row)throw Error("GPS cluster quota unavailable");
+    const remainingMs=Number(row.remainingMs);
+    if(!Number.isSafeInteger(remainingMs)||!Number.isSafeInteger(row.reservedCount)||row.reservedCount<0)
+      throw Error("Invalid GPS cluster quota");
+    if(remainingMs<=0){
+      await tx.update(gpsClusterIngressQuota).set({windowStartedAt:sql`CURRENT_TIMESTAMP(3)`,reservedCount:requested})
+        .where(eq(gpsClusterIngressQuota.id,1));
+      return {granted:requested,remainingMs:windowSeconds*1000};
+    }
+    const granted=Math.min(requested,Math.max(0,limit-row.reservedCount));
+    if(granted)await tx.update(gpsClusterIngressQuota).set({reservedCount:row.reservedCount+granted})
+      .where(eq(gpsClusterIngressQuota.id,1));
+    return {granted,remainingMs:Math.min(remainingMs,windowSeconds*1000)};
+  });
+}
+
 export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date; captureId?: string; sequence?: number; deviceId?: string; session: LocalSessionIdentity; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot }) {
   const db = await requireDb();
   await db.transaction(async tx => {
@@ -1135,6 +1199,19 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
       }
     }
     // Even a duplicate lookup can wait behind a database lock.
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    assertRecentTeamLocation(input.capturedAt);
+    // Bound new durable writes (legacy and sequenced), after exact replay
+    // resolution, using server receipt time rather than client-controlled GPS
+    // timestamps. The actor row lock above serializes every session/node for
+    // this actor. A current locking read sees prior committed writes under RR.
+    const recentWrites=await tx.select({id:teamLocations.id}).from(teamLocations)
+      .where(and(eq(teamLocations.userId,input.userId),
+        gte(teamLocations.receivedAt,sql`TIMESTAMPADD(SECOND, ${-GPS_WRITE_WINDOW_SECONDS}, CURRENT_TIMESTAMP(3))`)))
+      .limit(GPS_MAX_WRITES_PER_WINDOW).for("update");
+    if(recentWrites.length>=GPS_MAX_WRITES_PER_WINDOW)
+      throw new TRPCError({code:"TOO_MANY_REQUESTS",message:"Limite de gravações GPS atingido. Aguarde e tente novamente."});
+    // Recheck freshness/authorization after the locking quota read.
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     assertRecentTeamLocation(input.capturedAt);
     await tx.insert(teamLocations).values(fix);

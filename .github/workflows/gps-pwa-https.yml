@@ -1,16 +1,30 @@
 name: GPS PWA HTTPS isolated homologation
 on:
-  push:
-    branches: ["integration/master-30-frentes"]
+  pull_request:
+    branches: [main]
     paths:
-      - 'server/gpsPwaHttps.integration.test.ts'
+      - 'server/**'
+      - 'shared/**'
+      - 'drizzle/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'vitest.integration*.ts'
+      - '.github/workflows/gps-pwa-https.yml'
+  push:
+    branches: [main, "integration/master-30-frentes"]
+    paths:
+      - 'server/**'
+      - 'shared/**'
+      - 'drizzle/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'vitest.integration*.ts'
       - '.github/workflows/gps-pwa-https.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   gps-pwa-https:
-    if: github.ref == 'refs/heads/integration/master-30-frentes'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -36,8 +50,9 @@ jobs:
       JWT_SECRET: r004-ci-disposable-session-secret-only
       LOCAL_AUTH_BOOTSTRAP_USERNAME: r004_ci_not_used
       LOCAL_AUTH_BOOTSTRAP_PASSWORD: r004-ci-disposable-bootstrap-only
-      EXPECTED_CENTRAL_SHA: 85c52e86035e6e7dcd797417fd3bb19d598fdb94
-      EXPECTED_MOBILE_SHA: baaab293ff2e2113e0087667755ba408473bf910
+      # Bind the proof to the checked-out PR merge commit or main push.
+      EXPECTED_CENTRAL_SHA: ${{ github.sha }}
+      EXPECTED_MOBILE_SHA: b0f3263b4869963aefe665050b8498ec07182e9d
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -47,14 +62,7 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: corepack enable
-      - name: Checkout exact reviewed Central
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.EXPECTED_CENTRAL_SHA }}
-          path: .ci-central
-          persist-credentials: false
       - run: corepack pnpm install --frozen-lockfile
-        working-directory: .ci-central
         env:
           NODE_ENV: development
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -106,17 +114,13 @@ jobs:
           DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
         run: |
           set -euo pipefail
-          test "$(git -C .ci-central rev-parse HEAD)" = "$EXPECTED_CENTRAL_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test ! -e .ci-central/server/gpsPwaHttps.integration.test.ts
-          cp server/gpsPwaHttps.integration.test.ts .ci-central/server/
-          cd .ci-central
+          test "$GITHUB_SHA" = "$EXPECTED_CENTRAL_SHA"
           corepack pnpm exec vitest run --config vitest.integration.config.ts server/gpsPwaHttps.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/gps-pwa-https.log"
           sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g;s/\r$//' "$RUNNER_TEMP/gps-pwa-https.log" | grep -Fx 'AXD_PWA_GPS_HTTPS_SEQUENCE_REPLAY_PASS'
           test "$(git rev-parse HEAD)" = "$EXPECTED_CENTRAL_SHA"
           git diff --exit-code
-          test "$(git -C ../.r004-mobile rev-parse HEAD)" = "$EXPECTED_MOBILE_SHA"
-          test "$(git -C .. rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .r004-mobile rev-parse HEAD)" = "$EXPECTED_MOBILE_SHA"
           printf 'AXD_GPS_HTTPS_PAIR_PASS central=%s mobile=%s harness=%s\n' "$EXPECTED_CENTRAL_SHA" "$EXPECTED_MOBILE_SHA" "$GITHUB_SHA"
       - name: Remove temporary CA and key material
         if: always()

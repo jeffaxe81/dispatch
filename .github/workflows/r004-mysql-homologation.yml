@@ -6,6 +6,9 @@ on:
     paths:
       - 'server/r004SessionRevocation.integration.test.ts'
       - 'server/dbLegacy.ts'
+      - 'server/_core/gpsIngressGuard.ts'
+      - 'server/_core/gpsClusterIngress.ts'
+      - 'server/teamLocationSequence.ts'
       - 'server/localAuthSessions.ts'
       - 'server/localAuth.ts'
       - 'server/test/r004HttpProbe.ts'
@@ -30,10 +33,13 @@ on:
       - 'drizzle/**'
       - '.github/workflows/r004-mysql-homologation.yml'
   push:
-    branches: ["integration/master-30-frentes"]
+    branches: [main, "integration/master-30-frentes"]
     paths:
       - 'server/r004SessionRevocation.integration.test.ts'
       - 'server/dbLegacy.ts'
+      - 'server/_core/gpsIngressGuard.ts'
+      - 'server/_core/gpsClusterIngress.ts'
+      - 'server/teamLocationSequence.ts'
       - 'server/localAuthSessions.ts'
       - 'server/localAuth.ts'
       - 'server/test/r004HttpProbe.ts'
@@ -87,7 +93,7 @@ jobs:
       AXE_RUNTIME_ENV: homologation
       AXE_R004_MYSQL_TESTS: 'true'
       # One reviewed Mobile SHA for checkout, build guard and final PWA evidence.
-      EXPECTED_MOBILE_SHA: aef497e7bf2eb2db9301a8e0ae8c673163755c6b
+      EXPECTED_MOBILE_SHA: b0f3263b4869963aefe665050b8498ec07182e9d
       JWT_SECRET: r004-ci-disposable-session-secret-only
       LOCAL_AUTH_BOOTSTRAP_USERNAME: r004_ci_not_used
       LOCAL_AUTH_BOOTSTRAP_PASSWORD: r004-ci-disposable-bootstrap-only
@@ -103,8 +109,7 @@ jobs:
       - run: corepack pnpm install --frozen-lockfile
         env:
           NODE_ENV: development
-      - name: Checkout reviewed Mobile PWA for the integration branch
-        if: github.ref == 'refs/heads/integration/master-30-frentes'
+      - name: Checkout reviewed Mobile PWA for the candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: jeffaxe81/axe-despacho-mobile
@@ -112,7 +117,6 @@ jobs:
           path: .r004-mobile
           persist-credentials: false
       - name: Build pinned Mobile and prepare Chrome driver
-        if: github.ref == 'refs/heads/integration/master-30-frentes'
         env:
           NODE_ENV: development
         run: |
@@ -136,17 +140,18 @@ jobs:
         run: |
           set -euo pipefail
           corepack pnpm exec vitest run --config vitest.integration.config.ts server/r004SessionRevocation.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/r004-vitest.log"
-          if [ "$GITHUB_REF" = refs/heads/integration/master-30-frentes ]; then
-            # Vitest may color stdout; require standalone markers emitted by the
-            # actual test, not command echoes, descriptions or partial strings.
-            sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g;s/\r$//' "$RUNNER_TEMP/r004-vitest.log" > "$RUNNER_TEMP/r004-vitest-markers.log"
-            grep -Fxq 'AXD_CLOSURE_FORM_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
-            grep -Fxq 'AXD_FIELD_UI_CYCLE_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
-            grep -Fxq 'AXD_GPS_SEQUENCE_PERSISTENT_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
-            grep -Fxq 'AXD_GPS_SEQUENCE_ROLLBACK_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
-            grep -Fxq 'AXD_LOST_ACK_NO_REPLAY_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
-            # Bind the real browser/MySQL proof to the exact checked-out pair.
-            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-            test "$(git -C .r004-mobile rev-parse HEAD)" = "$EXPECTED_MOBILE_SHA"
-            printf 'AXD_PWA_CANDIDATE_PAIR_PASS central=%s mobile=%s\n' "$GITHUB_SHA" "$EXPECTED_MOBILE_SHA"
-          fi
+          # Vitest may color stdout; require standalone markers emitted by the
+          # actual test, not command echoes, descriptions or partial strings.
+          sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g;s/\r$//' "$RUNNER_TEMP/r004-vitest.log" > "$RUNNER_TEMP/r004-vitest-markers.log"
+          grep -Fxq 'AXD_CLOSURE_FORM_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+          grep -Fxq 'AXD_FIELD_UI_CYCLE_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+          grep -Fxq 'AXD_GPS_SEQUENCE_PERSISTENT_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+          grep -Fxq 'AXD_GPS_SEQUENCE_ROLLBACK_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+          grep -Fxq 'AXD_GPS_ACTOR_WRITE_QUOTA_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+          grep -Fxq 'AXD_GPS_ACTOR_REQUEST_QUOTA_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+          grep -Fxq 'AXD_GPS_CLUSTER_INGRESS_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+          grep -Fxq 'AXD_LOST_ACK_NO_REPLAY_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+          # Bind the real browser/MySQL proof to the exact checked-out pair.
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .r004-mobile rev-parse HEAD)" = "$EXPECTED_MOBILE_SHA"
+          printf 'AXD_PWA_CANDIDATE_PAIR_PASS central=%s mobile=%s\n' "$GITHUB_SHA" "$EXPECTED_MOBILE_SHA"

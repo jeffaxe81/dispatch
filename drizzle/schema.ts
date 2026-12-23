@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  check,
   decimal,
   foreignKey,
   index,
@@ -194,8 +195,24 @@ export const teamLocations = mysqlTable(
   },
   table => [index("locations_team_captured_idx").on(table.teamId, table.capturedAt), index("locations_user_captured_idx").on(table.userId, table.capturedAt),
     uniqueIndex("locations_scope_capture_uidx").on(table.captureScopeOrgId,table.teamId,table.userId,table.captureId),
-    index("locations_actor_capture_idx").on(table.teamId,table.userId,table.captureId)],
+    index("locations_actor_capture_idx").on(table.teamId,table.userId,table.captureId),
+    index("locations_actor_received_idx").on(table.userId,table.receivedAt)],
 );
+
+/** Admission quota for authenticated GPS requests. One bounded row per actor,
+ * shared by all backend nodes and sessions; no location, token or payload. */
+export const gpsActorRequestQuotas=mysqlTable("gps_actor_request_quotas",{
+  actorUserId:int("actor_user_id").primaryKey().references(()=>users.id,{onDelete:"cascade"}),
+  windowStartedAt:timestamp("window_started_at",{fsp:3}).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+  requestCount:int("request_count").notNull().default(0),
+});
+
+/** Singleton admission counter shared by all Central nodes. No IP or GPS data. */
+export const gpsClusterIngressQuota=mysqlTable("gps_cluster_ingress_quota",{
+  id:int("id").primaryKey(),
+  windowStartedAt:timestamp("window_started_at",{fsp:3}).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+  reservedCount:int("reserved_count").notNull().default(0),
+},table=>[check("gps_cluster_ingress_singleton",sql`${table.id} = 1`),check("gps_cluster_ingress_count",sql`${table.reservedCount} >= 0`)]);
 
 export const incidentEvents = mysqlTable(
   "incident_events",
