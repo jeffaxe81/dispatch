@@ -13,6 +13,9 @@ import { registerDispatchOutboxIngress } from "../assetInventoryOutboxIngress";
 import { registerAssetInventoryHomologationRoutes } from "../assetInventoryHomologation";
 import { createContext } from "./context";
 import { requireSameOriginTrpcMutation } from "./trpcCsrf";
+import { createGpsIngressGuard, gpsOnlyJsonParser, GPS_ONLY_JSON_LIMIT_BYTES } from "./gpsIngressGuard";
+import { createGpsClusterIngressGuard } from "./gpsClusterIngress";
+import { reserveGpsClusterIngress } from "../dbLegacy";
 import { ENV, validateRuntimeEnv } from "./env";
 import { createOperationalHealthRegistry } from "./operationalHealth";
 import { installOperationalHealthRuntime } from "./operationalHealthRuntime";
@@ -80,6 +83,9 @@ async function startServer() {
     mysqlUrl: ENV.assetInventoryHomologationMysqlUrl,
   });
   if (outboxIngress) server.once("close", () => { void outboxIngress.close().catch(() => console.error("Inventory outbox pool shutdown failed")); });
+  // GPS-specific pre-authentication admission, before generic body buffering.
+  app.use("/api/trpc", createGpsIngressGuard(), createGpsClusterIngressGuard(reserveGpsClusterIngress),
+    gpsOnlyJsonParser(express.json({ limit: GPS_ONLY_JSON_LIMIT_BYTES })));
   app.use(express.json({ limit: "12mb" }));
   app.use(express.urlencoded({ limit: "1mb", extended: true }));
   registerAssetInventoryHomologationRoutes(app, {

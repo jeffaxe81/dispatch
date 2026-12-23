@@ -11,14 +11,14 @@ import { createConnection, createPool, type Connection } from "mysql2/promise";
 import type { QueryOptions, RowDataPacket } from "mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { profilePhotoUploadAttempts } from "../drizzle/profilePhotoUploadSchema";
 import { assertGlobalPermission, assertOrganizationPermission, assertIntegrationApprovalAdministrator } from "./accessControl";
 import { workflowTenantScopes } from "./workflow/workflowTenantScopeSchema";
 import { createSimulatedWorkflowForTenant, updateSimulatedWorkflowForTenant, deleteSimulatedWorkflowForTenant } from "./workflow/workflowTenantFacade";
 import { setSimulatedWorkflowActive } from "./workflow/workflowPersistence";
 import { executeSimulatedWorkflow, retrySimulatedWorkflowExecution } from "./workflow/workflowExecutionPersistence";
-import { accessPermissions, accessRoles, alrtIncomingEvents, externalIncidentReviews, workflows, workflowVersions, workflowExecutions, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
+import { accessPermissions, accessRoles, alrtIncomingEvents, externalIncidentReviews, workflows, workflowVersions, workflowExecutions, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, gpsActorRequestQuotas, gpsClusterIngressQuota, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
 import { localAuthSessions, teamLocationSequenceReceipts } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
@@ -27,9 +27,11 @@ import { readRoleScopeInventory } from "./operations/roleScopeInventory";
 import { reviewAdministrativeDelegation } from "./administrativeDelegationReview";
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant, listTeamsForTenant, listVehiclesForTenant } from "./tenantOperational";
-import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, consumeAlrtDistributedRateLimit, setDbForTesting } from "./dbLegacy";
+import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, consumeAlrtDistributedRateLimit, reserveGpsClusterIngress, setDbForTesting } from "./dbLegacy";
 import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 import { gpsCapturePayloadHash } from "./teamLocationCapture";
+import { GPS_CLUSTER_INGRESS_POLICY } from "./_core/gpsClusterIngress";
+import { GPS_MAX_WRITES_PER_WINDOW, GPS_WRITE_WINDOW_SECONDS, GPS_MAX_REQUESTS_PER_WINDOW, GPS_REQUEST_WINDOW_SECONDS } from "./teamLocationSequence";
 
 // Never connect using the application's DATABASE_URL. Require a separate,
 // explicitly opted-in, empty, loopback-only MySQL 8.4 schema.
@@ -1157,6 +1159,77 @@ async function pwaCase() {
       eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received")))).toHaveLength(6);
     console.log("AXD_GPS_SEQUENCE_PERSISTENT_PASS");
 
+    // Seed only storage quota consumption in the isolated schema, on another
+    // team for the same actor. The real HTTP paths must enforce the shared
+    // quota across two processes without breaking authorized idempotent ACKs.
+    const quotaBefore=await readGpsState();
+    const quotaSeed=Array.from({length:GPS_MAX_WRITES_PER_WINDOW},()=>({
+      teamId:otherGpsTeam.id,userId:agent.id,latitude:"-27.0000000",longitude:"-48.0000000",
+      capturedAt:new Date(gpsNow+123),
+    }));
+    await db.insert(teamLocations).values(quotaSeed);
+    const limited={...next,captureId:randomUUID(),sequence:6,capturedAt:new Date(gpsNow+323)};
+    try {
+      const denied=await Promise.all([writeSequence(a,limited),writeSequence(b,limited)]);
+      expect(denied.map(x=>x.status)).toEqual([429,429]);
+      expect((await writeSequence(b,next)).status).toBe(200);
+      expect(await readGpsState()).toEqual(quotaBefore);
+      // Shift only the synthetic seed out of the rolling window. An actual
+      // HTTP retry can now write once; replay on the other instance is free.
+      await db.update(teamLocations).set({
+        receivedAt:new Date(Date.now()-(GPS_WRITE_WINDOW_SECONDS+10)*1000),
+      }).where(and(eq(teamLocations.teamId,otherGpsTeam.id),eq(teamLocations.userId,agent.id)));
+      expect((await writeSequence(a,limited)).status).toBe(200);
+      expect((await writeSequence(b,limited)).status).toBe(200);
+      const quotaAfter=await readGpsState();
+      expect(quotaAfter.history).toHaveLength(7);
+      expect(quotaAfter.audits).toHaveLength(7);
+      expect(quotaAfter.receipts.map(row=>row.sequence)).toEqual([3,5,6]);
+      expect(quotaAfter.position.lastLocationAt).toEqual(limited.capturedAt);
+    } finally {
+      await db.delete(teamLocations).where(and(eq(teamLocations.teamId,otherGpsTeam.id),eq(teamLocations.userId,agent.id)));
+    }
+    console.log("AXD_GPS_ACTOR_WRITE_QUOTA_PASS");
+
+    // The separate HTTP admission budget counts even exact replays. Seed
+    // only the remaining capacity; real competing HTTP nodes must allocate
+    // the final slot once, without any history, receipt, map or audit effect.
+    const beforeRequestQuota=await readGpsState();
+    await db.insert(gpsActorRequestQuotas).values({
+      actorUserId:agent.id,windowStartedAt:new Date(),requestCount:GPS_MAX_REQUESTS_PER_WINDOW-1,
+    }).onDuplicateKeyUpdate({set:{windowStartedAt:new Date(),requestCount:GPS_MAX_REQUESTS_PER_WINDOW-1}});
+    const lastSlot=await Promise.all([writeSequence(a,limited),writeSequence(b,limited)]);
+    expect(lastSlot.map(x=>x.status).sort((x,y)=>x-y)).toEqual([200,429]);
+    const [saturated]=await db.select().from(gpsActorRequestQuotas)
+      .where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+    expect(saturated.requestCount).toBe(GPS_MAX_REQUESTS_PER_WINDOW);
+    expect((await writeSequence(b,{...limited,captureId:randomUUID(),sequence:7})).status).toBe(429);
+    // A fresh valid cookie cannot bypass the actor quota, and other
+    // operations such as tenant selection must remain available.
+    const quotaLogin=await centralRequest(a,"auth.login",{mutation:true,input:{username,password}});
+    expect(quotaLogin.status).toBe(200);
+    const quotaCookie=quotaLogin.setCookie?.split(";")[0];
+    if(!quotaCookie)throw Error("GPS quota test cookie missing");
+    try{
+      expect((await centralRequest(b,"teams.recordLocation",{
+        cookie:quotaCookie,tenant:String(orgA.id),mutation:true,input:limited,
+      })).status).toBe(429);
+      expect((await centralRequest(a,"tenant.selection",{cookie:quotaCookie,tenant:String(orgA.id)})).status).toBe(200);
+    }finally{
+      expect((await centralRequest(a,"auth.logout",{cookie:quotaCookie,mutation:true})).status).toBe(200);
+    }
+    expect(await readGpsState()).toEqual(beforeRequestQuota);
+    await db.update(gpsActorRequestQuotas).set({
+      windowStartedAt:new Date(Date.now()-(GPS_REQUEST_WINDOW_SECONDS+10)*1000),
+    }).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+    expect((await writeSequence(a,limited)).status).toBe(200);
+    expect((await writeSequence(b,limited)).status).toBe(200);
+    const [renewed]=await db.select().from(gpsActorRequestQuotas)
+      .where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+    expect(renewed.requestCount).toBe(2);
+    expect(await readGpsState()).toEqual(beforeRequestQuota);
+    console.log("AXD_GPS_ACTOR_REQUEST_QUOTA_PASS");
+
     // Grant users.view to a distinct synthetic administrator; never grant it
     // to the PWA agent. Test both listing endpoints with real MySQL data.
     const adminName = "r004-admin-" + suffix;
@@ -1461,10 +1534,10 @@ async function pwaCase() {
     ))).toHaveLength(3);
     const locations = await db.select({ id: teamLocations.id }).from(teamLocations)
       .where(eq(teamLocations.teamId, team.id));
-    expect(locations).toHaveLength(6);
+    expect(locations).toHaveLength(7);
     expect(await db.select().from(auditLogs).where(and(
       eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"),
-    ))).toHaveLength(6);
+    ))).toHaveLength(7);
 
     const again = await centralRequest(a, "auth.login", { mutation: true, input: { username, password } });
     expect(again.status).toBe(200);
@@ -3422,4 +3495,35 @@ describe("R004 Inventory boundary with real MySQL", () => {
     await expect(authorizeInventoryBoundary(write)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     console.log("AXD_INVENTORY_LOCAL_BOUNDARY_PASS");
   }, 30_000);
+});
+
+describe("R004 distributed pre-auth GPS admission",()=>{
+  it("serializes the last admission across two HTTP processes and recovers after the database window",async()=>{
+    const probes:Probe[]=[];
+    const {limit,leaseSize,windowSeconds}=GPS_CLUSTER_INGRESS_POLICY;
+    try{
+      probes.push(await startProbe());
+      probes.push(await startProbe());
+      // Fresh independent replicas have no local lease. Force one remaining
+      // operation in the disposable MySQL schema, with a full DB-clock window.
+      await db.insert(gpsClusterIngressQuota).values({id:1,reservedCount:limit-1})
+        .onDuplicateKeyUpdate({set:{reservedCount:limit-1,windowStartedAt:sql`CURRENT_TIMESTAMP(3)`}});
+      const request=(node:Probe)=>centralRequest(node,"teams.recordLocation",{mutation:true,input:{teamId:1,latitude:0,longitude:0,capturedAt:new Date()}});
+      const results=await Promise.all(probes.map(request));
+      expect(results.map(r=>r.status).sort((a,b)=>a-b)).toEqual([401,429]);
+      const [row]=await db.select().from(gpsClusterIngressQuota).where(eq(gpsClusterIngressQuota.id,1));
+      expect(row.reservedCount).toBe(limit);
+      expect((await Promise.all(probes.map(request))).map(r=>r.status)).toEqual([429,429]);
+      for(const node of probes)expect(await centralRequest(node,"auth.me")).toMatchObject({status:200,data:null});
+      await db.update(gpsClusterIngressQuota).set({windowStartedAt:sql`TIMESTAMPADD(SECOND, -${windowSeconds+1}, CURRENT_TIMESTAMP(3))`})
+        .where(eq(gpsClusterIngressQuota.id,1));
+      expect(await reserveGpsClusterIngress(leaseSize)).toMatchObject({granted:leaseSize,remainingMs:windowSeconds*1000});
+      const [renewed]=await db.select().from(gpsClusterIngressQuota).where(eq(gpsClusterIngressQuota.id,1));
+      expect(renewed.reservedCount).toBe(leaseSize);
+      console.log("AXD_GPS_CLUSTER_INGRESS_PASS");
+    }finally{
+      await Promise.allSettled(probes.map(probe=>stopProbe(probe.child)));
+      await db.delete(gpsClusterIngressQuota).where(eq(gpsClusterIngressQuota.id,1));
+    }
+  },30_000);
 });

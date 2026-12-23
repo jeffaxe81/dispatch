@@ -246,6 +246,27 @@
       "when": 1794013200000,
       "tag": "0034_team_location_sequence_receipts",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "5",
+      "when": 1794016800000,
+      "tag": "0035_gps_actor_received_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "5",
+      "when": 1794020400000,
+      "tag": "0036_gps_actor_request_quota",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "5",
+      "when": 1794024000000,
+      "tag": "0037_gps_cluster_ingress_quota",
+      "breakpoints": true
     }
   ]
 }

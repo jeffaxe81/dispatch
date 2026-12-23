@@ -11,10 +11,12 @@ import { drizzle } from "drizzle-orm/mysql2";
 import { eq } from "drizzle-orm";
 import { users } from "../../drizzle/schema";
 import { localAuthSessions } from "../../drizzle/localAuthSessionsSchema";
-import { setDbForTesting } from "../dbLegacy";
+import { setDbForTesting, reserveGpsClusterIngress } from "../dbLegacy";
 import { createContext } from "../_core/context";
 import { rootRouter } from "../rootRouter";
 import { requireSameOriginTrpcMutation } from "../_core/trpcCsrf";
+import { createGpsIngressGuard, gpsOnlyJsonParser, GPS_ONLY_JSON_LIMIT_BYTES } from "../_core/gpsIngressGuard";
+import { createGpsClusterIngressGuard } from "../_core/gpsClusterIngress";
 import { protectedProcedure, router } from "../_core/trpc";
 import { requireOperationalSessionIdentity, revokeLocalSessionFromRequest } from "../localAuth";
 import { assertOperationalSessionAtWriteBoundary, hashLocalSessionId } from "../localAuthSessions";
@@ -102,7 +104,9 @@ async function main() {
       onError() { /* no token, user or database information in logs */ },
     }));
     // Actual composed router and CSRF guard used by the PWA; no bootstrap, external services or static UI.
-    app.use("/api/trpc", express.json({ limit: "12mb" }), requireSameOriginTrpcMutation,
+    app.use("/api/trpc", createGpsIngressGuard(), createGpsClusterIngressGuard(reserveGpsClusterIngress),
+      gpsOnlyJsonParser(express.json({ limit: GPS_ONLY_JSON_LIMIT_BYTES })),
+      express.json({ limit: "12mb" }), requireSameOriginTrpcMutation,
       createExpressMiddleware({ router: rootRouter, createContext,
         onError() { /* do not log credentials or response payloads */ },
       }));
