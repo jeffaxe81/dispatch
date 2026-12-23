@@ -198,6 +198,14 @@ export const teamLocations = mysqlTable(
     index("locations_actor_received_idx").on(table.userId,table.receivedAt)],
 );
 
+/** Admission quota for authenticated GPS requests. One bounded row per actor,
+ * shared by all backend nodes and sessions; no location, token or payload. */
+export const gpsActorRequestQuotas=mysqlTable("gps_actor_request_quotas",{
+  actorUserId:int("actor_user_id").primaryKey().references(()=>users.id,{onDelete:"cascade"}),
+  windowStartedAt:timestamp("window_started_at",{fsp:3}).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+  requestCount:int("request_count").notNull().default(0),
+});
+
 export const incidentEvents = mysqlTable(
   "incident_events",
   {

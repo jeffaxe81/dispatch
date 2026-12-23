@@ -19,6 +19,7 @@ import {
   listIncidentEvidence,
   permanentlyDeleteIncident,
   recordTeamLocation,
+  assertGpsRequestQuota,
   respondToAssignment,
   transitionIncident,
   updateIncident,
@@ -333,6 +334,7 @@ const tenantOverrides = router({
       return { success: true };
     }),
     recordLocation: operationalProcedure.input(z.object({ teamId: z.number().int().positive(), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), accuracyMeters: z.number().min(0).max(10000).optional(), speedMetersPerSecond: z.number().min(0).max(150).optional(), headingDegrees: z.number().min(0).max(360).optional(), captureId: z.string().regex(GPS_CAPTURE_ID_RE).optional(), sequence: z.number().int().min(1).max(GPS_MAX_SEQUENCE).optional(), deviceId: z.string().regex(GPS_SEQUENCE_DEVICE_ID_RE).optional(), capturedAt: z.date() })).mutation(async ({ ctx, input }) => {
+      await assertGpsRequestQuota(ctx.user.id);
       const tenantId = await tenantFor(ctx);
       await assertTeamTenant(tenantId, input.teamId);
       await assertTeamScope(ctx.user, input.teamId, "occurrences.transition", tenantId);

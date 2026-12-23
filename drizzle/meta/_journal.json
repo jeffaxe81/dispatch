@@ -253,6 +253,13 @@
       "when": 1794016800000,
       "tag": "0035_gps_actor_received_index",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "5",
+      "when": 1794020400000,
+      "tag": "0036_gps_actor_request_quota",
+      "breakpoints": true
     }
   ]
 }
