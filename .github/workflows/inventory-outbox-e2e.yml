@@ -67,6 +67,8 @@ jobs:
       - run: corepack pnpm install --frozen-lockfile
       - name: Build pinned Motor
         working-directory: motor-contract
-        run: corepack pnpm install --frozen-lockfile && corepack pnpm build
+        run: |
+          corepack pnpm install --ignore-workspace --frozen-lockfile
+          corepack pnpm build
       - name: Validate durable delivery between real PostgreSQL and MySQL
         run: corepack pnpm exec tsx scripts/security/inventory-outbox-e2e.ts
