@@ -1,16 +1,30 @@
 name: Tenant PWA HTTPS isolated homologation (#253)
 on:
-  push:
-    branches: ["integration/master-30-frentes"]
+  pull_request:
+    branches: [main]
     paths:
-      - 'server/tenantPwaHttps.integration.test.ts'
+      - 'server/**'
+      - 'shared/**'
+      - 'drizzle/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'vitest.integration*.ts'
+      - '.github/workflows/tenant-pwa-https.yml'
+  push:
+    branches: [main, "integration/master-30-frentes"]
+    paths:
+      - 'server/**'
+      - 'shared/**'
+      - 'drizzle/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'vitest.integration*.ts'
       - '.github/workflows/tenant-pwa-https.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   tenant-pwa-https:
-    if: github.ref == 'refs/heads/integration/master-30-frentes'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -36,8 +50,9 @@ jobs:
       JWT_SECRET: r004-ci-disposable-session-secret-only
       LOCAL_AUTH_BOOTSTRAP_USERNAME: r004_ci_not_used
       LOCAL_AUTH_BOOTSTRAP_PASSWORD: r004-ci-disposable-bootstrap-only
-      EXPECTED_CENTRAL_SHA: 9ba908150d83794335fbf3f1cf33c27daad74b59
-      EXPECTED_MOBILE_SHA: d8685c742f3d9af335985683321bca32450e939d
+      # Bind the proof to the checked-out PR merge commit or main push.
+      EXPECTED_CENTRAL_SHA: ${{ github.sha }}
+      EXPECTED_MOBILE_SHA: b0f3263b4869963aefe665050b8498ec07182e9d
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -47,14 +62,7 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: corepack enable
-      - name: Checkout exact reviewed Central
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.EXPECTED_CENTRAL_SHA }}
-          path: .ci-central
-          persist-credentials: false
       - run: corepack pnpm install --frozen-lockfile
-        working-directory: .ci-central
         env:
           NODE_ENV: development
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -106,11 +114,8 @@ jobs:
           DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
         run: |
           set -euo pipefail
-          test "$(git -C .ci-central rev-parse HEAD)" = "$EXPECTED_CENTRAL_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test ! -e .ci-central/server/tenantPwaHttps.integration.test.ts
-          cp server/tenantPwaHttps.integration.test.ts .ci-central/server/
-          cd .ci-central
+          test "$GITHUB_SHA" = "$EXPECTED_CENTRAL_SHA"
           corepack pnpm exec vitest run --config vitest.integration.config.ts server/tenantPwaHttps.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/tenant-pwa-https.log"
           sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g;s/\r$//' "$RUNNER_TEMP/tenant-pwa-https.log" | grep -Fx 'AXD_253_TENANT_HTTPS_PASS'
           for marker in AXD_253_MULTI_TENANT_TEAM_DENIAL_PASS AXD_253_REVOKE_DURING_READ_PASS AXD_253_NEW_SCOPE_ISOLATION_PASS AXD_253_EXPIRY_UI_FAIL_CLOSED_PASS; do
@@ -118,8 +123,7 @@ jobs:
           done
           test "$(git rev-parse HEAD)" = "$EXPECTED_CENTRAL_SHA"
           git diff --exit-code
-          test "$(git -C ../.r004-mobile rev-parse HEAD)" = "$EXPECTED_MOBILE_SHA"
-          test "$(git -C .. rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .r004-mobile rev-parse HEAD)" = "$EXPECTED_MOBILE_SHA"
           printf 'AXD_253_HTTPS_PAIR_PASS central=%s mobile=%s harness=%s\n' "$EXPECTED_CENTRAL_SHA" "$EXPECTED_MOBILE_SHA" "$GITHUB_SHA"
       - name: Remove temporary CA and key material
         if: always()
