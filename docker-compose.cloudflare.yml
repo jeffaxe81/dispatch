@@ -1,0 +1,36 @@
+# Candidate opt-in overlay only. Do not use for normal development.
+# Requires Docker Compose v2.24.4+ and a reviewed cloudflared >= 2025.4.0.
+# The base app is not published to the host when this overlay is applied.
+services:
+  app:
+    ports: !reset []
+    environment:
+      TRUST_PROXY: "true"
+    networks: !override
+      - dispatch-net
+      - dispatch-edge
+  cloudflared:
+    image: "${CLOUDFLARED_IMAGE:?Set a reviewed cloudflare/cloudflared image by immutable digest}"
+    command: ["tunnel", "--no-autoupdate", "run", "--token-file", "/run/secrets/dispatch_tunnel_token"]
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - dispatch-edge
+    secrets:
+      - dispatch_tunnel_token
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+
+networks:
+  dispatch-edge:
+    driver: bridge
+
+secrets:
+  dispatch_tunnel_token:
+    file: "${CLOUDFLARED_TOKEN_FILE:?Set an absolute token file path outside the repository}"
