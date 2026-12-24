@@ -61,8 +61,17 @@ export function createIncidentSnapshotPager<Row>(rowId:(row:Row)=>number,now=()=
         snapshot={scope,size,ids:[...ids],expires:started+TTL_MS};
       }
       const requested=snapshot.ids.slice(offset,offset+size);
-      const rows=requested.length?await deps.selectRows(requested):[];
-      const current=await deps.authorize();
+      let rows:Row[],current:string;
+      try {
+        rows=requested.length?await deps.selectRows(requested):[];
+        current=await deps.authorize();
+      } catch(cause) {
+        // This continuation already matched the authorized scope. A failed
+        // read or a denial during reauthorization invalidates that snapshot;
+        // preserve the original error (including 401/403) for the caller.
+        if(cursor!==undefined&&snapshots.get(id)===snapshot)snapshots.delete(id);
+        throw cause;
+      }
       const end=now();
       if(current!==scope||!Number.isFinite(end)||end<started||end>=snapshot.expires||
         (cursor!==undefined&&snapshots.get(id)!==snapshot)){
