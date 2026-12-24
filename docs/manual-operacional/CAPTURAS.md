@@ -73,3 +73,29 @@ Todos os passos e exceções aplicáveis têm evidência e revisão humana, em v
 | M10-config | **Persistência opcional**, controles de resumo | Não comprova falta de rede, recuperação ou persistência efetiva |
 
 A captura dessas variantes não deve depender do sucesso da fila da Central. Executar em contextos separados, com estado sintético identificado, sem alterar permissões operacionais nem aceitar, recusar, iniciar, pausar, concluir ou enviar GPS apenas para produzir uma imagem. Registrar novas capturas somente após CI, manifesto, integridade e revisão visual. M04/M07 podem acrescentar cobertura-base visual; variantes de M05 e M10-config não elevam a cobertura-base por si mesmas. Manter #316 e #317 abertas e NO_GO.
+
+
+### Lote ampliado — resultado observado
+
+[51651549147](https://github.com/jeffaxe81/dispatch/actions/runs/51651549147) concluiu FAIL por fila da Central (#317). Logs do job 159658570311 confirmam 11 arquivos gerados: C01, M01, M02, M03, M05, M06, M10-config, M04, M05-pausa, M07 e M05-retomada; [artefato 17794818557](https://github.com/jeffaxe81/dispatch/actions/runs/51651549147/artifacts/17794818557) publicado. As cinco novas vistas ainda exigem revisão visual do conteúdo e proveniência; **não aumentar 6/34 até aceitar as imagens**. Nenhum botão de transição foi executado para demonstrar os estados semeados. O lote completo de 13 arquivos não passou.
+
+### GIS, mapas e geolocalização — seção 8
+
+IDs complementares G01–G12 não alteram o denominador original de 34 IDs-base; reutilizar O02, D02, D03, M06, S01 e A conforme correspondência real. Registrar cada PNG e variante com manifesto, SHA-256, ambiente, data, estado sintético, controle realçado e limitação. Ver [capítulo](GIS-GPS.md).
+
+| ID | Tela / destaque | Situação |
+| --- | --- | --- |
+| G01/G01a | Central: mapa, legenda e pop-ups Leaflet | Pendente, #317 afeta a fila |
+| G02 | Nova ocorrência: local, lat/lon, Minha posição | Pendente; associado O02 |
+| G03a–d | Limite de atualização, contadores e os quatro estados de idade/disponibilidade | Pendente |
+| G04 | Equipes: última posição, viatura, jornada | Pendente; associado D02 |
+| G05a–b | Sugestão por proximidade com ETA e sem ETA | Pendente; associado D03 |
+| G06 | PWA: Compartilhar localização enquanto o aplicativo estiver ativo | Reutiliza M06 revisada; sem transmissão |
+| G07a–e | Precisão estimada/assistente e faixas de qualidade | Pendente; leituras sintéticas autorizadas |
+| G08a–d | GPS indisponível, falta de rede, envio pendente e conflito | Pendente |
+| G09 | Compartilhamento desativado/cessação | M06 demonstra controle, cessação ainda pendente |
+| G10 | Android real, tela bloqueada e notificação | Pendente; gate Mobile #4/#5 e Central #266 |
+| G11 | GIS degradado e consultas autorizadas | Pendente; sem falsificar cartografia |
+| G12 | Configurações gerais: Mapa operacional, provider e zoom | Pendente; evitar alteração global para screenshot |
+
+Não misturar dados externos reais ou coordenadas do usuário com treinamento. Usar capturas autênticas, não ilustrações geradas. Não declarar G10 operacional por captura de PWA ou emulador. A aprovação da seção e sua inclusão em Ajuda permanecem pendentes.
