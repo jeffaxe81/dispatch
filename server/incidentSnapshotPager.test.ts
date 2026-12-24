@@ -61,6 +61,36 @@ describe("frozen incident paging candidate (#265)",()=>{
     await assert.rejects(pager.page({authorize:async()=>scope,
       selectIds:async()=>[3,2,1],selectRows:async ids=>{scope="two";return ids.map(id=>({id}));}},2));
   });
+  for(const failure of ["read","reauthorize"] as const){
+    it(`invalidates an authorized continuation after ${failure} fails, retaining the original error`,async()=>{
+      const pager=createIncidentSnapshotPager<{id:number}>(r=>r.id,()=>1000);
+      const fault=new Error(failure==="read"?"Synthetic database failure":"Synthetic scope denial");
+      let active=false,authCalls=0;
+      const deps={
+        authorize:async()=>{
+          if(active&&failure==="reauthorize"&&++authCalls===2)throw fault;
+          return "same-authorized-scope";
+        },
+        selectIds:async()=>[5,4,3,2,1],
+        selectRows:async(ids:readonly number[])=>{
+          if(active&&failure==="read")throw fault;
+          return ids.map(id=>({id}));
+        }
+      };
+      const first=await pager.page(deps,2);
+      assert.ok(first.nextCursor);
+      active=true;
+      await assert.rejects(pager.page(deps,2,first.nextCursor),error=>error===fault);
+      active=false;
+      // A previously successful cursor is no longer usable after failure.
+      await assert.rejects(pager.page(deps,2,first.nextCursor));
+      // An explicit new query is allowed, rather than disabling the scope.
+      const fresh=await pager.page(deps,2);
+      assert.deepEqual(fresh.rows,[{id:5},{id:4}]);
+      assert.ok(fresh.nextCursor);
+      assert.notEqual(fresh.nextCursor,first.nextCursor);
+    });
+  }
   it("returns rows in captured SQL order even when DB returns IN results in another order",async()=>{
     const pager=createIncidentSnapshotPager<{id:number}>(r=>r.id,()=>1000);
     const result=await pager.page({authorize:async()=>"same",
