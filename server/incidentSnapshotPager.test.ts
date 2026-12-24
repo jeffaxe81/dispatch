@@ -97,4 +97,47 @@ describe("frozen incident paging candidate (#265)",()=>{
       selectIds:async()=>[9,2,8],selectRows:async ids=>[...ids].reverse().map(id=>({id}))},3);
     assert.deepEqual(result.rows.map(r=>r.id),[9,2,8]);assert.equal(result.nextCursor,null);
   });
+
+  it("reclaims a completed snapshot under capacity pressure without evicting active snapshots",async()=>{
+    const pager=createIncidentSnapshotPager<{id:number}>(r=>r.id,()=>1000);
+    const deps=(scope:string)=>({authorize:async()=>scope,selectIds:async()=>[3,2,1],
+      selectRows:async(ids:readonly number[])=>ids.map(id=>({id}))});
+    const completed=await pager.page(deps("completed"),2);
+    assert.ok(completed.nextCursor);
+    const last=await pager.page(deps("completed"),2,completed.nextCursor);
+    assert.equal(last.nextCursor,null);
+    // Network retry remains possible while the completed snapshot is retained.
+    assert.deepEqual(await pager.page(deps("completed"),2,completed.nextCursor),last);
+    const active=await Promise.all(Array.from({length:63},(_,i)=>pager.page(deps("active-"+i),2)));
+    const fresh=await pager.page(deps("fresh"),2);
+    assert.ok(fresh.nextCursor);
+    await assert.rejects(pager.page(deps("completed"),2,completed.nextCursor));
+    // No snapshot with outstanding pages was removed to make room.
+    for(const [i,p] of active.entries()){
+      assert.ok(p.nextCursor);
+      assert.deepEqual((await pager.page(deps("active-"+i),2,p.nextCursor)).rows,[{id:1}]);
+    }
+  });
+  it("still rejects a new snapshot when all existing snapshots have pending pages",async()=>{
+    const pager=createIncidentSnapshotPager<{id:number}>(r=>r.id,()=>1000);
+    const deps={authorize:async()=>"same",selectIds:async()=>[3,2,1],
+      selectRows:async(ids:readonly number[])=>ids.map(id=>({id}))};
+    const active=await Promise.all(Array.from({length:64},()=>pager.page(deps,2)));
+    await assert.rejects(pager.page(deps,2));
+    assert.ok(active[0].nextCursor);
+    assert.deepEqual((await pager.page(deps,2,active[0].nextCursor)).rows,[{id:1}]);
+  });
+  it("reclaims snapshots that expire during asynchronous selection before admitting a new query",async()=>{
+    let now=1000;
+    const pager=createIncidentSnapshotPager<{id:number}>(r=>r.id,()=>now);
+    const deps={authorize:async()=>"same",selectIds:async()=>[3,2,1],
+      selectRows:async(ids:readonly number[])=>ids.map(id=>({id}))};
+    const old=await Promise.all(Array.from({length:64},()=>pager.page(deps,2)));
+    now=120999;
+    const fresh=await pager.page({...deps,selectRows:async ids=>{now=121000;return ids.map(id=>({id}));}},2);
+    assert.ok(fresh.nextCursor);
+    assert.ok(old[0].nextCursor);
+    await assert.rejects(pager.page(deps,2,old[0].nextCursor));
+    assert.deepEqual((await pager.page(deps,2,fresh.nextCursor)).rows,[{id:1}]);
+  });
 });
