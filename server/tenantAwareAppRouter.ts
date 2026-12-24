@@ -131,6 +131,13 @@ const tenantOverrides = router({
         const tenantId = await tenantFor(ctx);
         // Tenant and team restrictions must both hold: the database filter
         // is applied before counting and paginating incident records.
+        if (input.unassignedOnly) {
+          // An explicit NULL-assignment queue is separate from an unrestricted list.
+          // The same organization-wide permission is required by incidents.get for an unassigned incident.
+          if (ctx.user.operationalRole === "agente") throw new TRPCError({ code: "FORBIDDEN", message: "Agente não consulta ocorrências sem equipe." });
+          await assertOrganizationPermission(ctx.user, "occurrences.view", tenantId);
+          return listIncidentsForTenant(tenantId, { ...input, unassignedOnly: true });
+        }
         const teamId = await resolveAuthorizedTeamFilter(ctx.user, input.teamId, "occurrences.view");
         if (teamId !== undefined) {
           await assertTeamTenant(tenantId, teamId);

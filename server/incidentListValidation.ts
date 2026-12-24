@@ -16,6 +16,7 @@ export const incidentListInputSchema = z.object({
   priority: z.enum(INCIDENT_PRIORITIES).optional(),
   sortOrder: z.enum(["priority", "oldest", "newest", "stage-oldest"]).optional(),
   teamId: z.number().int().positive().optional(),
+  unassignedOnly: z.literal(true).optional(),
   openedFrom: z.coerce.date().optional(),
   openedBefore: z.coerce.date().optional(),
   snapshot: z.literal(true).optional(),
@@ -24,4 +25,7 @@ export const incidentListInputSchema = z.object({
   input => !input.openedFrom || !input.openedBefore || input.openedFrom < input.openedBefore,
   { path: ["openedBefore"], message: "O fim do período deve ser posterior ao início." },
 ).refine(input => (input.cursor === undefined || input.snapshot === true) && (!input.snapshot || input.page === 1),
-  { path: ["cursor"], message: "Cursor requer snapshot e página inicial." });
+  { path: ["cursor"], message: "Cursor requer snapshot e página inicial." }).refine(
+  input => !input.unassignedOnly || (input.teamId === undefined && input.snapshot === undefined),
+  { path: ["unassignedOnly"], message: "Ocorrências sem equipe não aceitam filtro de equipe ou snapshot." },
+);

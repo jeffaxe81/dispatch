@@ -1,4 +1,4 @@
-import { and, count, desc, eq, exists, gte, inArray, isNotNull, like, lt, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, exists, gte, inArray, isNotNull, isNull, like, lt, lte, or, sql, type SQL } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidents, organizations, teams, users, vehicles, type User } from "../drizzle/schema";
@@ -99,7 +99,8 @@ export async function assertVehicleTenant(tenantId: number, vehicleId: number) {
   if (!row) throw new TRPCError({ code: "FORBIDDEN", message: "A viatura pertence a outra empresa ou ainda não possui tenant mapeado." });
 }
 
-function incidentTenantListFilters(tenantId: number, input: IncidentListInput) {
+type TenantIncidentListInput = IncidentListInput & { unassignedOnly?: true };
+function incidentTenantListFilters(tenantId: number, input: TenantIncidentListInput) {
   const filters = [eq(incidentTenantScopes.organizationId, tenantId)];
   if (input.search) {
     const pattern = incidentLiteralSearchPattern(input.search);
@@ -112,12 +113,13 @@ function incidentTenantListFilters(tenantId: number, input: IncidentListInput) {
   if (input.status) filters.push(eq(incidents.status, input.status));
   if (input.priority) filters.push(eq(incidents.priority, input.priority));
   if (input.teamId) filters.push(eq(incidents.assignedTeamId, input.teamId));
+  if (input.unassignedOnly) filters.push(isNull(incidents.assignedTeamId));
   if (input.openedFrom) filters.push(gte(incidents.createdAt, input.openedFrom));
   if (input.openedBefore) filters.push(lt(incidents.createdAt, input.openedBefore));
   return and(...filters);
 }
 
-export async function listIncidentsForTenant(tenantId: number, input: IncidentListInput) {
+export async function listIncidentsForTenant(tenantId: number, input: TenantIncidentListInput) {
   const db = await requireDb();
   const where = incidentTenantListFilters(tenantId, input);
   const [rows, totalRows, stageSummary] = await Promise.all([

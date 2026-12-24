@@ -122,6 +122,8 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         latitude:"0",longitude:"0",assignedTeamId:team.id,createdByUserId:operator.id
       }).$returningId();
       await db.insert(incidentTenantScopes).values({incidentId:incident.id,organizationId:org.id});
+      const [foreignUnassigned]=await db.insert(incidents).values({code:"TREINO-EXTERNA",status:"triagem",priority:"media",category:"Triagem externa fictícia",description:"Registro de outra organização.",address:"Local fictício",latitude:"0",longitude:"0",createdByUserId:operator.id}).$returningId();
+      await db.insert(incidentTenantScopes).values({incidentId:foreignUnassigned.id,organizationId:foreignOrg.id});
       await mkdir(out,{recursive:true});
       const {chromium}=await import(process.env.AXE_FIELD_BROWSER!);
       browser=await chromium.launch({headless:true,executablePath:process.env.AXE_FIELD_CHROME});
@@ -199,7 +201,7 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       // Confirm the specific server rejection, not just the generic transport status.
       await central.page.getByRole("alert").filter({hasText:"Selecione uma equipe dentro do seu escopo"}).waitFor();
       const teamFilter=central.page.getByLabel("Equipe",{exact:true});
-      await expect.poll(()=>teamFilter.locator("option").count()).toBe(3);
+      await expect.poll(()=>teamFilter.locator("option").count()).toBe(4);
       expect(await teamFilter.locator("option").allTextContents()).not.toContain("LAB-OTHER — Equipe fora do escopo");
       await teamFilter.selectOption(String(team.id));
       stage="central synthetic incident row";
@@ -266,6 +268,12 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
               return {status:response.status,code:body?.error?.json?.data?.code??null,hasResult:!!body?.result,codes:Array.isArray(rows)?rows.map((row:any)=>row.incident.code):[]};
             },id);
           }
+          const unassignedDenied=await scoped.page.evaluate(async()=>{
+            const input=encodeURIComponent(JSON.stringify({json:{page:1,pageSize:20,unassignedOnly:true}}));
+            const response=await fetch("/api/trpc/incidents.list?input="+input,{credentials:"same-origin"});const payload=await response.json();
+            return {status:response.status,code:payload?.error?.json?.data?.code??null,hasResult:!!payload?.result};
+          });
+          expect(unassignedDenied).toEqual({status:403,code:"FORBIDDEN",hasResult:false});
           if(testActor.allowed){
             await scoped.page.getByRole("button",{name:"Ocorrências",exact:true}).click();
             await scoped.page.getByRole("heading",{name:"Ocorrências",exact:true}).waitFor();
@@ -299,7 +307,7 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         await workflow.page.getByRole("button",{name:"Ocorrências",exact:true}).click();
         await workflow.page.getByRole("heading",{name:"Ocorrências",exact:true}).waitFor();
         const selector=workflow.page.getByLabel("Equipe",{exact:true});
-        await expect.poll(()=>selector.locator("option").count()).toBe(3);
+        await expect.poll(()=>selector.locator("option").count()).toBe(4);
         await selector.selectOption(String(team.id));
         await workflow.page.locator("tbody tr").filter({hasText:"TREINO-001"}).waitFor();
         stage="O03 real create";
@@ -324,27 +332,46 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         console.log("AXD_316_O03_CREATE_TRIAGE_PERSISTED_PASS");
         stage="O03 created incident discoverable in authorized queue";
         const createdRow=workflow.page.locator("tbody tr").filter({hasText:created.code});
-        // No global-role bypass: existing team-filter and unfiltered behavior are tested as presented to the operator.
-        await selector.selectOption("all");
-        const explicitScopeAlert=workflow.page.getByRole("alert").filter({hasText:"Selecione uma equipe dentro do seu escopo"});
-        await Promise.race([createdRow.waitFor({state:"visible"}),explicitScopeAlert.waitFor({state:"visible"})]);
-        const navigatedThroughQueue=await createdRow.isVisible();
-        if(navigatedThroughQueue){
-          await expect.poll(()=>createdRow.innerText()).toContain("Em triagem");
-          await capture(workflow.page,"O03","central",createdRow);
-          await createdRow.click();
-        }else{
-          expect(await explicitScopeAlert.isVisible()).toBe(true);
-          failures.push("O03 created incident not discoverable: explicit team required although incident is unassigned");
-          console.log("AXD_316_O03_UNASSIGNED_QUEUE_BLOCKED");
-          // Independent authorized detail check; do not claim navigation via the queue succeeded.
-          await workflow.page.goto(workflow.origin+"/ocorrencias/"+created.id,{waitUntil:"domcontentloaded"});
-        }
+        // An explicit unassigned-only queue, never an unrestricted organizational/tenant bypass.
+        await selector.selectOption("unassigned");
+        await createdRow.waitFor({state:"visible"});
+        await expect.poll(()=>createdRow.innerText()).toContain("Em triagem");
+        expect(await workflow.page.locator("tbody tr").filter({hasText:"TREINO-001"}).count()).toBe(0);
+        expect(await workflow.page.locator("tbody tr").filter({hasText:"TREINO-EXTERNA"}).count()).toBe(0);
+        const unassignedResult=await workflow.page.evaluate(async(teamId:number)=>{
+          async function list(params:Record<string,unknown>){
+            const input=encodeURIComponent(JSON.stringify({json:{page:1,pageSize:20,...params}}));
+            const response=await fetch("/api/trpc/incidents.list?input="+input,{credentials:"same-origin"});const payload=await response.json();
+            const rows=payload?.result?.data?.json?.rows;
+            return {status:response.status,code:payload?.error?.json?.data?.code??null,codes:Array.isArray(rows)?rows.map((row:any)=>row.incident.code):[]};
+          }
+          return {unassigned:await list({unassignedOnly:true}),combined:await list({unassignedOnly:true,teamId}),snapshot:await list({unassignedOnly:true,snapshot:true})};
+        },team.id);
+        expect(unassignedResult.unassigned).toEqual({status:200,code:null,codes:[created.code]});
+        expect(unassignedResult.combined.status).toBe(400);
+        expect(unassignedResult.snapshot.status).toBe(400);
+        console.log("AXD_319_UNASSIGNED_QUEUE_ISOLATION_PASS");
+        await capture(workflow.page,"O03","central",createdRow);
+        workflow.page.on("response",async(response:any)=>{
+          try{
+            const methods=new URL(response.url()).pathname.split("/").at(-1)?.split(",")??[];
+            for(const method of ["incidents.get","incidents.timeline"]){
+              const index=methods.indexOf(method);if(index<0)continue;
+              const body=await response.json();const item=Array.isArray(body)?body[index]:body;
+              const code=item?.error?.json?.data?.code;
+              console.log("AXD_319_DETAIL "+method+" status="+response.status()+" code="+(typeof code==="string"&&/^[A-Z_]+$/.test(code)?code:"none"));
+            }
+          }catch{console.log("AXD_319_DETAIL response-unavailable");}
+        });
+        await createdRow.click();
         stage="O04 real authorized detail";
+        stage="O04 detail heading";
         await workflow.page.getByRole("heading",{name:category,exact:true}).waitFor();
+        stage="O04 timeline heading";
         await workflow.page.getByRole("heading",{name:"Cronologia",exact:true}).waitFor();
+        stage="O04 edit button";
         await workflow.page.getByRole("button",{name:"Editar dados",exact:true}).waitFor();
-        await capture(workflow.page,"O04","central",workflow.page.getByRole("heading",{name:"Cronologia",exact:true}),navigatedThroughQueue?undefined:"triagem; URL autorizada direta para diagnóstico, não navegação pela fila");
+        await capture(workflow.page,"O04","central",workflow.page.getByRole("heading",{name:"Cronologia",exact:true}));
         stage="O05 real triage transition";
         await workflow.page.getByRole("button",{name:"Atualizar situação",exact:true}).click();
         const transitionDialog=workflow.page.getByRole("dialog");
@@ -353,7 +380,7 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         await transitionDialog.getByPlaceholder("Informe o motivo ou a atualização relevante.").fill("Encaminhamento sintético de triagem.");
         const confirm=transitionDialog.getByRole("button",{name:"Confirmar alteração",exact:true});
         await expect.poll(()=>confirm.isEnabled()).toBe(true);
-        await capture(workflow.page,"O05","central",confirm,navigatedThroughQueue?undefined:"triagem; diálogo autorizado aberto via rota diagnóstica; antes de confirmar");
+        await capture(workflow.page,"O05","central",confirm);
         await confirm.click();
         await transitionDialog.waitFor({state:"hidden"});
         await expect.poll(async()=>(await readCreated())[0]?.status).toBe("aguardando_despacho");
@@ -378,6 +405,13 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       const company=mobile.page.locator("#organization");
       await company.waitFor();
       if(await company.inputValue()!==String(org.id))await company.selectOption(String(org.id));
+      const agentUnassigned=await mobile.page.evaluate(async()=>{
+        const input=encodeURIComponent(JSON.stringify({json:{page:1,pageSize:20,unassignedOnly:true}}));
+        const response=await fetch("/api/trpc/incidents.list?input="+input,{credentials:"same-origin"});
+        const body=await response.json();return {status:response.status,code:body?.error?.json?.data?.code??null,hasResult:!!body?.result};
+      });
+      expect(agentUnassigned).toEqual({status:403,code:"FORBIDDEN",hasResult:false});
+      console.log("AXD_319_AGENT_UNASSIGNED_DENIAL_PASS");
       stage="mobile assigned incident";
       const card=mobile.page.locator("button.incident-card");
       await expect.poll(()=>card.count(),{timeout:15000}).toBe(1);
