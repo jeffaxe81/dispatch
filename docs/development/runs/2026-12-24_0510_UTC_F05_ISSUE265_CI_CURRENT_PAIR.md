@@ -20,3 +20,15 @@ Validação estática local via PyYAML: antes, pager não correspondia a paths e
 ## Gates
 
 Main Central `288f6addecc72296ebfc802a0d4dafbdeade29b5` e Mobile `e1cc3738fbe33140b11e629238a812491c754f5f` preservadas. Não há merge/deploy. #265 permanece com store por processo, validação de capacidade externa/multi-instância e aceite institucional pendentes; #4/#5/#32 aguardam requisitos físicos/externos; #253/#266 aguardam homologação operacional. **NO_GO produção**.
+
+## Adendo: CI HTTPS concluída
+
+[51515338480/job 159206206286](https://github.com/jeffaxe81/dispatch/actions/runs/51515338480/job/159206206286) **SUCCESS**, 1/1 teste de integração, certificado validado, MySQL 8.4 e browser real. Logs em 24/12/2026 05:11 UTC:
+- AXD_265_FROZEN_201_INSERT_101_PASS
+- AXD_265_CURSOR_SCOPE_TAMPER_PASS
+- AXD_265_FRESH_302_PASS
+- AXD_265_REVOKE_BETWEEN_PAGES_PASS
+- AXD_265_CURSOR_HTTPS_PASS
+- AXD_265_HTTPS_PAIR_PASS central=149f32731f31d0a11a262a845de634d87d4a9051 mobile=310dc71d6b10325cc684e16c2dc600c3748dfecc harness=149f32731f31d0a11a262a845de634d87d4a9051
+
+Gate de laboratório #265 reconfirmado no candidato corrigido. A capacidade específica foi validada em 12 testes do pager; não houve ensaio real multi-instância/carga ou aceite externo. Sem merge/deploy. NO_GO.
