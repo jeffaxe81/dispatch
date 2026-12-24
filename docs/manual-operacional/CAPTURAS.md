@@ -1,10 +1,10 @@
 # #316 — Matriz de capturas autênticas
 
-**24/12/2026 — planejamento e executor inicial; 0 capturas revisadas nesta revisão.** A primeira bateria automatizada usa UI efetivamente compilada, backend rootRouter, TLS local confiável e MySQL 8.4 descartável, sem ambiente do cliente. O APK é uma bateria distinta. Não usar imagens geradas, HTML reconstruído, maquetes, CSS isolado nem capturas de produção.
+**24/12/2026 — revisão documental após lote parcial: 6/34 IDs-base com capturas verificadas na revisão PDF 0.2; 28 IDs-base sem imagem e variantes pendentes.** A primeira bateria automatizada usa UI efetivamente compilada, backend rootRouter, TLS local confiável e MySQL 8.4 descartável, sem ambiente do cliente. O APK é uma bateria distinta. Não usar imagens geradas, HTML reconstruído, maquetes, CSS isolado nem capturas de produção.
 
 | ID | Aplicação / tela observada | Controle / marcação a destacar | Situação |
 | --- | --- | --- | --- |
-| C01 | Central /login | Entrar; Usuário e Senha vazios | CI lote 1, pendente |
+| C01 | Central /login | Entrar; Usuário e Senha vazios | Verificada — lote parcial 51572333799 |
 | C02 | Central seleção de organização | Selecione a empresa ativa / Empresa ativa | Pendente |
 | O01 | Central /ocorrencias | Nova ocorrência | CI lote 1, pendente |
 | O02 | Central formulário de ocorrência | campos obrigatórios e Criar ocorrência | CI lote 1, pendente (sem gravar) |
@@ -16,12 +16,12 @@
 | D03 | Detalhe | Despachar equipe / Confirmar despacho | Pendente |
 | D04 | Detalhe pós-recusa | Despacho atual e Cronologia | Pendente |
 | D05 | Fila / detalhe final | concluída e histórico | Pendente |
-| M01 | PWA viewport móvel | Entrar, campos vazios | CI lote 1, pendente |
-| M02 | PWA | Empresa ativa | CI lote 1, pendente |
-| M03 | PWA | cartão e filtros de ocorrências carregadas | CI lote 1, pendente |
+| M01 | PWA viewport móvel | Entrar, campos vazios | Verificada — PWA, não APK |
+| M02 | PWA | Empresa ativa | Verificada — PWA, não C02 |
+| M03 | PWA | cartão e filtros de ocorrências carregadas | Verificada — estado semeado |
 | M04 | PWA despachada | Aceitar despacho / Recusar | Pendente |
-| M05 | PWA aceita/em atendimento/pausada | Registro, Iniciar/Retomar, Pausar | CI lote 1: aceita apenas, pendente; outros estados pendentes |
-| M06 | PWA | Compartilhar localização enquanto o aplicativo estiver ativo | CI lote 1: controle sem transmitir, pendente |
+| M05 | PWA aceita/em atendimento/pausada | Registro, Iniciar/Retomar, Pausar | Verificada em aceita, sem transição; pausa/retomada pendentes |
+| M06 | PWA | Compartilhar localização enquanto o aplicativo estiver ativo | Verificada — controle sem transmissão |
 | M07 | PWA em atendimento | Concluir + confirmação / eventual requisito de formulário | Pendente |
 | M08 | Central /agente em dispositivo móvel | Evidências e formulário exigido | Pendente |
 | M09 | Central /agente ou /equipes | jornada; Sair | Pendente |
@@ -51,7 +51,7 @@ Exceções: X01 falta de rede, X02 recusa, X03 revogação/expiração, X04 GPS 
 6. Relacionar cada imagem ao ID no [manual](README.md). Uso somente após aprovação de revisão visual e segurança, não apenas CI verde. Publicar PDF e ajuda somente após aceite expresso, sem merge/deploy. Se uma tela não existir ou não estiver autorizada, documentar limitação, jamais inventar captura.
 
 ## Critério de pronto
-Todos os passos e exceções aplicáveis têm evidência e revisão humana, em versão identificada, capturas legíveis, sem dados pessoais, possíveis erros e próximo passo. PDF revisado com índice, fluxos e instruções por tela; versão fonte e imagens associadas. PDF permanece pendente enquanto não houver imagens verificadas. NO_GO de produção independente deste roteiro.
+Todos os passos e exceções aplicáveis têm evidência e revisão humana, em versão identificada, capturas legíveis, sem dados pessoais, possíveis erros e próximo passo. PDF revisado com índice, fluxos e instruções por tela; versão fonte e imagens associadas. PDF de revisão 0.2 existe; edição definitiva permanece pendente até completar e revisar as evidências. NO_GO de produção independente deste roteiro.
 
 
 
@@ -59,3 +59,17 @@ Todos os passos e exceções aplicáveis têm evidência e revisão humana, em v
 - [51571091933](https://github.com/jeffaxe81/dispatch/actions/runs/51571091933): falha C01, sem upload.
 - [51571576221](https://github.com/jeffaxe81/dispatch/actions/runs/51571576221): C01 gerada, timeout na espera da linha sintética da Central. Upload ignorado pela regra anterior. Nenhuma captura revisada.
 - Próxima bateria: fluxos independentes e publicação parcial autenticada por manifesto/checksums, somente para revisão. O lote incompleto mantém FAIL.
+
+- [51572333799](https://github.com/jeffaxe81/dispatch/actions/runs/51572333799): FAIL na fila Central (BAD_REQUEST); [artefato 17762248732](https://github.com/jeffaxe81/dispatch/actions/runs/51572333799/artifacts/17762248732) contém seis PNGs conferidos na revisão PDF 0.2. Central 03229296f1a8d4622a96719e3d3e91c3e005c1be; Mobile a4c296ae9de2ae26cafe08d6312e64ad381f8920; MySQL 8.4.13. A correção da fila pertence à [#317](https://github.com/jeffaxe81/dispatch/issues/317), aberta. O artefato tem retenção de 14 dias; preservar os originais autorizados antes de expirar.
+
+### Próximo lote visual independente da fila
+
+| ID | Estado / alvo | Limite da evidência |
+| --- | --- | --- |
+| M04 | despachada; botões **Aceitar despacho** e **Recusar** | Estado semeado; não comprova resposta do servidor |
+| M05-pausa | em atendimento; **Pausar** | Estado semeado; não comprova transição |
+| M05-retomada | pausada; **Iniciar/Retomar** | Estado semeado; não comprova transição |
+| M07 | em atendimento; **Concluir** | Estado semeado; não comprova conclusão/formulário |
+| M10-config | **Persistência opcional**, controles de resumo | Não comprova falta de rede, recuperação ou persistência efetiva |
+
+A captura dessas variantes não deve depender do sucesso da fila da Central. Executar em contextos separados, com estado sintético identificado, sem alterar permissões operacionais nem aceitar, recusar, iniciar, pausar, concluir ou enviar GPS apenas para produzir uma imagem. Registrar novas capturas somente após CI, manifesto, integridade e revisão visual. M04/M07 podem acrescentar cobertura-base visual; variantes de M05 e M10-config não elevam a cobertura-base por si mesmas. Manter #316 e #317 abertas e NO_GO.
