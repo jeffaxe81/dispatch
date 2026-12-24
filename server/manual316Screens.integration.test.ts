@@ -214,6 +214,22 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       expect(await teamFilter.inputValue()).toBe(String(team.id));
       await central.page.locator("tbody tr").filter({hasText:"TREINO-001"}).waitFor();
       console.log("AXD_317_SCOPED_OPERATOR_EXPLICIT_TEAM_AND_FOREIGN_DENIAL_PASS");
+      // Visual regression detected in O01: manual mode must not advertise polling.
+      stage="central refresh mode label";
+      const refreshMode=central.page.getByRole("combobox",{name:"Intervalo de atualização automática"});
+      await refreshMode.click();
+      await central.page.getByRole("option",{name:"Somente manual",exact:true}).click();
+      await central.page.getByText("Atualização manual",{exact:true}).waitFor();
+      expect(await central.page.getByText("Atualização automática",{exact:true}).count()).toBe(0);
+      await refreshMode.click();
+      await central.page.getByRole("option",{name:"A cada 10 segundos",exact:true}).click();
+      await central.page.getByText("Atualização automática",{exact:true}).waitFor();
+      expect(await central.page.getByText("Atualização manual",{exact:true}).count()).toBe(0);
+      await refreshMode.click();
+      await central.page.getByRole("option",{name:"Somente manual",exact:true}).click();
+      await central.page.getByText("Atualização manual",{exact:true}).waitFor();
+      expect(await central.page.getByText("Atualização automática",{exact:true}).count()).toBe(0);
+      console.log("AXD_318_REFRESH_MODE_LABEL_PASS");
       const newIncident=central.page.getByRole("button",{name:"Nova ocorrência",exact:true});
       await capture(central.page,"O01","central",newIncident);
       stage="central form";
