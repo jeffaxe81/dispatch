@@ -115,6 +115,7 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       const agent=await actor("agente","Agente de treinamento",["occurrences.view","occurrences.transition","occurrences.close"]);
       const teamOperator=await actor("operador","Operador de equipe sintética",["occurrences.view","teams.view"],"team_operator","equipe");
       const deniedOperator=await actor("operador","Operador sem consulta de ocorrências",["teams.view"],"denied_operator");
+      const workflowOperator=await actor("operador","Operador de fluxo sintético",["occurrences.view","occurrences.create","occurrences.edit","occurrences.transition","teams.view"],"workflow_operator");
       const [incident]=await db.insert(incidents).values({
         code:"TREINO-001",status:"aceita",priority:"media",category:"Atendimento demonstrativo",
         description:"Ocorrência fictícia para instrução.",address:"Local fictício — treinamento",
@@ -284,6 +285,82 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         }catch(error){reportFailure(error);}
         finally{await scopeContext?.close();}
       }
+      // O03–O05: real create/triage in the isolated database, with permission limited to this organization.
+      let workflowContext:any;
+      try{
+        stage="O03 operator login";
+        const workflow=await open(process.env.AXE_316_CENTRAL_DIST!,1440,1000);
+        workflowContext=workflow.context;
+        await workflow.page.goto(workflow.origin+"/login");
+        await expect.poll(()=>workflow.page.getByRole("button",{name:"Entrar",exact:true}).isEnabled()).toBe(true);
+        await login(workflow.page,workflowOperator.username);
+        await expect.poll(async()=>Boolean((await workflow.context.cookies(workflow.origin)).find((c:any)=>c.name===COOKIE_NAME&&c.secure&&c.httpOnly)),{timeout:15000}).toBe(true);
+        await workflow.page.goto(workflow.origin+"/",{waitUntil:"domcontentloaded"});
+        await workflow.page.getByRole("button",{name:"Ocorrências",exact:true}).click();
+        await workflow.page.getByRole("heading",{name:"Ocorrências",exact:true}).waitFor();
+        const selector=workflow.page.getByLabel("Equipe",{exact:true});
+        await expect.poll(()=>selector.locator("option").count()).toBe(3);
+        await selector.selectOption(String(team.id));
+        await workflow.page.locator("tbody tr").filter({hasText:"TREINO-001"}).waitFor();
+        stage="O03 real create";
+        await workflow.page.getByRole("button",{name:"Nova ocorrência",exact:true}).click();
+        const createDialog=workflow.page.getByRole("dialog");
+        const category="Teste de triagem do manual";
+        await createDialog.getByLabel("Tipificação").fill(category);
+        await createDialog.getByLabel("Local da ocorrência").fill("Local fictício — laboratório");
+        await createDialog.getByLabel("Latitude",{exact:true}).fill("0");
+        await createDialog.getByLabel("Longitude",{exact:true}).fill("0");
+        await createDialog.getByLabel("Descrição inicial").fill("Ocorrência sintética registrada no laboratório isolado.");
+        await createDialog.getByRole("button",{name:"Criar ocorrência",exact:true}).click();
+        await createDialog.waitFor({state:"hidden"});
+        const readCreated=()=>db.select().from(incidents).where(eq(incidents.category,category));
+        await expect.poll(async()=>(await readCreated()).length).toBe(1);
+        const [created]=await readCreated();
+        expect(created.status).toBe("triagem");
+        expect(created.assignedTeamId).toBeNull();
+        expect(created.createdByUserId).toBe(workflowOperator.id);
+        const ownership=await db.select().from(incidentTenantScopes).where(eq(incidentTenantScopes.incidentId,created.id));
+        expect(ownership.map(row=>row.organizationId)).toEqual([org.id]);
+        console.log("AXD_316_O03_CREATE_TRIAGE_PERSISTED_PASS");
+        stage="O03 created incident discoverable in authorized queue";
+        const createdRow=workflow.page.locator("tbody tr").filter({hasText:created.code});
+        // No global-role bypass: existing team-filter and unfiltered behavior are tested as presented to the operator.
+        await selector.selectOption("all");
+        const explicitScopeAlert=workflow.page.getByRole("alert").filter({hasText:"Selecione uma equipe dentro do seu escopo"});
+        await Promise.race([createdRow.waitFor({state:"visible"}),explicitScopeAlert.waitFor({state:"visible"})]);
+        const navigatedThroughQueue=await createdRow.isVisible();
+        if(navigatedThroughQueue){
+          await expect.poll(()=>createdRow.innerText()).toContain("Em triagem");
+          await capture(workflow.page,"O03","central",createdRow);
+          await createdRow.click();
+        }else{
+          expect(await explicitScopeAlert.isVisible()).toBe(true);
+          failures.push("O03 created incident not discoverable: explicit team required although incident is unassigned");
+          console.log("AXD_316_O03_UNASSIGNED_QUEUE_BLOCKED");
+          // Independent authorized detail check; do not claim navigation via the queue succeeded.
+          await workflow.page.goto(workflow.origin+"/ocorrencias/"+created.id,{waitUntil:"domcontentloaded"});
+        }
+        stage="O04 real authorized detail";
+        await workflow.page.getByRole("heading",{name:category,exact:true}).waitFor();
+        await workflow.page.getByRole("heading",{name:"Cronologia",exact:true}).waitFor();
+        await workflow.page.getByRole("button",{name:"Editar dados",exact:true}).waitFor();
+        await capture(workflow.page,"O04","central",workflow.page.getByRole("heading",{name:"Cronologia",exact:true}),navigatedThroughQueue?undefined:"triagem; URL autorizada direta para diagnóstico, não navegação pela fila");
+        stage="O05 real triage transition";
+        await workflow.page.getByRole("button",{name:"Atualizar situação",exact:true}).click();
+        const transitionDialog=workflow.page.getByRole("dialog");
+        await transitionDialog.getByRole("combobox").click();
+        await workflow.page.getByRole("option",{name:"Aguardando despacho",exact:true}).click();
+        await transitionDialog.getByPlaceholder("Informe o motivo ou a atualização relevante.").fill("Encaminhamento sintético de triagem.");
+        const confirm=transitionDialog.getByRole("button",{name:"Confirmar alteração",exact:true});
+        await expect.poll(()=>confirm.isEnabled()).toBe(true);
+        await capture(workflow.page,"O05","central",confirm,navigatedThroughQueue?undefined:"triagem; diálogo autorizado aberto via rota diagnóstica; antes de confirmar");
+        await confirm.click();
+        await transitionDialog.waitFor({state:"hidden"});
+        await expect.poll(async()=>(await readCreated())[0]?.status).toBe("aguardando_despacho");
+        await workflow.page.getByText("Encaminhamento sintético de triagem.",{exact:false}).first().waitFor();
+        console.log("AXD_316_O05_TRIAGE_TRANSITION_PERSISTED_PASS");
+      }catch(error){reportFailure(error);}
+      finally{await workflowContext?.close();}
       // Run the independent Mobile path even when the Central capture stops.
       let mobileContext:any;
       try{
@@ -365,7 +442,7 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       await writeManifest();
       stage="batch completeness";
       expect(failures).toEqual([]);
-      expect(captures.map(c=>c.id)).toEqual(["C01","O01","O02","M01","M02","M03","M05","M06","M10-config","M04","M05-pausa","M07","M05-retomada"]);
+      expect(captures.map(c=>c.id)).toEqual(["C01","O01","O02","O03","O04","O05","M01","M02","M03","M05","M06","M10-config","M04","M05-pausa","M07","M05-retomada"]);
       await writeManifest(true);
       console.log("AXD_316_CAPTURE_BATCH2_PASS");
     }catch(error){
