@@ -1,0 +1,9 @@
+# 24/12/2026 — F15/#316: redação e primeira bateria de capturas
+Branch: integration/master-30-frentes (Central / Mobile). Baselines Central b61dc6a45972fb9597074ada2165a26582f39cac e Mobile a4c296ae9de2ae26cafe08d6312e64ad381f8920.
+
+Objetivo: manual de operação por perfil e situação, prints autênticos, sem alterar negócios. Levantamento das rotas reais e componentes (App, TenantBoundaryShell, LoginPage, IncidentsPage, IncidentDetailPage, KanbanPage, AgentPage, TeamsPage, WorkShiftOperations, DashboardsReportsPage, AdminPage, AccessScopesPage, RolesPermissionsPage, UsersAccessPage, VehiclesPage, ManualsHelpPage; Mobile App, manual de trilhas, gates). 
+- docs/manual-operacional/README.md: revisão 0.1, seis diagramas Mermaid, procedimentos com IDs por perfil e exceções, distinção PWA/Android debug.
+- docs/manual-operacional/CAPTURAS.md: matriz e critérios de captura, proveniência, sanitização e revisão.
+- server/manual316Screens.integration.test.ts e .github/workflows/manual316-captures.yml: primeira bateria visual, reaproveitando R004 com CA confiável e MySQL 8.4 descartável. Central e Mobile compilados, login real, oito imagens planejadas (C01, O01, O02, M01, M02, M03, M05, M06), manifestos e checksums; estado semeado não comprova transição operacional. Browser móvel não equivale a APK/aparelho real. Não altera runtime.
+- Validação local: checagem estática de sintaxe do teste e YAML, IDs/diagramas e guardas de segurança. Sem checkout completo, Docker/MySQL nem ADB neste executor. Teste integral/CI e screenshots aguardam execução e revisão; não apresentados como PASS.
+- Aceite pendente: lotes restantes dos perfis, capturas físicas Android e exceções, anotação, PDF ilustrado, aceite humano, inclusão em Manuais e Ajuda após aprovação. Não fechar #316. NO_GO; sem merge/deploy.

@@ -332,3 +332,7 @@ CI no SHA corretivo: [Qualidade](https://github.com/jeffaxe81/dispatch/actions/r
 
 
 - 24/12/2026 BRT — F06/#266 [timeout de admissão GPS](runs/2026-12-24_104057_UTC_F06_ISSUE266_GPS_ADMISSION_TIMEOUT.md): correção `874a5d1b50a6a3496443f3ba6b7e7b5ec1fad78b`; falha reproduzida localmente (1/1 FAIL por espera indefinida), após 4/4 PASS em Node 24 com fontes reais e reserva simulada. Timeout HTTP 5 s, sem iniciar outra reserva pendente; concessão tardia descartada, sem reembolso. [Qualidade 51567750269](https://github.com/jeffaxe81/dispatch/actions/runs/51567750269) na fila na coleta; MySQL integrado e CI final PENDING. Política LGPD/retenção autorizada, aparelho físico, domínio e aceite permanecem pendentes. Sem merge/deploy, NO_GO.
+
+
+## 24/12/2026 BRT — F15/#316: manual por perfil e capturas reais
+[Registro](runs/2026-12-24_ISSUE316_MANUAL_OPERACIONAL.md). [Manual preliminar](../manual-operacional/README.md) e [matriz de capturas](../manual-operacional/CAPTURAS.md). Baselines Central b61dc6a, Mobile a4c296a. Seis diagramas, 32 IDs de passos por perfil + entrada comum e exceções; revisão estática concluída. Executor visual inicial isolado de oito PNGs por CI com rootRouter, TLS e MySQL 8.4, sem gravação da ocorrência nem GPS; resultado integral e revisão de imagens PENDING. Próximo: consultar workflow #316, corrigir eventual falha comprovada, capturar estados/lotes restantes e APK em emulador/aparelho, anotar imagens reais, PDF e aprovação; publicar na ajuda só após aceite de Jefferson. Main preservada, NO_GO.

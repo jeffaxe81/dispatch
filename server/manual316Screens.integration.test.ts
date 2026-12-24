@@ -1,0 +1,205 @@
+import { afterAll, describe, expect, it } from "vitest";
+import { randomBytes, createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fork, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { createConnection, type RowDataPacket } from "mysql2/promise";
+import { drizzle } from "drizzle-orm/mysql2";
+import { migrate } from "drizzle-orm/mysql2/migrator";
+import { eq } from "drizzle-orm";
+import { users, teams, organizations, accessRoles, accessPermissions, rolePermissions,
+  incidents } from "../drizzle/schema";
+import { incidentTenantScopes } from "../drizzle/tenantScopeSchema";
+import { hashLocalPassword } from "./localAuth";
+import { assignUserRole, setDbForTesting } from "./dbLegacy";
+
+const enabled=process.env.AXE_316_CAPTURE==="1";
+function settings(){
+  const u=new URL(process.env.AXE_R004_MYSQL_TEST_DATABASE_URL??"");
+  if(process.env.CI!=="true"||process.env.NODE_ENV!=="test"||process.env.AXE_RUNTIME_ENV!=="homologation"||
+    process.env.AXE_R004_MYSQL_TESTS!=="true"||!enabled||
+    u.protocol!=="mysql:"||u.hostname!=="127.0.0.1"||u.pathname!=="/dispatch_r004_homologation"||
+    u.username!=="r004_test"||!u.password||u.search||u.hash||!process.env.AXE_V8_TLS_DIR||
+    !process.env.AXE_V8_BROWSER_DIST||!process.env.AXE_FIELD_BROWSER||!process.env.AXE_FIELD_CHROME||
+    !process.env.NODE_EXTRA_CA_CERTS||!process.env.AXE_316_CENTRAL_DIST||!process.env.AXE_316_OUTPUT||!process.env.EXPECTED_CENTRAL_SHA||!process.env.EXPECTED_MOBILE_SHA)throw new Error("Dedicated HTTPS manual lab required");
+  return {host:u.hostname,port:Number(u.port||3306),user:u.username,password:decodeURIComponent(u.password),
+    database:"dispatch_r004_homologation",timezone:"Z",connectTimeout:10000,multipleStatements:false};
+}
+function startProbe(browserDist: string){
+  const child=fork(fileURLToPath(new URL("./test/r004HttpProbe.ts",import.meta.url)),[],{
+    execArgv:["--import","tsx"],stdio:["ignore","ignore","inherit","ipc"],
+    env:{PATH:process.env.PATH,HOME:process.env.HOME,NODE_ENV:"test",AXE_RUNTIME_ENV:"homologation",
+      DISPATCH_INCIDENT_SNAPSHOT_ENABLED:"1",AXE_R004_MYSQL_TESTS:"true",AXE_R004_MYSQL_TEST_DATABASE_URL:process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
+      DATABASE_URL:process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,JWT_SECRET:process.env.JWT_SECRET,
+      AXE_V8_TLS_DIR:process.env.AXE_V8_TLS_DIR,AXE_V8_BROWSER_DIST:browserDist}
+  });
+  const ready=new Promise<number>((resolve,reject)=>{
+    const finish=(err?:Error,port?:number)=>{
+      clearTimeout(timer);child.off("message",message);child.off("exit",fail);child.off("error",fail);
+      if(err)reject(err);else resolve(port!);
+    };
+    const fail=()=>finish(new Error("HTTPS probe did not start"));
+    const message=(m:any)=>{
+      if(m?.type==="ready"&&m.pid===child.pid&&Number.isInteger(m.port)&&m.port>0&&m.port<65536)finish(undefined,m.port);
+    };
+    const timer=setTimeout(fail,15000);
+    child.on("message",message);child.once("exit",fail);child.once("error",fail);
+  });
+  return {child,ready};
+}
+async function stopProbe(child:ChildProcess){
+  if(child.exitCode!==null||child.signalCode!==null)return;
+  await new Promise<void>(resolve=>{
+    const timer=setTimeout(()=>child.kill("SIGKILL"),3000);
+    child.once("exit",()=>{clearTimeout(timer);resolve();});
+    child.kill("SIGTERM");
+  });
+}
+
+// Capture the real compiled applications via the existing R004 HTTPS/rootRouter/MySQL test-only probe.
+// This is visual evidence from seeded synthetic data, not a release gate or physical Android test.
+describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()=>{
+  afterAll(()=>setDbForTesting(null));
+  it("captures the first eight views without exposing credentials or using production data",async()=>{
+    const dbClient=await createConnection(settings());
+    const db=drizzle({client:dbClient});
+    const children:ChildProcess[]=[];
+    const captures:Record<string,unknown>[]=[];
+    let stage="database",browser:any;
+    const out=process.env.AXE_316_OUTPUT!;
+    try{
+      await dbClient.query("SET SESSION time_zone = '+00:00'");
+      const [version]=await dbClient.query<RowDataPacket[]>("SELECT DATABASE() AS db, VERSION() AS version");
+      expect(version[0].db).toBe("dispatch_r004_homologation");
+      expect(String(version[0].version)).toMatch(/^8\.4\./);
+      const [tables]=await dbClient.query<RowDataPacket[]>("SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=DATABASE()");
+      expect(Number(tables[0].n)).toBe(0);
+      await migrate(db,{migrationsFolder:"drizzle"});setDbForTesting(db);
+      const [org]=await db.insert(organizations).values({code:"manual_lab",name:"Empresa fictícia — treinamento"}).$returningId();
+      const [team]=await db.insert(teams).values({code:"LAB-01",name:"Equipe de treinamento",agency:"Laboratório",organizationId:org.id}).$returningId();
+      const password="Manual-only-"+randomBytes(20).toString("hex");
+      const passwordHash=await hashLocalPassword(password);
+      async function actor(role:"agente"|"operador",name:string,codes:string[]){
+        const username="manual_"+role;
+        const [user]=await db.insert(users).values({name,openId:username,username,passwordHash,operationalRole:role,
+          ...(role==="agente"?{teamId:team.id}:{})}).$returningId();
+        const [accessRole]=await db.insert(accessRoles).values({code:"manual_"+role,name,defaultScope:role==="agente"?"equipe":"organizacao"}).$returningId();
+        for(const code of codes){
+          const [existing]=await db.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,code)).limit(1);
+          const permission=existing??(await db.insert(accessPermissions).values({code,resource:code.split(".")[0],action:code.split(".")[1]}).$returningId())[0];
+          await db.insert(rolePermissions).values({roleId:accessRole.id,permissionId:permission.id});
+        }
+        await assignUserRole({userId:user.id,actorUserId:user.id,organizationId:org.id,roleId:accessRole.id,
+          ...(role==="agente"?{teamId:team.id}:{})});
+        return {id:user.id,username};
+      }
+      const operator=await actor("operador","Operador de treinamento",["occurrences.view","occurrences.create","teams.view"]);
+      const agent=await actor("agente","Agente de treinamento",["occurrences.view","occurrences.transition","occurrences.close"]);
+      const [incident]=await db.insert(incidents).values({
+        code:"TREINO-001",status:"aceita",priority:"media",category:"Atendimento demonstrativo",
+        description:"Ocorrência fictícia para instrução.",address:"Local fictício — treinamento",
+        latitude:"0",longitude:"0",assignedTeamId:team.id,createdByUserId:operator.id
+      }).$returningId();
+      await db.insert(incidentTenantScopes).values({incidentId:incident.id,organizationId:org.id});
+      await mkdir(out,{recursive:true});
+      const {chromium}=await import(process.env.AXE_FIELD_BROWSER!);
+      browser=await chromium.launch({headless:true,executablePath:process.env.AXE_FIELD_CHROME});
+      async function open(dist:string,width:number,height:number){
+        const probe=startProbe(dist);children.push(probe.child);
+        const origin="https://127.0.0.1:"+await probe.ready;
+        const context=await browser.newContext({serviceWorkers:"block",viewport:{width,height},deviceScaleFactor:1,ignoreHTTPSErrors:false});
+        await context.route("**/*",(route:any)=>route.request().url().startsWith(origin+"/")?route.continue():route.abort());
+        const page=await context.newPage();page.setDefaultTimeout(15000);
+        return {page,context,origin};
+      }
+      async function capture(page:any,id:string,app:"central"|"mobile-pwa",target:any){
+        stage="capture "+id;
+        await target.waitFor({state:"visible"});
+        await target.scrollIntoViewIfNeeded();
+        await page.evaluate(()=>document.fonts.ready);
+        await page.waitForTimeout(250);
+        const passwordExposed=await page.locator('input[type="password"]').evaluateAll((nodes:HTMLInputElement[])=>nodes.some(n=>n.value.length>0));
+        expect(passwordExposed).toBe(false);
+        const box=await target.boundingBox();
+        const viewport=page.viewportSize();
+        expect(box).not.toBeNull();
+        expect(viewport).not.toBeNull();
+        expect(box.x).toBeGreaterThanOrEqual(0);expect(box.y).toBeGreaterThanOrEqual(0);
+        expect(box.x+box.width).toBeLessThanOrEqual(viewport.width+1);
+        expect(box.y+box.height).toBeLessThanOrEqual(viewport.height+1);
+        const file=id+".png";
+        const data:Buffer=await page.screenshot({path:join(out,file),animations:"disabled"});
+        captures.push({id,app,file,viewport,targetBox:box,sha256:createHash("sha256").update(data).digest("hex"),bytes:data.length,capturedAtUtc:new Date().toISOString()});
+      }
+      async function login(page:any,username:string){
+        await page.locator('input[autocomplete="username"]').fill(username);
+        await page.locator('input[autocomplete="current-password"]').fill(password);
+        await page.getByRole("button",{name:"Entrar",exact:true}).click();
+      }
+      stage="central login";
+      const central=await open(process.env.AXE_316_CENTRAL_DIST!,1440,1000);
+      const centralNav=await central.page.goto(central.origin+"/login");
+      expect(centralNav.status()).toBe(200);expect(await centralNav.securityDetails()).not.toBeNull();
+      const enter=central.page.getByRole("button",{name:"Entrar",exact:true});
+      await expect.poll(()=>enter.isEnabled(),{timeout:15000}).toBe(true);
+      await capture(central.page,"C01","central",enter);
+      await login(central.page,operator.username);
+      await central.page.waitForURL(central.origin+"/");
+      await central.page.reload();
+      const menu=central.page.getByRole("button",{name:"Ocorrências",exact:true});
+      await menu.click();
+      await central.page.getByRole("heading",{name:"Ocorrências",exact:true}).waitFor();
+      await central.page.locator("tbody tr").filter({hasText:"TREINO-001"}).waitFor();
+      const newIncident=central.page.getByRole("button",{name:"Nova ocorrência",exact:true});
+      await capture(central.page,"O01","central",newIncident);
+      await newIncident.click();
+      const dialog=central.page.getByRole("dialog");
+      await dialog.getByLabel("Tipificação").fill("Treinamento");
+      await dialog.getByLabel("Local da ocorrência").fill("Local fictício");
+      await dialog.getByLabel("Latitude",{exact:true}).fill("0");
+      await dialog.getByLabel("Longitude",{exact:true}).fill("0");
+      await dialog.getByLabel("Descrição inicial").fill("Exemplo fictício; não enviado.");
+      await capture(central.page,"O02","central",dialog.getByRole("button",{name:"Criar ocorrência",exact:true}));
+      await dialog.getByRole("button",{name:"Cancelar",exact:true}).click();
+      await central.context.close();
+
+      stage="mobile login";
+      const mobile=await open(process.env.AXE_V8_BROWSER_DIST!,412,915);
+      const nav=await mobile.page.goto(mobile.origin+"/");
+      expect(nav.status()).toBe(200);expect(await nav.securityDetails()).not.toBeNull();
+      const mobileEnter=mobile.page.getByRole("button",{name:"Entrar",exact:true});
+      await expect.poll(()=>mobileEnter.isEnabled(),{timeout:15000}).toBe(true);
+      await capture(mobile.page,"M01","mobile-pwa",mobileEnter);
+      await login(mobile.page,agent.username);
+      const company=mobile.page.locator("#organization");
+      await company.waitFor();
+      if(await company.inputValue()!==String(org.id))await company.selectOption(String(org.id));
+      const card=mobile.page.locator("button.incident-card");
+      await expect.poll(()=>card.count(),{timeout:15000}).toBe(1);
+      await expect.poll(()=>card.innerText(),{timeout:15000}).toContain("TREINO-001");
+      await capture(mobile.page,"M02","mobile-pwa",company);
+      await capture(mobile.page,"M03","mobile-pwa",card);
+      await card.click();
+      const start=mobile.page.getByRole("button",{name:"Iniciar/Retomar",exact:true});
+      await mobile.page.locator(".note-label textarea").fill("Registro sintético de treinamento.");
+      await expect.poll(()=>start.isEnabled(),{timeout:15000}).toBe(true);
+      await capture(mobile.page,"M05","mobile-pwa",start);
+      await capture(mobile.page,"M06","mobile-pwa",mobile.page.getByLabel("Compartilhar localização enquanto o aplicativo estiver ativo"));
+      await mobile.context.close();
+      expect(captures.map(c=>c.id)).toEqual(["C01","O01","O02","M01","M02","M03","M05","M06"]);
+      // Store only raw screenshots and minimal provenance. No DOM, credentials, cookies, tokens or network logs.
+      await writeFile(join(out,"manifest.json"),JSON.stringify({schemaVersion:1,issue:316,classification:"LAB_SYNTHETIC_REAL_COMPILED_UI_NOT_RELEASE_APPROVAL",
+        centralSha:process.env.EXPECTED_CENTRAL_SHA,mobileSha:process.env.EXPECTED_MOBILE_SHA,runId:process.env.GITHUB_RUN_ID,
+        mysqlVersion:version[0].version,centralMode:"Central real HTTPS/rootRouter",mobileMode:"PWA real HTTPS/rootRouter; viewport mobile, not physical device",
+        captures},null,2)+"\n");
+      console.log("AXD_316_CAPTURE_BATCH1_PASS");
+    }catch{
+      throw new Error("AXD_316_CAPTURE_BATCH1_FAIL stage="+stage);
+    }finally{
+      await browser?.close();
+      for(const child of children)await stopProbe(child);
+      setDbForTesting(null);await dbClient.end();
+    }
+  },180000);
+});
