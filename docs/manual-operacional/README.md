@@ -15,6 +15,7 @@ Base consultada: [Central b61dc6a](https://github.com/jeffaxe81/dispatch/tree/b6
 - [Fluxo interligado](#6-fluxo-interligado)
 - [Exceções e recuperação](#7-exceções-e-recuperação)
 - [8. GIS, mapas e geolocalização](GIS-GPS.md)
+- [9. Anotações e registros operacionais](ANOTACOES-REGISTROS.md)
 - [Capturas reais e revisão](CAPTURAS.md)
 - [Roteiro de treinamento e evidência por estado](#roteiro-de-treinamento-e-evidência-por-estado)
 
@@ -231,6 +232,10 @@ O diagrama é didático; cada mutação requer validação do estado e autoriza�
 ## 8. GIS, mapas e geolocalização
 
 Consulte o [capítulo específico de GIS e GPS](GIS-GPS.md) com 12 procedimentos G01–G12, três fluxogramas, regras de qualidade e idade de posição, contingência, perfis e matriz de treinamento. M06 é a captura real disponível do controle de GPS; não comprova envio. As etapas complementares aguardam revisão visual e homologação.
+
+## 9. Anotações e registros operacionais
+
+Consulte [o capítulo de anotações](ANOTACOES-REGISTROS.md): AN01–AN09, descrição inicial, registro operacional da Central, registro do agente, cronologia, rascunho em memória, tratamento de falhas e exemplos por estado. M05 demonstra o campo na PWA, mas não comprova envio. Os demais passos aguardam revisão visual e homologação.
 
 ## Aceite do documento
 
