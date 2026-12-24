@@ -92,6 +92,8 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       await migrate(db,{migrationsFolder:"drizzle"});setDbForTesting(db);
       const [org]=await db.insert(organizations).values({code:"manual_lab",name:"Empresa fictícia — treinamento"}).$returningId();
       const [team]=await db.insert(teams).values({code:"LAB-01",name:"Equipe de treinamento",agency:"Laboratório",organizationId:org.id}).$returningId();
+      const [foreignOrg]=await db.insert(organizations).values({code:"manual_other",name:"Outra organização fictícia"}).$returningId();
+      const [foreignTeam]=await db.insert(teams).values({code:"LAB-OTHER",name:"Equipe fora do escopo",agency:"Laboratório",organizationId:foreignOrg.id}).$returningId();
       const password="Manual-only-"+randomBytes(20).toString("hex");
       const passwordHash=await hashLocalPassword(password);
       async function actor(role:"agente"|"operador",name:string,codes:string[]){
@@ -189,8 +191,26 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       });
       await menu.click();
       await central.page.getByRole("heading",{name:"Ocorrências",exact:true}).waitFor();
+      stage="central #317 explicit authorized team";
+      // Confirm the specific server rejection, not just the generic transport status.
+      await central.page.getByRole("alert").filter({hasText:"Selecione uma equipe dentro do seu escopo"}).waitFor();
+      const teamFilter=central.page.getByLabel("Equipe",{exact:true});
+      await expect.poll(()=>teamFilter.locator("option").count()).toBe(2);
+      expect(await teamFilter.locator("option").allTextContents()).not.toContain("LAB-OTHER — Equipe fora do escopo");
+      await teamFilter.selectOption(String(team.id));
       stage="central synthetic incident row";
       await central.page.locator("tbody tr").filter({hasText:"TREINO-001"}).waitFor();
+      const foreignResult=await central.page.evaluate(async(teamId:number)=>{
+        const input=encodeURIComponent(JSON.stringify({json:{page:1,pageSize:20,teamId}}));
+        const response=await fetch("/api/trpc/incidents.list?input="+input,{credentials:"same-origin"});
+        const body=await response.json();
+        return {code:body?.error?.json?.data?.code??null,hasResult:!!body?.result};
+      },foreignTeam.id);
+      expect(foreignResult).toEqual({code:"FORBIDDEN",hasResult:false});
+      await central.page.getByRole("button",{name:"Limpar",exact:true}).click();
+      expect(await teamFilter.inputValue()).toBe(String(team.id));
+      await central.page.locator("tbody tr").filter({hasText:"TREINO-001"}).waitFor();
+      console.log("AXD_317_SCOPED_OPERATOR_EXPLICIT_TEAM_AND_FOREIGN_DENIAL_PASS");
       const newIncident=central.page.getByRole("button",{name:"Nova ocorrência",exact:true});
       await capture(central.page,"O01","central",newIncident);
       stage="central form";
