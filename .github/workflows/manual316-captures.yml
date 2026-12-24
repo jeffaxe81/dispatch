@@ -117,9 +117,9 @@ jobs:
           export AXE_316_OUTPUT="$RUNNER_TEMP/manual316-captures"
           mkdir -p "$AXE_316_OUTPUT"
           corepack pnpm exec vitest run --config vitest.integration.config.ts server/manual316Screens.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/manual316.log"
-          sed -E 's/\\x1B\\[[0-9;]*[[:alpha:]]//g;s/\\r$//' "$RUNNER_TEMP/manual316.log" | grep -Fx 'AXD_316_CAPTURE_BATCH1_PASS'
+          sed -E 's/\\x1B\\[[0-9;]*[[:alpha:]]//g;s/\\r$//' "$RUNNER_TEMP/manual316.log" | grep -Fx 'AXD_316_CAPTURE_BATCH2_PASS'
           test -s "$AXE_316_OUTPUT/manifest.json"
-          test "$(find "$AXE_316_OUTPUT" -maxdepth 1 -name '*.png' | wc -l)" = 8
+          test "$(find "$AXE_316_OUTPUT" -maxdepth 1 -name '*.png' | wc -l)" = 13
       - name: Validate existing capture files against their manifest even on test failure
         if: always()
         id: verify-captures
@@ -133,13 +133,14 @@ jobs:
           import {createHash} from 'node:crypto';
           import {join} from 'node:path';
           const out=process.argv[2],m=JSON.parse(readFileSync(join(out,'manifest.json'),'utf8'));
-          const ids=['C01','O01','O02','M01','M02','M03','M05','M06'];
+          const ids=['C01','O01','O02','M01','M02','M03','M05','M06','M10-config','M04','M05-pausa','M07','M05-retomada'];
           if(m.issue!==316||!Array.isArray(m.captures)||!m.classification.endsWith('_NOT_RELEASE_APPROVAL'))throw Error('Unexpected capture manifest');
           if(m.centralSha!==process.env.EXPECTED_CENTRAL_SHA||m.mobileSha!==process.env.EXPECTED_MOBILE_SHA)throw Error('Version mismatch');
           const expected=new Set();
           for(const c of m.captures){
             if(!ids.includes(c.id)||c.file!==c.id+'.png'||expected.has(c.file))throw Error('Unexpected capture file');
             expected.add(c.file);
+            if(['M10-config','M04','M05-pausa','M07','M05-retomada'].includes(c.id)&&(!c.fixtureState||c.observedOnly!==true))throw Error('Missing visual-only fixture classification');
             const b=readFileSync(join(out,c.file));
             if(b.length!==c.bytes||createHash('sha256').update(b).digest('hex')!==c.sha256)throw Error('Capture checksum mismatch');
           }

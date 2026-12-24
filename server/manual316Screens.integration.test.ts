@@ -62,7 +62,7 @@ async function stopProbe(child:ChildProcess){
 // This is visual evidence from seeded synthetic data, not a release gate or physical Android test.
 describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()=>{
   afterAll(()=>setDbForTesting(null));
-  it("captures the first eight views without exposing credentials or using production data",async()=>{
+  it("captures original views and additional independent PWA states without exposing credentials or using production data",async()=>{
     const dbClient=await createConnection(settings());
     const db=drizzle({client:dbClient});
     const children:ChildProcess[]=[];
@@ -127,7 +127,7 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         const page=await context.newPage();page.setDefaultTimeout(15000);
         return {page,context,origin};
       }
-      async function capture(page:any,id:string,app:"central"|"mobile-pwa",target:any){
+      async function capture(page:any,id:string,app:"central"|"mobile-pwa",target:any,fixtureState?:string){
         stage="capture "+id;
         stage="capture "+id+" visible";
         await target.waitFor({state:"visible"});
@@ -150,7 +150,7 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         const file=id+".png";
         stage="capture "+id+" PNG";
         const data:Buffer=await page.screenshot({path:join(out,file),animations:"disabled"});
-        captures.push({id,app,file,viewport,targetBox:box,sha256:createHash("sha256").update(data).digest("hex"),bytes:data.length,capturedAtUtc:new Date().toISOString()});
+        captures.push({id,app,file,viewport,targetBox:box,...(fixtureState?{fixtureState,observedOnly:true}:{}),sha256:createHash("sha256").update(data).digest("hex"),bytes:data.length,capturedAtUtc:new Date().toISOString()});
         await writeManifest();
         console.log("AXD_316_CAPTURE_CREATED "+id);
       }
@@ -206,9 +206,11 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       await central.context.close();
       }catch(error){reportFailure(error);}
       // Run the independent Mobile path even when the Central capture stops.
+      let mobileContext:any;
       try{
       stage="mobile login";
       const mobile=await open(process.env.AXE_V8_BROWSER_DIST!,412,915);
+      mobileContext=mobile.context;
       const nav=await mobile.page.goto(mobile.origin+"/");
       expect(nav.status()).toBe(200);expect(await nav.securityDetails()).not.toBeNull();
       const mobileEnter=mobile.page.getByRole("button",{name:"Entrar",exact:true});
@@ -233,24 +235,68 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       await expect.poll(()=>start.isEnabled(),{timeout:15000}).toBe(true);
       await capture(mobile.page,"M05","mobile-pwa",start);
       await capture(mobile.page,"M06","mobile-pwa",mobile.page.getByLabel("Compartilhar localização enquanto o aplicativo estiver ativo"));
-      await mobile.context.close();
+      const summary=mobile.page.getByRole("heading",{name:"Persistência opcional",exact:true}).locator("..").locator("..");
+      await capture(mobile.page,"M10-config","mobile-pwa",summary,"aceita; resumo apenas exibido");
       }catch(error){reportFailure(error);}
+      finally{await mobileContext?.close();}
+      // Additional fixture states use independent browser contexts. Seeding here is
+      // deliberately NOT a user transition, and no action button is pressed.
+      const variants = [
+        {status:"despachada",views:[{id:"M04",button:"Aceitar despacho",group:true}]},
+        {status:"em_atendimento",views:[{id:"M05-pausa",button:"Pausar",group:false},{id:"M07",button:"Concluir",group:false}]},
+        {status:"pausada",views:[{id:"M05-retomada",button:"Iniciar/Retomar",group:false}]},
+      ] as const;
+      for(const fixture of variants){
+        let variantContext:any;
+        try{
+          stage="mobile isolated fixture "+fixture.status;
+          await db.update(incidents).set({status:fixture.status}).where(eq(incidents.id,incident.id));
+          const mobile=await open(process.env.AXE_V8_BROWSER_DIST!,412,915);
+          variantContext=mobile.context;
+          const nav=await mobile.page.goto(mobile.origin+"/");
+          expect(nav.status()).toBe(200);expect(await nav.securityDetails()).not.toBeNull();
+          const enter=mobile.page.getByRole("button",{name:"Entrar",exact:true});
+          await expect.poll(()=>enter.isEnabled(),{timeout:15000}).toBe(true);
+          await login(mobile.page,agent.username);
+          const company=mobile.page.locator("#organization");
+          await company.waitFor();
+          if(await company.inputValue()!==String(org.id))await company.selectOption(String(org.id));
+          const card=mobile.page.locator("button.incident-card");
+          await expect.poll(()=>card.count(),{timeout:15000}).toBe(1);
+          await expect.poll(()=>card.innerText(),{timeout:15000}).toContain("TREINO-001");
+          await card.click();
+          if(fixture.status!=="despachada"){
+            await mobile.page.locator(".note-label textarea").fill("Registro sintético de treinamento.");
+          }
+          for(const view of fixture.views){
+            stage="mobile fixture "+view.id;
+            const button=mobile.page.getByRole("button",{name:view.button,exact:true});
+            await expect.poll(()=>button.isEnabled(),{timeout:15000}).toBe(true);
+            if(view.group){
+              const refuse=mobile.page.getByRole("button",{name:"Recusar",exact:true});
+              await expect.poll(()=>refuse.isEnabled(),{timeout:15000}).toBe(true);
+            }
+            await capture(mobile.page,view.id,"mobile-pwa",view.group?button.locator(".."):button,fixture.status);
+          }
+        }catch(error){reportFailure(error);}
+        finally{await variantContext?.close();}
+      }
       // An unsuccessful flow is not converted into a pass. The partial manifest
       // explicitly lists only captured files and the failed stages.
       await writeManifest();
       stage="batch completeness";
       expect(failures).toEqual([]);
-      expect(captures.map(c=>c.id)).toEqual(["C01","O01","O02","M01","M02","M03","M05","M06"]);
+      expect(captures.map(c=>c.id)).toEqual(["C01","O01","O02","M01","M02","M03","M05","M06","M10-config","M04","M05-pausa","M07","M05-retomada"]);
       await writeManifest(true);
-      console.log("AXD_316_CAPTURE_BATCH1_PASS");
+      console.log("AXD_316_CAPTURE_BATCH2_PASS");
     }catch(error){
       // No raw browser exception text (may contain input values or server details).
       const kind=error instanceof Error&&["Error","TimeoutError","AssertionError"].includes(error.name)?error.name:"Unknown";
-      throw new Error("AXD_316_CAPTURE_BATCH1_FAIL stage="+stage+" kind="+kind);
+      throw new Error("AXD_316_CAPTURE_BATCH2_FAIL stage="+stage+" kind="+kind);
     }finally{
       await browser?.close();
       for(const child of children)await stopProbe(child);
       setDbForTesting(null);await dbClient.end();
     }
-  },180000);
+  },300000);
 });
