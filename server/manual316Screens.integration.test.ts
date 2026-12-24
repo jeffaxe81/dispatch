@@ -92,26 +92,29 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       await migrate(db,{migrationsFolder:"drizzle"});setDbForTesting(db);
       const [org]=await db.insert(organizations).values({code:"manual_lab",name:"Empresa fictícia — treinamento"}).$returningId();
       const [team]=await db.insert(teams).values({code:"LAB-01",name:"Equipe de treinamento",agency:"Laboratório",organizationId:org.id}).$returningId();
+      const [otherLocalTeam]=await db.insert(teams).values({code:"LAB-02",name:"Outra equipe local",agency:"Laboratório",organizationId:org.id}).$returningId();
       const [foreignOrg]=await db.insert(organizations).values({code:"manual_other",name:"Outra organização fictícia"}).$returningId();
       const [foreignTeam]=await db.insert(teams).values({code:"LAB-OTHER",name:"Equipe fora do escopo",agency:"Laboratório",organizationId:foreignOrg.id}).$returningId();
       const password="Manual-only-"+randomBytes(20).toString("hex");
       const passwordHash=await hashLocalPassword(password);
-      async function actor(role:"agente"|"operador",name:string,codes:string[]){
-        const username="manual_"+role;
+      async function actor(role:"agente"|"operador",name:string,codes:string[],key:string=role,scope:"equipe"|"organizacao"=role==="agente"?"equipe":"organizacao"){
+        const username="manual_"+key;
         const [user]=await db.insert(users).values({name,openId:username,username,passwordHash,operationalRole:role,
           ...(role==="agente"?{teamId:team.id}:{})}).$returningId();
-        const [accessRole]=await db.insert(accessRoles).values({code:"manual_"+role,name,defaultScope:role==="agente"?"equipe":"organizacao"}).$returningId();
+        const [accessRole]=await db.insert(accessRoles).values({code:"manual_"+key,name,defaultScope:scope}).$returningId();
         for(const code of codes){
           const [existing]=await db.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,code)).limit(1);
           const permission=existing??(await db.insert(accessPermissions).values({code,resource:code.split(".")[0],action:code.split(".")[1]}).$returningId())[0];
           await db.insert(rolePermissions).values({roleId:accessRole.id,permissionId:permission.id});
         }
         await assignUserRole({userId:user.id,actorUserId:user.id,organizationId:org.id,roleId:accessRole.id,
-          ...(role==="agente"?{teamId:team.id}:{})});
+          ...(scope==="equipe"?{teamId:team.id}:{})});
         return {id:user.id,username};
       }
       const operator=await actor("operador","Operador de treinamento",["occurrences.view","occurrences.create","teams.view"]);
       const agent=await actor("agente","Agente de treinamento",["occurrences.view","occurrences.transition","occurrences.close"]);
+      const teamOperator=await actor("operador","Operador de equipe sintética",["occurrences.view","teams.view"],"team_operator","equipe");
+      const deniedOperator=await actor("operador","Operador sem consulta de ocorrências",["teams.view"],"denied_operator");
       const [incident]=await db.insert(incidents).values({
         code:"TREINO-001",status:"aceita",priority:"media",category:"Atendimento demonstrativo",
         description:"Ocorrência fictícia para instrução.",address:"Local fictício — treinamento",
@@ -195,7 +198,7 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       // Confirm the specific server rejection, not just the generic transport status.
       await central.page.getByRole("alert").filter({hasText:"Selecione uma equipe dentro do seu escopo"}).waitFor();
       const teamFilter=central.page.getByLabel("Equipe",{exact:true});
-      await expect.poll(()=>teamFilter.locator("option").count()).toBe(2);
+      await expect.poll(()=>teamFilter.locator("option").count()).toBe(3);
       expect(await teamFilter.locator("option").allTextContents()).not.toContain("LAB-OTHER — Equipe fora do escopo");
       await teamFilter.selectOption(String(team.id));
       stage="central synthetic incident row";
@@ -225,6 +228,46 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       await dialog.getByRole("button",{name:"Cancelar",exact:true}).click();
       await central.context.close();
       }catch(error){reportFailure(error);}
+      // Additional #317 cases: independent authenticated sessions, no changes to production grants.
+      for(const testActor of [{actor:teamOperator,allowed:true},{actor:deniedOperator,allowed:false}]){
+        let scopeContext:any;
+        try{
+          stage=testActor.allowed?"#317 team-scoped operator":"#317 operator without occurrence permission";
+          const scoped=await open(process.env.AXE_316_CENTRAL_DIST!,1440,1000);
+          scopeContext=scoped.context;
+          await scoped.page.goto(scoped.origin+"/login");
+          await expect.poll(()=>scoped.page.getByRole("button",{name:"Entrar",exact:true}).isEnabled()).toBe(true);
+          await login(scoped.page,testActor.actor.username);
+          await expect.poll(async()=>Boolean((await scoped.context.cookies(scoped.origin)).find((c:any)=>c.name===COOKIE_NAME&&c.secure&&c.httpOnly)),{timeout:15000}).toBe(true);
+          await scoped.page.goto(scoped.origin+"/",{waitUntil:"domcontentloaded"});
+          async function queryTeam(id:number){
+            return scoped.page.evaluate(async(teamId:number)=>{
+              const input=encodeURIComponent(JSON.stringify({json:{page:1,pageSize:20,teamId}}));
+              const response=await fetch("/api/trpc/incidents.list?input="+input,{credentials:"same-origin"});
+              const body=await response.json();
+              const rows=body?.result?.data?.json?.rows;
+              return {status:response.status,code:body?.error?.json?.data?.code??null,hasResult:!!body?.result,codes:Array.isArray(rows)?rows.map((row:any)=>row.incident.code):[]};
+            },id);
+          }
+          if(testActor.allowed){
+            await scoped.page.getByRole("button",{name:"Ocorrências",exact:true}).click();
+            await scoped.page.getByRole("heading",{name:"Ocorrências",exact:true}).waitFor();
+            const selector=scoped.page.getByLabel("Equipe",{exact:true});
+            await expect.poll(()=>selector.locator("option").count()).toBe(2);
+            expect(await selector.locator("option").evaluateAll((nodes:HTMLOptionElement[])=>nodes.map(n=>n.value))).toEqual(["all",String(team.id)]);
+            await selector.selectOption(String(team.id));
+            await scoped.page.locator("tbody tr").filter({hasText:"TREINO-001"}).waitFor();
+            expect(await queryTeam(team.id)).toEqual({status:200,code:null,hasResult:true,codes:["TREINO-001"]});
+            expect(await queryTeam(otherLocalTeam.id)).toEqual({status:403,code:"FORBIDDEN",hasResult:false,codes:[]});
+            expect(await queryTeam(foreignTeam.id)).toEqual({status:403,code:"FORBIDDEN",hasResult:false,codes:[]});
+            console.log("AXD_317_TEAM_SCOPE_AND_LOCAL_FOREIGN_DENIAL_PASS");
+          }else{
+            expect(await queryTeam(team.id)).toEqual({status:403,code:"FORBIDDEN",hasResult:false,codes:[]});
+            console.log("AXD_317_NO_OCCURRENCE_PERMISSION_DENIAL_PASS");
+          }
+        }catch(error){reportFailure(error);}
+        finally{await scopeContext?.close();}
+      }
       // Run the independent Mobile path even when the Central capture stops.
       let mobileContext:any;
       try{

@@ -117,7 +117,7 @@ jobs:
           export AXE_316_OUTPUT="$RUNNER_TEMP/manual316-captures"
           mkdir -p "$AXE_316_OUTPUT"
           corepack pnpm exec vitest run --config vitest.integration.config.ts server/manual316Screens.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/manual316.log"
-          sed -E 's/\\x1B\\[[0-9;]*[[:alpha:]]//g;s/\\r$//' "$RUNNER_TEMP/manual316.log" | grep -Fx 'AXD_316_CAPTURE_BATCH2_PASS'
+          sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g;s/\r$//' "$RUNNER_TEMP/manual316.log" | grep -Fx 'AXD_316_CAPTURE_BATCH2_PASS'
           test -s "$AXE_316_OUTPUT/manifest.json"
           test "$(find "$AXE_316_OUTPUT" -maxdepth 1 -name '*.png' | wc -l)" = 13
       - name: Validate existing capture files against their manifest even on test failure
