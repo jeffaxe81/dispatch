@@ -4,6 +4,16 @@ on:
     branches: ["integration/master-30-frentes"]
     paths:
       - 'server/incidentCursorPwaHttps.integration.test.ts'
+      - 'server/incidentSnapshotPager.ts'
+      - 'server/incidentSnapshotPager.test.ts'
+      - 'server/incidentListValidation.ts'
+      - 'server/tenantOperational.ts'
+      - 'server/tenantAwareAppRouter.ts'
+      - 'server/rootRouter.ts'
+      - 'server/test/r004HttpProbe.ts'
+      - 'drizzle/**'
+      - 'pnpm-lock.yaml'
+      - 'package.json'
       - '.github/workflows/incident-cursor-pwa-https.yml'
   workflow_dispatch:
 permissions:
@@ -36,8 +46,8 @@ jobs:
       JWT_SECRET: r004-ci-disposable-session-secret-only
       LOCAL_AUTH_BOOTSTRAP_USERNAME: r004_ci_not_used
       LOCAL_AUTH_BOOTSTRAP_PASSWORD: r004-ci-disposable-bootstrap-only
-      EXPECTED_CENTRAL_SHA: 685e004ff8ce810b0ea8b36de7dc66b7a620d49b
-      EXPECTED_MOBILE_SHA: 28d40d63f73e64d2ac824f492deea3c89ceb0ccd
+      EXPECTED_CENTRAL_SHA: ${{ github.sha }}
+      EXPECTED_MOBILE_SHA: 310dc71d6b10325cc684e16c2dc600c3748dfecc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -47,14 +57,12 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: corepack enable
-      - name: Checkout exact reviewed Central
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.EXPECTED_CENTRAL_SHA }}
-          path: .ci-central
-          persist-credentials: false
-      - run: corepack pnpm install --frozen-lockfile
-        working-directory: .ci-central
+      - name: Install the exact Central candidate from this workflow
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_CENTRAL_SHA"
+          test "$EXPECTED_CENTRAL_SHA" = "$GITHUB_SHA"
+          corepack pnpm install --frozen-lockfile
         env:
           NODE_ENV: development
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -107,11 +115,9 @@ jobs:
           DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
         run: |
           set -euo pipefail
-          test "$(git -C .ci-central rev-parse HEAD)" = "$EXPECTED_CENTRAL_SHA"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test ! -e .ci-central/server/incidentCursorPwaHttps.integration.test.ts
-          cp server/incidentCursorPwaHttps.integration.test.ts .ci-central/server/
-          cd .ci-central
+          test "$(git rev-parse HEAD)" = "$EXPECTED_CENTRAL_SHA"
+          test "$EXPECTED_CENTRAL_SHA" = "$GITHUB_SHA"
+          test -s server/incidentCursorPwaHttps.integration.test.ts
           corepack pnpm exec vitest run --config vitest.integration.config.ts server/incidentCursorPwaHttps.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/incident-cursor-pwa-https.log"
           sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g;s/\r$//' "$RUNNER_TEMP/incident-cursor-pwa-https.log" | grep -Fx 'AXD_265_CURSOR_HTTPS_PASS'
           for marker in AXD_265_FROZEN_201_INSERT_101_PASS AXD_265_CURSOR_SCOPE_TAMPER_PASS AXD_265_FRESH_302_PASS AXD_265_REVOKE_BETWEEN_PAGES_PASS; do
@@ -119,8 +125,8 @@ jobs:
           done
           test "$(git rev-parse HEAD)" = "$EXPECTED_CENTRAL_SHA"
           git diff --exit-code
-          test "$(git -C ../.r004-mobile rev-parse HEAD)" = "$EXPECTED_MOBILE_SHA"
-          test "$(git -C .. rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .r004-mobile rev-parse HEAD)" = "$EXPECTED_MOBILE_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           printf 'AXD_265_HTTPS_PAIR_PASS central=%s mobile=%s harness=%s\n' "$EXPECTED_CENTRAL_SHA" "$EXPECTED_MOBILE_SHA" "$GITHUB_SHA"
       - name: Remove temporary CA and key material
         if: always()
