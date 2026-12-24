@@ -13,6 +13,7 @@ import { users, teams, organizations, accessRoles, accessPermissions, rolePermis
 import { incidentTenantScopes } from "../drizzle/tenantScopeSchema";
 import { hashLocalPassword } from "./localAuth";
 import { assignUserRole, setDbForTesting } from "./dbLegacy";
+import { COOKIE_NAME } from "../shared/const";
 
 const enabled=process.env.AXE_316_CAPTURE==="1";
 function settings(){
@@ -115,12 +116,17 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       }
       async function capture(page:any,id:string,app:"central"|"mobile-pwa",target:any){
         stage="capture "+id;
+        stage="capture "+id+" visible";
         await target.waitFor({state:"visible"});
+        stage="capture "+id+" scroll";
         await target.scrollIntoViewIfNeeded();
-        await page.evaluate(()=>document.fonts.ready);
+        stage="capture "+id+" fonts";
+        await page.evaluate(async()=>{await document.fonts.ready;});
         await page.waitForTimeout(250);
+        stage="capture "+id+" sanitization";
         const passwordExposed=await page.locator('input[type="password"]').evaluateAll((nodes:HTMLInputElement[])=>nodes.some(n=>n.value.length>0));
         expect(passwordExposed).toBe(false);
+        stage="capture "+id+" geometry";
         const box=await target.boundingBox();
         const viewport=page.viewportSize();
         expect(box).not.toBeNull();
@@ -129,8 +135,10 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         expect(box.x+box.width).toBeLessThanOrEqual(viewport.width+1);
         expect(box.y+box.height).toBeLessThanOrEqual(viewport.height+1);
         const file=id+".png";
+        stage="capture "+id+" PNG";
         const data:Buffer=await page.screenshot({path:join(out,file),animations:"disabled"});
         captures.push({id,app,file,viewport,targetBox:box,sha256:createHash("sha256").update(data).digest("hex"),bytes:data.length,capturedAtUtc:new Date().toISOString()});
+        console.log("AXD_316_CAPTURE_CREATED "+id);
       }
       async function login(page:any,username:string){
         await page.locator('input[autocomplete="username"]').fill(username);
@@ -144,15 +152,21 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       const enter=central.page.getByRole("button",{name:"Entrar",exact:true});
       await expect.poll(()=>enter.isEnabled(),{timeout:15000}).toBe(true);
       await capture(central.page,"C01","central",enter);
+      stage="central login submit";
       await login(central.page,operator.username);
-      await central.page.waitForURL(central.origin+"/");
-      await central.page.reload();
+      stage="central login session cookie";
+      await expect.poll(async()=>Boolean((await central.context.cookies(central.origin)).find((c:any)=>c.name===COOKIE_NAME&&c.secure&&c.httpOnly)),{timeout:15000}).toBe(true);
+      stage="central post-login secured document";
+      await central.page.goto(central.origin+"/",{waitUntil:"domcontentloaded"});
       const menu=central.page.getByRole("button",{name:"Ocorrências",exact:true});
+      stage="central operational menu";
       await menu.click();
       await central.page.getByRole("heading",{name:"Ocorrências",exact:true}).waitFor();
+      stage="central synthetic incident row";
       await central.page.locator("tbody tr").filter({hasText:"TREINO-001"}).waitFor();
       const newIncident=central.page.getByRole("button",{name:"Nova ocorrência",exact:true});
       await capture(central.page,"O01","central",newIncident);
+      stage="central form";
       await newIncident.click();
       const dialog=central.page.getByRole("dialog");
       await dialog.getByLabel("Tipificação").fill("Treinamento");
@@ -171,15 +185,19 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       const mobileEnter=mobile.page.getByRole("button",{name:"Entrar",exact:true});
       await expect.poll(()=>mobileEnter.isEnabled(),{timeout:15000}).toBe(true);
       await capture(mobile.page,"M01","mobile-pwa",mobileEnter);
+      stage="mobile login submit";
       await login(mobile.page,agent.username);
+      stage="mobile authorized company";
       const company=mobile.page.locator("#organization");
       await company.waitFor();
       if(await company.inputValue()!==String(org.id))await company.selectOption(String(org.id));
+      stage="mobile assigned incident";
       const card=mobile.page.locator("button.incident-card");
       await expect.poll(()=>card.count(),{timeout:15000}).toBe(1);
       await expect.poll(()=>card.innerText(),{timeout:15000}).toContain("TREINO-001");
       await capture(mobile.page,"M02","mobile-pwa",company);
       await capture(mobile.page,"M03","mobile-pwa",card);
+      stage="mobile open card";
       await card.click();
       const start=mobile.page.getByRole("button",{name:"Iniciar/Retomar",exact:true});
       await mobile.page.locator(".note-label textarea").fill("Registro sintético de treinamento.");
@@ -194,8 +212,10 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         mysqlVersion:version[0].version,centralMode:"Central real HTTPS/rootRouter",mobileMode:"PWA real HTTPS/rootRouter; viewport mobile, not physical device",
         captures},null,2)+"\n");
       console.log("AXD_316_CAPTURE_BATCH1_PASS");
-    }catch{
-      throw new Error("AXD_316_CAPTURE_BATCH1_FAIL stage="+stage);
+    }catch(error){
+      // No raw browser exception text (may contain input values or server details).
+      const kind=error instanceof Error&&["Error","TimeoutError","AssertionError"].includes(error.name)?error.name:"Unknown";
+      throw new Error("AXD_316_CAPTURE_BATCH1_FAIL stage="+stage+" kind="+kind);
     }finally{
       await browser?.close();
       for(const child of children)await stopProbe(child);
