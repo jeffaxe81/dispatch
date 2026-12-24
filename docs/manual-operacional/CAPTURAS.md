@@ -99,3 +99,20 @@ IDs complementares G01–G12 não alteram o denominador original de 34 IDs-base;
 | G12 | Configurações gerais: Mapa operacional, provider e zoom | Pendente; evitar alteração global para screenshot |
 
 Não misturar dados externos reais ou coordenadas do usuário com treinamento. Usar capturas autênticas, não ilustrações geradas. Não declarar G10 operacional por captura de PWA ou emulador. A aprovação da seção e sua inclusão em Ajuda permanecem pendentes.
+
+### Anotações e registros operacionais — seção 9
+
+Ver [capítulo AN01–AN09](ANOTACOES-REGISTROS.md). IDs complementares sem alterar denominador de 34 IDs-base. M05 (PDF 0.2, p.15) comprova o campo Registro da ocorrência e ação disponível no estado semeado, não a transição ou armazenamento da anotação.
+
+| ID | Tela / destaque | Situação |
+| --- | --- | --- |
+| AN01 | Descrição inicial e detalhe da ocorrência | O02/O04 pendentes |
+| AN02 | Atualizar situação → Registro operacional e confirmação | O05/D04; pendente, #317 |
+| AN03 | PWA: Registro da ocorrência e Iniciar/Retomar | M05 revisada, sem envio |
+| AN04/AN05 | PWA: relato de pausa e retomada | Vistas M05-pausa/M05-retomada no lote parcial, aguardam revisão |
+| AN06 | PWA: relato de conclusão e formulário exigido | M07 no lote parcial, aguardando revisão |
+| AN07 | Cronologia com mensagem, autor, data e hora | O04/D05/S02 pendentes; usar transição sintética confirmada |
+| AN08 | Revisão alterada, sessão/rede indisponível e resposta desconhecida | Pendente; não simular como prova real |
+| AN09 | Aplicativo Agente da Central, evidências/formulário | M08 pendente |
+
+Sem nova captura neste capítulo. Usar apenas dados fictícios, originais com manifesto/SHA-256 e revisão humana. Não aumentar cobertura-base. Aprovação e publicação em Ajuda pendentes.
