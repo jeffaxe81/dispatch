@@ -1,6 +1,6 @@
 # AXE Despacho — Manual operacional V1.0
 
-**Revisão 0.1 — rascunho para validação, 24/12/2026 (BRT). Não publicado na ajuda.**
+**Fonte de trabalho — complemento à revisão PDF 0.2, 24/12/2026 (BRT). Não publicado na ajuda.**
 
 Escopo: issue [#316](https://github.com/jeffaxe81/dispatch/issues/316).
 Base consultada: [Central b61dc6a](https://github.com/jeffaxe81/dispatch/tree/b61dc6a45972fb9597074ada2165a26582f39cac) (pacote 2.19.0-rc.1) e [Mobile a4c296a](https://github.com/jeffaxe81/axe-despacho-mobile/tree/a4c296ae9de2ae26cafe08d6312e64ad381f8920). Os rótulos/rotas abaixo foram confrontados com o código; os passos ainda precisam ser demonstrados nas telas executadas. Não há aprovação de produção (NO_GO).
@@ -15,6 +15,7 @@ Base consultada: [Central b61dc6a](https://github.com/jeffaxe81/dispatch/tree/b6
 - [Fluxo interligado](#6-fluxo-interligado)
 - [Exceções e recuperação](#7-exceções-e-recuperação)
 - [Capturas reais e revisão](CAPTURAS.md)
+- [Roteiro de treinamento e evidência por estado](#roteiro-de-treinamento-e-evidência-por-estado)
 
 ## Antes de começar
 
@@ -234,4 +235,20 @@ O diagrama é didático; cada mutação requer validação do estado e autoriza�
 - [ ] Aceite didático por representante de cada perfil / aparelho físico.
 - [ ] Após aprovação expressa de Jefferson: disponibilizar conteúdo em **Manuais e Ajuda** (/manuais-ajuda), mantendo referência à versão; avaliar link no Mobile sem ampliar lógica.
 
-**A correlação estática não certifica o funcionamento.** Nenhuma captura foi criada no ambiente desta redação. O lote inicial de captura é executável por CI isolada e ficará pendente até obter, revisar e vincular os arquivos reais.
+**A correlação estática não certifica o funcionamento.** A revisão PDF 0.2 contém seis capturas de laboratório verificadas (C01, M01, M02, M03, M05 em aceita, M06 sem transmissão); consulte [a matriz](CAPTURAS.md) para a proveniência e o bloqueio #317. A publicação segue pendente.
+
+
+## Roteiro de treinamento e evidência por estado
+
+Usar somente conta de agente sintética, uma ocorrência ativa por equipe, organização autorizada e conexão HTTPS do laboratório. Antes de cada passo, conferir código, estado e equipe. Nesta seção, **estado semeado** significa que a base de teste foi preparada com o estado indicado — não é confirmação de que o comando anterior funcionou. Não usar este roteiro em atendimento real até aceite operacional.
+
+| Etapa | Onde agir na PWA | Conferência antes da ação | Resultado a validar em execução operacional |
+| --- | --- | --- | --- |
+| M04 | Em **Atendimento**, com estado despachada, localizar **Aceitar despacho** e **Recusar**. | Ocorrência correta, sessão vigente e controles habilitados. | Ao aceitar, confirmar estado aceita na Central; ao recusar, confirmar a recusa e o retorno à fila quando aplicável. |
+| M05-inicio | Em aceita, preencher **Registro da ocorrência** (mínimo 3 caracteres) e localizar **Iniciar/Retomar**. | O registro corresponde à ocorrência selecionada. | Estado em atendimento e cronologia atualizada, uma única vez. |
+| M05-pausa | Em atendimento, registrar o motivo e localizar **Pausar**. | Não confundir pausa de atendimento com pausa de jornada. | Estado pausada e registro auditável. |
+| M05-retomada | Em pausada, preencher registro e localizar **Iniciar/Retomar**. | Atribuição e sessão revalidadas. | Estado em atendimento e cronologia atualizada. |
+| M07 | Em atendimento e com permissão de conclusão, preencher registro e localizar **Concluir**. | Verificar requisitos de formulário/evidência e ler confirmação. | Estado concluída confirmado na Central; desativar GPS ao encerrar. |
+| M10-config | Em **Persistência opcional**, localizar **Manter resumo após fechar a aba**, **Salvar resumo** e **Ver resumo**. | Não há autorização para mutação offline. | Somente código, categoria e estado, retenção de até 15 minutos; revalidar ao reconectar. |
+
+No roteiro visual, M04/M05-pausa/M05-retomada/M07 podem ser capturados em estados semeados separados, sem executar os botões. M10-config demonstra somente a configuração de resumo, não a recuperação offline. O aceite de cada transição depende de verificar resposta do servidor, estado atualizado na Central e histórico. Se resultado não for confirmado, não repetir a ação às cegas; consulte a supervisão.
