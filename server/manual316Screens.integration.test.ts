@@ -69,11 +69,24 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
     const captures:Record<string,unknown>[]=[];
     let stage="database",browser:any;
     const out=process.env.AXE_316_OUTPUT!;
+    const failures:string[]=[];
+    let mysqlVersion="";
+    async function writeManifest(complete=false){
+      await writeFile(join(out,"manifest.json"),JSON.stringify({schemaVersion:1,issue:316,classification:complete?"LAB_SYNTHETIC_REAL_COMPILED_UI_COMPLETE_BATCH_NOT_RELEASE_APPROVAL":"LAB_SYNTHETIC_REAL_COMPILED_UI_PARTIAL_NOT_RELEASE_APPROVAL",
+        centralSha:process.env.EXPECTED_CENTRAL_SHA,mobileSha:process.env.EXPECTED_MOBILE_SHA,runId:process.env.GITHUB_RUN_ID,
+        mysqlVersion,centralMode:"Central real HTTPS/rootRouter",mobileMode:"PWA real HTTPS/rootRouter; viewport mobile, not physical device",failures,captures},null,2)+"\n");
+    }
+    function reportFailure(error:unknown){
+      const kind=error instanceof Error&&["Error","TimeoutError","AssertionError"].includes(error.name)?error.name:"Unknown";
+      failures.push(stage+" kind="+kind);
+      console.log("AXD_316_CAPTURE_SUBFLOW_FAIL stage="+stage+" kind="+kind);
+    }
     try{
       await dbClient.query("SET SESSION time_zone = '+00:00'");
       const [version]=await dbClient.query<RowDataPacket[]>("SELECT DATABASE() AS db, VERSION() AS version");
       expect(version[0].db).toBe("dispatch_r004_homologation");
       expect(String(version[0].version)).toMatch(/^8\.4\./);
+      mysqlVersion=String(version[0].version);
       const [tables]=await dbClient.query<RowDataPacket[]>("SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=DATABASE()");
       expect(Number(tables[0].n)).toBe(0);
       await migrate(db,{migrationsFolder:"drizzle"});setDbForTesting(db);
@@ -138,6 +151,7 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         stage="capture "+id+" PNG";
         const data:Buffer=await page.screenshot({path:join(out,file),animations:"disabled"});
         captures.push({id,app,file,viewport,targetBox:box,sha256:createHash("sha256").update(data).digest("hex"),bytes:data.length,capturedAtUtc:new Date().toISOString()});
+        await writeManifest();
         console.log("AXD_316_CAPTURE_CREATED "+id);
       }
       async function login(page:any,username:string){
@@ -145,6 +159,7 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         await page.locator('input[autocomplete="current-password"]').fill(password);
         await page.getByRole("button",{name:"Entrar",exact:true}).click();
       }
+      try{
       stage="central login";
       const central=await open(process.env.AXE_316_CENTRAL_DIST!,1440,1000);
       const centralNav=await central.page.goto(central.origin+"/login");
@@ -160,6 +175,18 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       await central.page.goto(central.origin+"/",{waitUntil:"domcontentloaded"});
       const menu=central.page.getByRole("button",{name:"Ocorrências",exact:true});
       stage="central operational menu";
+      // Diagnose only status, sanitized tRPC code and row count (no request/body/user data logged).
+      central.page.on("response",async(response:any)=>{
+        try{
+          const methods=new URL(response.url()).pathname.split("/").at(-1)?.split(",")??[];
+          const index=methods.indexOf("incidents.list");if(index<0)return;
+          const body=await response.json();const item=Array.isArray(body)?body[index]:body;
+          const rows=item?.result?.data?.json?.rows;
+          const raw=item?.error?.json?.data?.code;
+          const code=typeof raw==="string"&&/^[A-Z_]+$/.test(raw)?raw:"none";
+          console.log("AXD_316_CENTRAL_LIST status="+response.status()+" code="+code+" rows="+(Array.isArray(rows)?rows.length:"unknown"));
+        }catch{console.log("AXD_316_CENTRAL_LIST response-unavailable");}
+      });
       await menu.click();
       await central.page.getByRole("heading",{name:"Ocorrências",exact:true}).waitFor();
       stage="central synthetic incident row";
@@ -177,7 +204,9 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       await capture(central.page,"O02","central",dialog.getByRole("button",{name:"Criar ocorrência",exact:true}));
       await dialog.getByRole("button",{name:"Cancelar",exact:true}).click();
       await central.context.close();
-
+      }catch(error){reportFailure(error);}
+      // Run the independent Mobile path even when the Central capture stops.
+      try{
       stage="mobile login";
       const mobile=await open(process.env.AXE_V8_BROWSER_DIST!,412,915);
       const nav=await mobile.page.goto(mobile.origin+"/");
@@ -205,12 +234,14 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
       await capture(mobile.page,"M05","mobile-pwa",start);
       await capture(mobile.page,"M06","mobile-pwa",mobile.page.getByLabel("Compartilhar localização enquanto o aplicativo estiver ativo"));
       await mobile.context.close();
+      }catch(error){reportFailure(error);}
+      // An unsuccessful flow is not converted into a pass. The partial manifest
+      // explicitly lists only captured files and the failed stages.
+      await writeManifest();
+      stage="batch completeness";
+      expect(failures).toEqual([]);
       expect(captures.map(c=>c.id)).toEqual(["C01","O01","O02","M01","M02","M03","M05","M06"]);
-      // Store only raw screenshots and minimal provenance. No DOM, credentials, cookies, tokens or network logs.
-      await writeFile(join(out,"manifest.json"),JSON.stringify({schemaVersion:1,issue:316,classification:"LAB_SYNTHETIC_REAL_COMPILED_UI_NOT_RELEASE_APPROVAL",
-        centralSha:process.env.EXPECTED_CENTRAL_SHA,mobileSha:process.env.EXPECTED_MOBILE_SHA,runId:process.env.GITHUB_RUN_ID,
-        mysqlVersion:version[0].version,centralMode:"Central real HTTPS/rootRouter",mobileMode:"PWA real HTTPS/rootRouter; viewport mobile, not physical device",
-        captures},null,2)+"\n");
+      await writeManifest(true);
       console.log("AXD_316_CAPTURE_BATCH1_PASS");
     }catch(error){
       // No raw browser exception text (may contain input values or server details).

@@ -120,14 +120,43 @@ jobs:
           sed -E 's/\\x1B\\[[0-9;]*[[:alpha:]]//g;s/\\r$//' "$RUNNER_TEMP/manual316.log" | grep -Fx 'AXD_316_CAPTURE_BATCH1_PASS'
           test -s "$AXE_316_OUTPUT/manifest.json"
           test "$(find "$AXE_316_OUTPUT" -maxdepth 1 -name '*.png' | wc -l)" = 8
-      - name: Upload successful synthetic laboratory captures and provenance only
+      - name: Validate existing capture files against their manifest even on test failure
+        if: always()
+        id: verify-captures
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/manual316-captures"
+          if ! test -s "$out/manifest.json"; then exit 0; fi
+          node --input-type=module - "$out" <<'JS'
+          import {readFileSync,readdirSync} from 'node:fs';
+          import {createHash} from 'node:crypto';
+          import {join} from 'node:path';
+          const out=process.argv[2],m=JSON.parse(readFileSync(join(out,'manifest.json'),'utf8'));
+          const ids=['C01','O01','O02','M01','M02','M03','M05','M06'];
+          if(m.issue!==316||!Array.isArray(m.captures)||!m.classification.endsWith('_NOT_RELEASE_APPROVAL'))throw Error('Unexpected capture manifest');
+          if(m.centralSha!==process.env.EXPECTED_CENTRAL_SHA||m.mobileSha!==process.env.EXPECTED_MOBILE_SHA)throw Error('Version mismatch');
+          const expected=new Set();
+          for(const c of m.captures){
+            if(!ids.includes(c.id)||c.file!==c.id+'.png'||expected.has(c.file))throw Error('Unexpected capture file');
+            expected.add(c.file);
+            const b=readFileSync(join(out,c.file));
+            if(b.length!==c.bytes||createHash('sha256').update(b).digest('hex')!==c.sha256)throw Error('Capture checksum mismatch');
+          }
+          if(readdirSync(out).filter(x=>x.endsWith('.png')).some(x=>!expected.has(x)))throw Error('Orphan capture file');
+          JS
+          if find "$out" -maxdepth 1 -name '*.png' -print -quit | grep -q .; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload captured synthetic laboratory images with explicit partial or complete manifest
+        if: always() && steps.verify-captures.outputs.ready == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: manual316-captures-${{ github.sha }}
           path: |
             ${{ runner.temp }}/manual316-captures/*.png
             ${{ runner.temp }}/manual316-captures/manifest.json
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
       - name: Remove temporary CA and key material
         if: always()
