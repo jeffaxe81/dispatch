@@ -169,6 +169,7 @@ function snapshotIncident(row: typeof incidents.$inferSelect) {
     address: row.address,
     assignedTeamId: row.assignedTeamId,
     assignedVehicleId: row.assignedVehicleId,
+    responsibleAgentId: row.responsibleAgentId,
     updatedAt: row.updatedAt.toISOString(),
     statusRevision: row.statusRevision,
   };
@@ -843,6 +844,12 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
     const now = new Date();
     const patch: Partial<typeof incidents.$inferInsert> = { status: input.nextStatus, updatedAt: now };
     if (input.nextStatus === "aceita") patch.acceptedAt = now;
+    // Claim historical unowned incidents on the first successful agent transition.
+    // Central/supervisor actions never silently replace an existing agent.
+    if (liveActor.operationalRole === "agente" && before.responsibleAgentId == null)
+      patch.responsibleAgentId = liveActor.id;
+    if (input.nextStatus === "aguardando_despacho" || input.nextStatus === "despachada")
+      patch.responsibleAgentId = null;
     if (shouldRecordIncidentStart(before.status, input.nextStatus)) patch.startedAt = now;
     if (input.nextStatus === "concluida") {
       patch.completedAt = now;
@@ -935,7 +942,7 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
       status: "pendente",
       dispatchedAt: now,
     }).$returningId();
-    await tx.update(incidents).set({ assignedTeamId: input.teamId, assignedVehicleId: input.vehicleId ?? null, status: "despachada", statusRevision: sql`${incidents.statusRevision} + 1`, dispatchedAt: now }).where(eq(incidents.id, input.incidentId));
+    await tx.update(incidents).set({ assignedTeamId: input.teamId, assignedVehicleId: input.vehicleId ?? null, responsibleAgentId: null, status: "despachada", statusRevision: sql`${incidents.statusRevision} + 1`, dispatchedAt: now }).where(eq(incidents.id, input.incidentId));
     await tx.update(teams).set({ status: "em_deslocamento" }).where(eq(teams.id, input.teamId));
     const after = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1))[0];
     if (!after) throw new Error("Falha ao registrar despacho.");
@@ -992,18 +999,20 @@ export async function respondToAssignment(input: { incidentId: number; teamId: n
     const team=await assertIncidentWriteTeam(tx,input.teamId,input.expectedTenantId);
     // Do not expose a revision conflict or assignment state to a revoked scope.
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    if (before.responsibleAgentId != null && before.responsibleAgentId !== liveActor.id)
+      throw new TRPCError({code:"CONFLICT",message:"Outro agente já assumiu este atendimento. Solicite a redistribuição à supervisão."});
     // A refusal followed by a new dispatch to the same team can return to
     // "despachada" (ABA). Check the observed revision under the incident lock
     // before selecting or modifying the latest assignment.
     assertExpectedIncidentStatusRevision(before.statusRevision, input.expectedStatusRevision);
     const assignment = (await tx.select().from(incidentAssignments).where(and(eq(incidentAssignments.incidentId, input.incidentId), eq(incidentAssignments.teamId, input.teamId))).orderBy(desc(incidentAssignments.createdAt), desc(incidentAssignments.id)).limit(1).for("update"))[0];
-    if (!assignment || assignment.status !== "pendente") throw new Error("Não há despacho pendente para esta equipe.");
-    if (before.status !== "despachada" || before.assignedTeamId !== input.teamId) throw new Error("O despacho foi alterado. Atualize os dados da equipe.");
+    if (!assignment || assignment.status !== "pendente") throw new TRPCError({code:"CONFLICT",message:"Não há despacho pendente para esta equipe."});
+    if (before.status !== "despachada" || before.assignedTeamId !== input.teamId) throw new TRPCError({code:"CONFLICT",message:"O despacho foi alterado. Atualize os dados da equipe."});
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     const now = new Date();
     const nextStatus: IncidentStatus = input.accepted ? "aceita" : "aguardando_despacho";
     await tx.update(incidentAssignments).set({ status: input.accepted ? "aceita" : "recusada", acceptedAt: input.accepted ? now : null, declinedAt: input.accepted ? null : now, responseNote: input.note ?? null }).where(eq(incidentAssignments.id, assignment.id));
-    await tx.update(incidents).set({ status: nextStatus, statusRevision: sql`${incidents.statusRevision} + 1`, acceptedAt: input.accepted ? now : null, assignedTeamId: input.accepted ? input.teamId : null, assignedVehicleId: input.accepted ? before.assignedVehicleId : null }).where(eq(incidents.id, input.incidentId));
+    await tx.update(incidents).set({ status: nextStatus, statusRevision: sql`${incidents.statusRevision} + 1`, acceptedAt: input.accepted ? now : null, assignedTeamId: input.accepted ? input.teamId : null, responsibleAgentId: input.accepted ? liveActor.id : null, assignedVehicleId: input.accepted ? before.assignedVehicleId : null }).where(eq(incidents.id, input.incidentId));
     await tx.update(teams).set({ status: input.accepted ? "em_deslocamento" : "disponivel" }).where(eq(teams.id, input.teamId));
     const after = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1))[0];
     if (!after) throw new Error("Falha ao responder despacho.");

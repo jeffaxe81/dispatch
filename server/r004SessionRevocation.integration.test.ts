@@ -1501,6 +1501,40 @@ async function pwaCase() {
         } finally { await context.close(); }
       } finally { await browser.close(); }
     }
+    // P0: independent authenticated agents on the SAME team compete under the incident row lock.
+    const otherUsername = "r004-owner-" + suffix;
+    const [otherAgent] = await db.insert(users).values({
+      openId: otherUsername, username: otherUsername, passwordHash, operationalRole: "agente", teamId: team.id,
+    }).$returningId();
+    await assignUserRole({ ...scope, userId: otherAgent.id, actorUserId: otherAgent.id, roleId: role.id });
+    const otherLogin = await centralRequest(b, "auth.login", { mutation: true, input: { username: otherUsername, password } });
+    expect(otherLogin.status).toBe(200);
+    const otherCookie = otherLogin.setCookie?.split(";")[0];
+    if (!otherCookie || !otherCookie.startsWith(COOKIE_NAME + "=")) throw new Error("Synthetic second agent cookie missing");
+    const otherAuthorized = { cookie: otherCookie, tenant: String(orgA.id) };
+    const ownershipIncident = await createIncidentForTenant(orgA.id, {
+      actorUserId: agent.id, session: dispatchSession, category: "Synthetic individual ownership",
+      priority: "media", origin: "central", description: "Synthetic ownership race", address: "Synthetic address", latitude: -27, longitude: -48,
+    });
+    const ownershipSent = await assignTeamToIncident({incidentId:ownershipIncident.id, teamId:team.id, actorUserId:agent.id, session:dispatchSession});
+    const competingOwners = await Promise.all([
+      centralRequest(a,"incidents.respondToAssignment",{...authorized,mutation:true,input:{incidentId:ownershipIncident.id,accepted:true,expectedStatusRevision:ownershipSent.statusRevision}}),
+      centralRequest(b,"incidents.respondToAssignment",{...otherAuthorized,mutation:true,input:{incidentId:ownershipIncident.id,accepted:true,expectedStatusRevision:ownershipSent.statusRevision}}),
+    ]);
+    expect(competingOwners.map(result=>result.status).sort((x,y)=>x-y)).toEqual([200,409]);
+    const firstWon = competingOwners[0].status === 200;
+    const winnerId = firstWon ? agent.id : otherAgent.id;
+    const [owned] = await db.select().from(incidents).where(eq(incidents.id,ownershipIncident.id));
+    expect(owned).toMatchObject({responsibleAgentId:winnerId,status:"aceita",statusRevision:ownershipSent.statusRevision+1});
+    const ownerMove = {incidentId:owned.id,expectedStatus:"aceita",nextStatus:"em_atendimento",expectedStatusRevision:owned.statusRevision,note:"Synthetic ownership transition"};
+    expect((await centralRequest(b,"incidents.transition",{...(firstWon?otherAuthorized:authorized),mutation:true,input:ownerMove})).status).toBe(403);
+    expect((await centralRequest(a,"incidents.transition",{...(firstWon?authorized:otherAuthorized),mutation:true,input:ownerMove})).status).toBe(200);
+    const ownershipAudits = await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,owned.id),eq(auditLogs.action,"assignment_accepted")));
+    expect(ownershipAudits).toHaveLength(1);
+    expect(ownershipAudits[0].afterData).toMatchObject({responsibleAgentId:winnerId});
+    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,owned.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(1);
+    console.log("AXD_INDIVIDUAL_OWNERSHIP_RACE_PASS");
+
     await assignUserRole({ ...scope, roleId: replacement.id });
     // Simulated reconnect with the previously cached browser cookie.
     for (const node of [a, b]) {

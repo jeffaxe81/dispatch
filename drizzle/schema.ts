@@ -121,6 +121,8 @@ export const incidents = mysqlTable(
     longitude: decimal("longitude", { precision: 10, scale: 7 }).notNull(),
     assignedTeamId: int("assigned_team_id").references(() => teams.id, { onDelete: "set null" }),
     assignedVehicleId: int("assigned_vehicle_id").references(() => vehicles.id, { onDelete: "set null" }),
+    // Null preserves legacy incidents; the authenticated agent takes possession on acceptance.
+    responsibleAgentId: int("responsible_agent_id").references(() => users.id),
     createdByUserId: int("created_by_user_id").notNull().references(() => users.id),
     closedByUserId: int("closed_by_user_id").references(() => users.id, { onDelete: "set null" }),
     dispatchedAt: timestamp("dispatched_at"),
