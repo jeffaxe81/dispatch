@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const defaultRows = [{ incident: { id: 12, code: "OCO-12", category: "Atendimento", priority: "alta", status: "em_atendimento", address: "Rua Central, 10", description: "Verificar situação." } }];
-const mocks = vi.hoisted(() => ({ interval: 0, isOnline: true, upload: vi.fn(), ownership: vi.fn(), invalidate: vi.fn(), refetch: vi.fn(), uploadError: null as Error | null, currentUser: { id: 8, teamId: 4 as number | null, operationalRole: "agente", active: true }, permissions: ["occurrences.view", "occurrences.transition"], rows: [] as any[] }));
+const mocks = vi.hoisted(() => ({ interval: 0, isOnline: true, upload: vi.fn(), transition: vi.fn(), transitionAsync: vi.fn(), ownership: vi.fn(), invalidate: vi.fn(), refetch: vi.fn(), uploadError: null as Error | null, currentUser: { id: 8, teamId: 4 as number | null, operationalRole: "agente", active: true }, permissions: ["occurrences.view", "occurrences.transition"], rows: [] as any[] }));
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 vi.mock("@/components/QueryState", () => ({ QueryState: () => null }));
@@ -22,7 +22,7 @@ vi.mock("@/lib/trpc", () => ({
       list: { useQuery: () => ({ data: { rows: mocks.rows.length ? mocks.rows : defaultRows }, isLoading: false, isFetching: false, error: null, refetch: mocks.refetch }) },
       respondToAssignment: { useMutation: () => ({ mutate: vi.fn(), isPending: false }) },
       changeOwnership: { useMutation: () => ({ mutate: mocks.ownership, isPending: false, error: null }) },
-      transition: { useMutation: () => ({ mutate: vi.fn(), isPending: false, error: null }) },
+      transition: { useMutation: () => ({ mutate: mocks.transition, mutateAsync: mocks.transitionAsync, isPending: false, error: null }) },
       evidence: {
         list: { useQuery: () => ({ data: [], isLoading: false, error: null }) },
         upload: { useMutation: () => ({ mutateAsync: mocks.upload, isPending: false, error: mocks.uploadError }) },
@@ -33,7 +33,7 @@ vi.mock("@/lib/trpc", () => ({
 
 import AgentPage from "./AgentPage";
 
-afterEach(() => { cleanup(); vi.clearAllMocks(); mocks.isOnline = true; mocks.interval = 0; mocks.uploadError = null; mocks.currentUser = { id: 8, teamId: 4, operationalRole: "agente", active: true }; mocks.permissions = ["occurrences.view", "occurrences.transition"]; mocks.rows = []; });
+afterEach(() => { cleanup(); vi.clearAllMocks(); mocks.isOnline = true; mocks.interval = 0; mocks.uploadError = null; mocks.currentUser = { id: 8, teamId: 4, operationalRole: "agente", active: true }; mocks.permissions = ["occurrences.view", "occurrences.transition"]; mocks.rows = []; window.sessionStorage.clear(); });
 
 describe("AgentPage evidências", () => {
   it("aceita múltiplos anexos e prepara um envio individual para cada arquivo do lote", async () => {
@@ -112,7 +112,10 @@ describe("AXED-F046 — falha de rede sem replay automático", () => {
     render(<AgentPage />);
     expect(screen.getByRole("alert").textContent).toMatch(/Sem conexão/);
     fireEvent.change(screen.getByPlaceholderText(/Atualização operacional/i), {target: {value: "Atendimento confirmado em campo"}});
-    expect(screen.getByRole("button", {name:/Concluir/i}).hasAttribute("disabled")).toBe(true);
+    // #320: offline o botão apenas guarda a pendência; nada chama o servidor.
+    fireEvent.click(screen.getByRole("button", {name:/Guardar: concluir/i}));
+    expect(mocks.transition).not.toHaveBeenCalled();
+    expect(mocks.transitionAsync).not.toHaveBeenCalled();
     expect(screen.getByRole("button", {name:/Selecionar arquivos/i}).hasAttribute("disabled")).toBe(false);
     expect(screen.getByRole("button", {name:/Guardar rascunho/i})).toBeTruthy();
     expect(mocks.upload).not.toHaveBeenCalled();
@@ -211,5 +214,33 @@ describe("modo de atualização do agente", () => {
     mocks.interval = 10_000;
     render(<AgentPage />);
     expect(screen.queryByRole("button", { name: "Atualizar despachos" })).toBeNull();
+  });
+});
+
+describe("AgentPage fila offline (#320)", () => {
+  const rows = [{ incident: { ...defaultRows[0].incident, statusRevision: 3, responsibleAgentId: 8 } }];
+
+  it("guarda offline e só envia após revalidar e confirmar", async () => {
+    const user = userEvent.setup();
+    mocks.rows = rows;
+    mocks.isOnline = false;
+    mocks.refetch.mockResolvedValue({ data: { rows }, error: null });
+    mocks.transitionAsync.mockResolvedValue({});
+    const view = render(<AgentPage />);
+    await user.type(screen.getByPlaceholderText(/atualização operacional/i), "Aguardando apoio");
+    await user.click(screen.getByRole("button", { name: /guardar: pausar/i }));
+    expect(screen.getByText("Pendências não enviadas")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Enviar pendência" }) as HTMLButtonElement).disabled).toBe(true);
+
+    mocks.isOnline = true;
+    view.rerender(<AgentPage />);
+    await waitFor(() => expect((screen.getByRole("button", { name: "Enviar pendência" }) as HTMLButtonElement).disabled).toBe(false));
+    expect(mocks.transitionAsync).not.toHaveBeenCalled();
+    expect(mocks.transition).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Enviar pendência" }));
+    await waitFor(() => expect(screen.queryByText("Pendências não enviadas")).toBeNull());
+    expect(mocks.transitionAsync).toHaveBeenCalledTimes(1);
+    expect(mocks.transitionAsync).toHaveBeenCalledWith({ incidentId: 12, nextStatus: "pausada", expectedStatus: "em_atendimento", expectedStatusRevision: 3, note: "Aguardando apoio" });
   });
 });
