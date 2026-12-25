@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const defaultRows = [{ incident: { id: 12, code: "OCO-12", category: "Atendimento", priority: "alta", status: "em_atendimento", address: "Rua Central, 10", description: "Verificar situação." } }];
-const mocks = vi.hoisted(() => ({ isOnline: true, upload: vi.fn(), invalidate: vi.fn(), refetch: vi.fn(), uploadError: null as Error | null, currentUser: { id: 8, teamId: 4 as number | null, operationalRole: "agente", active: true }, permissions: ["occurrences.view", "occurrences.transition"], rows: [] as any[] }));
+const mocks = vi.hoisted(() => ({ isOnline: true, upload: vi.fn(), ownership: vi.fn(), invalidate: vi.fn(), refetch: vi.fn(), uploadError: null as Error | null, currentUser: { id: 8, teamId: 4 as number | null, operationalRole: "agente", active: true }, permissions: ["occurrences.view", "occurrences.transition"], rows: [] as any[] }));
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 vi.mock("@/components/QueryState", () => ({ QueryState: () => null }));
@@ -21,6 +21,7 @@ vi.mock("@/lib/trpc", () => ({
     incidents: {
       list: { useQuery: () => ({ data: { rows: mocks.rows.length ? mocks.rows : defaultRows }, isLoading: false, isFetching: false, error: null, refetch: mocks.refetch }) },
       respondToAssignment: { useMutation: () => ({ mutate: vi.fn(), isPending: false }) },
+      changeOwnership: { useMutation: () => ({ mutate: mocks.ownership, isPending: false, error: null }) },
       transition: { useMutation: () => ({ mutate: vi.fn(), isPending: false, error: null }) },
       evidence: {
         list: { useQuery: () => ({ data: [], isLoading: false, error: null }) },
@@ -175,5 +176,26 @@ describe("AXED-F046 — respostas atrasadas e oscilação da conexão", () => {
     expect(screen.getByRole("button",{name:/Concluir/i}).hasAttribute("disabled")).toBe(true);
     second({data:{rows:defaultRows},error:null});
     await waitFor(()=>expect(screen.queryByText(/Conexão restabelecida/)).toBeNull());
+  });
+});
+
+
+describe("posse explícita no aplicativo agente", () => {
+  it("bloqueia transições e evidências após devolução, solicita posse com revisão", () => {
+    mocks.rows = [{incident:{...defaultRows[0].incident,statusRevision:9,responsibleAgentId:null,ownershipClaimRequired:true}}];
+    render(<AgentPage />);
+    expect(screen.queryByRole("button",{name:/Concluir/i})).toBeNull();
+    expect(screen.queryByText("Evidências e anexos")).toBeNull();
+    fireEvent.click(screen.getByRole("button",{name:"Assumir atendimento"}));
+    expect(mocks.ownership).toHaveBeenCalledWith({action:"claim",incidentId:12,expectedStatusRevision:9,reason:"Atendimento assumido pelo agente."});
+  });
+  it("exige motivo de devolução e usa a revisão observada", () => {
+    mocks.rows = [{incident:{...defaultRows[0].incident,statusRevision:10,responsibleAgentId:8}}];
+    render(<AgentPage />);
+    const button=screen.getByRole("button",{name:"Devolver atendimento"});
+    expect(button.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(screen.getByLabelText("Motivo da devolução"),{target:{value:"Troca de plantão"}});
+    fireEvent.click(button);
+    expect(mocks.ownership).toHaveBeenCalledWith({action:"release",incidentId:12,expectedStatusRevision:10,reason:"Troca de plantão"});
   });
 });

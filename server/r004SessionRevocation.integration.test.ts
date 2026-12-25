@@ -1534,6 +1534,31 @@ async function pwaCase() {
     expect(ownershipAudits[0].afterData).toMatchObject({responsibleAgentId:winnerId});
     expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,owned.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(1);
     console.log("AXD_INDIVIDUAL_OWNERSHIP_RACE_PASS");
+    const winnerAuth=firstWon?authorized:otherAuthorized;
+    const loserAuth=firstWon?otherAuthorized:authorized;
+    const loserId=firstWon?otherAgent.id:agent.id;
+    const supervisorAuth={cookie:adminCookie,tenant:String(orgA.id)};
+    const ownershipChange=(node:Probe,auth:{cookie:string;tenant:string},action:string,revision:number,targetAgentId?:number)=>centralRequest(node,"incidents.changeOwnership",{...auth,mutation:true,input:{action,incidentId:owned.id,expectedStatusRevision:revision,reason:"Synthetic handover",...(targetAgentId!==undefined?{targetAgentId}:{})}});
+    const currentRevision=owned.statusRevision+1;
+    expect((await ownershipChange(a,loserAuth,"release",currentRevision)).status).toBe(403);
+    expect((await ownershipChange(a,winnerAuth,"release",owned.statusRevision)).status).toBe(409);
+    expect((await ownershipChange(a,winnerAuth,"release",currentRevision)).status).toBe(200);
+    const [released]=await db.select().from(incidents).where(eq(incidents.id,owned.id));
+    expect(released).toMatchObject({responsibleAgentId:null,ownershipClaimRequired:true,status:"em_atendimento",assignedTeamId:team.id,statusRevision:currentRevision+1});
+    expect((await centralRequest(a,"incidents.transition",{...winnerAuth,mutation:true,input:{incidentId:owned.id,nextStatus:"pausada",expectedStatusRevision:released.statusRevision,note:"Synthetic stale owner"}})).status).toBe(409);
+    expect((await ownershipChange(b,loserAuth,"claim",released.statusRevision)).status).toBe(200);
+    expect((await ownershipChange(a,winnerAuth,"claim",released.statusRevision)).status).toBe(409);
+    const [claimed]=await db.select().from(incidents).where(eq(incidents.id,owned.id));
+    expect(claimed).toMatchObject({responsibleAgentId:loserId,ownershipClaimRequired:false,status:"em_atendimento",statusRevision:released.statusRevision+1});
+    expect((await ownershipChange(a,loserAuth,"redistribute",claimed.statusRevision,winnerId)).status).toBe(403);
+    expect((await ownershipChange(a,supervisorAuth,"redistribute",claimed.statusRevision,admin.id)).status).toBe(403);
+    expect((await ownershipChange(a,supervisorAuth,"redistribute",claimed.statusRevision,winnerId)).status).toBe(200);
+    const [redistributed]=await db.select().from(incidents).where(eq(incidents.id,owned.id));
+    expect(redistributed).toMatchObject({responsibleAgentId:winnerId,ownershipClaimRequired:false,status:"em_atendimento",statusRevision:claimed.statusRevision+1});
+    for(const action of ["ownership_released","ownership_claimed","ownership_redistributed"]){
+      expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,owned.id),eq(auditLogs.action,action)))).toHaveLength(1);
+    }
+    console.log("AXD_INDIVIDUAL_OWNERSHIP_HANDOVER_PASS");
 
     await assignUserRole({ ...scope, roleId: replacement.id });
     // Simulated reconnect with the previously cached browser cookie.

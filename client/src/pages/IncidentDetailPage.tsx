@@ -14,6 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { useRefreshSettings } from "@/hooks/useRefreshSettings";
+import { useNetworkConnectivity } from "@/hooks/useNetworkConnectivity";
 import { canViewEmbeddedApplications } from "@/lib/embeddedAppAccess";
 import { parseDispatchCoordinates } from "@/lib/dispatchTeamPosition";
 import { describeIncidentStatusTransition } from "@/lib/incidentTimeline";
@@ -34,6 +35,30 @@ const allowedTransitions: Record<string, string[]> = {
   cancelada: [],
 };
 type TransitionStatus = "triagem" | "aguardando_despacho" | "despachada" | "aceita" | "em_atendimento" | "pausada" | "concluida" | "cancelada";
+
+function OwnershipSupervisorPanel({incidentId,revision,responsibleAgentId}:{incidentId:number;revision:number;responsibleAgentId:number|null}) {
+  const [target,setTarget]=useState("");
+  const [reason,setReason]=useState("");
+  const online=useNetworkConnectivity();
+  const utils=trpc.useUtils();
+  const transfer=trpc.incidents.changeOwnership.useMutation({networkMode:"always",retry:false,onSuccess:()=>{
+    setTarget("");setReason("");
+    utils.incidents.get.invalidate({incidentId});utils.incidents.timeline.invalidate({incidentId});utils.incidents.list.invalidate();utils.dashboard.summary.invalidate();
+  },onError:()=>{utils.incidents.get.invalidate({incidentId});}});
+  const targetAgentId=Number(target);
+  const validTarget=/^[1-9][0-9]*$/.test(target)&&Number.isSafeInteger(targetAgentId)&&targetAgentId!==responsibleAgentId;
+  return <Card className="border-slate-200 shadow-sm"><CardContent className="space-y-3 p-5">
+    <h2 className="font-semibold text-slate-950">Redistribuir atendimento</h2>
+    <p className="text-sm text-slate-600">Responsável atual: {responsibleAgentId==null?"Sem titular":`Agente #${responsibleAgentId}`}. A equipe e a situação serão preservadas.</p>
+    <Label htmlFor="ownership-target">Identificador do agente de destino</Label>
+    <Input id="ownership-target" inputMode="numeric" value={target} onChange={event=>setTarget(event.target.value)} placeholder="ID do agente da equipe" />
+    <Label htmlFor="ownership-reason">Motivo da redistribuição</Label>
+    <Textarea id="ownership-reason" value={reason} onChange={event=>setReason(event.target.value)} maxLength={1000} rows={3}/>
+    <Button disabled={!online||transfer.isPending||!validTarget||reason.trim().length<3} onClick={()=>transfer.mutate({action:"redistribute",incidentId,expectedStatusRevision:revision,targetAgentId,reason})}>Redistribuir para agente</Button>
+    {transfer.error&&<p role="alert" className="text-sm text-rose-700">{transfer.error.message}</p>}
+    {transfer.isSuccess&&<p role="status" className="text-sm text-emerald-700">Redistribuição confirmada pelo servidor.</p>}
+  </CardContent></Card>;
+}
 
 function IncidentDetailContent() {
   const { user } = useAuth();
@@ -107,7 +132,7 @@ function IncidentDetailContent() {
         <div className="space-y-5"><Card className="border-slate-200 shadow-sm"><CardContent className="grid gap-6 p-6 md:grid-cols-2"><div><p className="text-xs font-semibold uppercase tracking-[.12em] text-slate-400">Local</p><p className="mt-2 flex items-start gap-2 text-sm text-slate-800"><MapPin className="mt-0.5 h-4 w-4 shrink-0 text-sky-700" />{incident.address}</p><p className="mt-2 text-xs text-slate-500">{incident.latitude}, {incident.longitude}</p></div><div><p className="text-xs font-semibold uppercase tracking-[.12em] text-slate-400">Solicitante</p><p className="mt-2 flex items-center gap-2 text-sm text-slate-800"><UserRound className="h-4 w-4 text-sky-700" />{incident.requesterName ?? "Não informado"}</p><p className="mt-2 text-xs text-slate-500">{incident.requesterContact ?? "Sem contato cadastrado"}</p></div><div className="md:col-span-2"><p className="text-xs font-semibold uppercase tracking-[.12em] text-slate-400">Descrição inicial</p><p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-slate-700">{incident.description}</p></div></CardContent></Card>
           <Card className="border-slate-200 shadow-sm"><CardContent className="p-0"><div className="border-b border-slate-100 px-6 py-4"><h2 className="font-semibold text-slate-950">Cronologia</h2></div><ol className="divide-y divide-slate-100">{(timeline.data ?? []).map(({ event, actorName, teamCode }) => <li key={event.id} className="flex gap-4 px-6 py-4"><span className="mt-1 h-2.5 w-2.5 shrink-0 rounded-full bg-sky-600" /><div><p className="text-sm text-slate-800">{event.message}</p>{describeIncidentStatusTransition(event) && <p className="mt-1 text-xs font-semibold text-sky-800" aria-label="Transição auditada de situação">{describeIncidentStatusTransition(event)}</p>}<p className="mt-1 text-xs text-slate-500">{formatDateTime(event.createdAt)} · {actorName ?? "Sistema"}{teamCode ? ` · ${teamCode}` : ""}</p></div></li>)}{!timeline.isLoading && (timeline.data?.length ?? 0) === 0 && <li className="px-6 py-10 text-center text-sm text-slate-500">Ainda não há eventos para esta ocorrência.</li>}</ol></CardContent></Card>
         </div>
-        <aside className="space-y-5"><Card className="border-slate-200 shadow-sm"><CardContent className="p-5"><div className="flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-sky-700" /><h2 className="font-semibold text-slate-950">Despacho atual</h2></div><dl className="mt-4 space-y-3 text-sm"><div className="flex justify-between gap-4"><dt className="text-slate-500">Equipe</dt><dd className="font-medium text-slate-800">{detail.data?.teamCode ?? "Não atribuída"}</dd></div><div className="flex justify-between gap-4"><dt className="text-slate-500">Viatura</dt><dd className="font-medium text-slate-800">{detail.data?.vehiclePrefix ?? "—"}</dd></div><div className="flex justify-between gap-4"><dt className="text-slate-500">Despachada</dt><dd className="font-medium text-slate-800">{formatDateTime(incident.dispatchedAt)}</dd></div><div className="flex justify-between gap-4"><dt className="text-slate-500">Aceita</dt><dd className="font-medium text-slate-800">{formatDateTime(incident.acceptedAt)}</dd></div></dl></CardContent></Card>
+        <aside className="space-y-5">{canAudit && (access.data?.permissions?.includes("dispatch.create") || access.data?.permissions?.includes("*")) && incident.assignedTeamId != null && ["aceita","em_atendimento","pausada"].includes(incident.status) && <OwnershipSupervisorPanel key={incident.id} incidentId={incident.id} revision={incident.statusRevision} responsibleAgentId={incident.responsibleAgentId}/> }<Card className="border-slate-200 shadow-sm"><CardContent className="p-5"><div className="flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-sky-700" /><h2 className="font-semibold text-slate-950">Despacho atual</h2></div><dl className="mt-4 space-y-3 text-sm"><div className="flex justify-between gap-4"><dt className="text-slate-500">Equipe</dt><dd className="font-medium text-slate-800">{detail.data?.teamCode ?? "Não atribuída"}</dd></div><div className="flex justify-between gap-4"><dt className="text-slate-500">Viatura</dt><dd className="font-medium text-slate-800">{detail.data?.vehiclePrefix ?? "—"}</dd></div><div className="flex justify-between gap-4"><dt className="text-slate-500">Despachada</dt><dd className="font-medium text-slate-800">{formatDateTime(incident.dispatchedAt)}</dd></div><div className="flex justify-between gap-4"><dt className="text-slate-500">Aceita</dt><dd className="font-medium text-slate-800">{formatDateTime(incident.acceptedAt)}</dd></div></dl></CardContent></Card>
           <IncidentAssetContext incident={{ code: incident.code, category: incident.category, priority: incident.priority, latitude: incident.latitude, longitude: incident.longitude }} />
           {canAudit && <Card className="border-slate-200 shadow-sm"><CardContent className="p-0"><div className="flex items-center gap-2 border-b border-slate-100 px-5 py-4"><ClipboardList className="h-4 w-4 text-sky-700" /><h2 className="font-semibold text-slate-950">Auditoria</h2></div><div className="divide-y divide-slate-100">{(audit.data ?? []).map(({ audit: row, actorName }) => <div key={row.id} className="px-5 py-3"><p className="text-xs font-medium text-slate-800">{row.action}</p><p className="mt-1 text-[11px] text-slate-500">{actorName ?? "Sistema"} · {formatDateTime(row.createdAt)}</p></div>)}{!audit.isLoading && (audit.data?.length ?? 0) === 0 && <p className="px-5 py-8 text-center text-sm text-slate-500">Sem registros de auditoria.</p>}</div></CardContent></Card>}
         </aside>

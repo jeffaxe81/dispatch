@@ -123,6 +123,8 @@ export const incidents = mysqlTable(
     assignedVehicleId: int("assigned_vehicle_id").references(() => vehicles.id, { onDelete: "set null" }),
     // Null preserves legacy incidents; the authenticated agent takes possession on acceptance.
     responsibleAgentId: int("responsible_agent_id").references(() => users.id),
+    // A returned attendance must be explicitly claimed before field writes resume.
+    ownershipClaimRequired: boolean("ownership_claim_required").notNull().default(false),
     createdByUserId: int("created_by_user_id").notNull().references(() => users.id),
     closedByUserId: int("closed_by_user_id").references(() => users.id, { onDelete: "set null" }),
     dispatchedAt: timestamp("dispatched_at"),

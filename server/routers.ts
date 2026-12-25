@@ -1,4 +1,5 @@
 import { incidentListInputSchema } from "./incidentListValidation";
+import { incidentOwnershipInput, assertOwnershipRole, ownershipPermission } from "./incidentOwnershipInput";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
 import { gpsCaptureAcknowledgement, GPS_CAPTURE_ID_RE } from "./teamLocationCapture";
 import { GPS_MAX_SEQUENCE, GPS_SEQUENCE_DEVICE_ID_RE } from "./teamLocationSequence";
@@ -116,6 +117,7 @@ import {
   recordTeamLocation,
   assertGpsRequestQuota,
   respondToAssignment,
+  changeIncidentOwnership,
   transitionIncident,
   updateAccessRole,
   updateIncident,
@@ -599,6 +601,14 @@ export const appRouter = router({
         }
         return assignTeamToIncident({ ...input, expectedStatusRevision: input.expectedStatusRevision ?? incident.statusRevision, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
+    changeOwnership: operationalProcedure.input(incidentOwnershipInput).mutation(async ({ ctx, input }) => {
+      assertOwnershipRole(ctx.user.operationalRole, input.action);
+      await assertPermission(ctx.user, ownershipPermission(input.action));
+      const expectedTenantId = await requireActiveTenant(ctx.user, ctx.req);
+      return changeIncidentOwnership({operation:input,actorUserId:ctx.user.id,expectedTenantId,
+        expectedActor:{role:ctx.user.role,operationalRole:ctx.user.operationalRole,teamId:ctx.user.teamId},
+        session:await requireOperationalSessionIdentity(ctx.req,ctx.user.id)});
+    }),
     respondToAssignment: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), accepted: z.boolean(), note: z.string().trim().max(1000).optional(), expectedStatusRevision: z.number().int().positive().optional() }))
       .mutation(async ({ ctx, input }) => {

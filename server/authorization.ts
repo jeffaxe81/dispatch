@@ -44,7 +44,10 @@ export function assertCanEditIncident(user: CurrentUser, incident: Incident) {
 }
 
 /** An assigned agent is authoritative; null denotes a historical or central-accepted incident. */
-export function assertIncidentAgentOwnership(user: CurrentUser, incident: Pick<Incident, "responsibleAgentId">) {
+export function assertIncidentAgentOwnership(user: CurrentUser, incident: Pick<Incident, "responsibleAgentId"> & Partial<Pick<Incident, "ownershipClaimRequired">>) {
+  if (user.operationalRole === "agente" && incident.responsibleAgentId == null && incident.ownershipClaimRequired === true) {
+    throw new TRPCError({ code: "CONFLICT", message: "Atendimento devolvido. Assuma o atendimento antes de registrar ações." });
+  }
   if (user.operationalRole === "agente" && incident.responsibleAgentId != null && incident.responsibleAgentId !== user.id) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Outro agente já assumiu este atendimento. Solicite a redistribuição à supervisão." });
   }

@@ -52,6 +52,7 @@ import { profilePhotoUploadAttempts } from "../drizzle/profilePhotoUploadSchema"
 import { EVIDENCE_RESERVATION_STALE_MINUTES, evidenceRecoveryReason, classifyEvidenceIntegrity } from "./evidenceReconciliation";
 import { assertOperationalSessionAtWriteBoundary, hashLocalSessionId, type LocalSessionIdentity } from "./localAuthSessions";
 import { requirePriorityChangeJustification } from "./priorityChangeJustification";
+import { assertOwnershipRole, decideIncidentOwnership, incidentOwnershipInput, ownershipPermission, type IncidentOwnershipInput } from "./incidentOwnershipInput";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision, shouldRecordIncidentStart } from "./incidentTransitionConcurrency";
 import { assertShiftHandoffRequest, assertShiftHandoffConfirmation, HANDOFF_WINDOW_MS } from "./shiftHandoff";
 import { withIncidentStageEntry } from "./incidentStageMetrics";
@@ -170,6 +171,7 @@ function snapshotIncident(row: typeof incidents.$inferSelect) {
     assignedTeamId: row.assignedTeamId,
     assignedVehicleId: row.assignedVehicleId,
     responsibleAgentId: row.responsibleAgentId,
+    ownershipClaimRequired: row.ownershipClaimRequired,
     updatedAt: row.updatedAt.toISOString(),
     statusRevision: row.statusRevision,
   };
@@ -848,8 +850,10 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
     // Central/supervisor actions never silently replace an existing agent.
     if (liveActor.operationalRole === "agente" && before.responsibleAgentId == null)
       patch.responsibleAgentId = liveActor.id;
-    if (input.nextStatus === "aguardando_despacho" || input.nextStatus === "despachada")
+    if (input.nextStatus === "aguardando_despacho" || input.nextStatus === "despachada") {
       patch.responsibleAgentId = null;
+      patch.ownershipClaimRequired = false;
+    }
     if (shouldRecordIncidentStart(before.status, input.nextStatus)) patch.startedAt = now;
     if (input.nextStatus === "concluida") {
       patch.completedAt = now;
@@ -942,7 +946,7 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
       status: "pendente",
       dispatchedAt: now,
     }).$returningId();
-    await tx.update(incidents).set({ assignedTeamId: input.teamId, assignedVehicleId: input.vehicleId ?? null, responsibleAgentId: null, status: "despachada", statusRevision: sql`${incidents.statusRevision} + 1`, dispatchedAt: now }).where(eq(incidents.id, input.incidentId));
+    await tx.update(incidents).set({ assignedTeamId: input.teamId, assignedVehicleId: input.vehicleId ?? null, responsibleAgentId: null, ownershipClaimRequired: false, status: "despachada", statusRevision: sql`${incidents.statusRevision} + 1`, dispatchedAt: now }).where(eq(incidents.id, input.incidentId));
     await tx.update(teams).set({ status: "em_deslocamento" }).where(eq(teams.id, input.teamId));
     const after = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1))[0];
     if (!after) throw new Error("Falha ao registrar despacho.");
@@ -1012,7 +1016,7 @@ export async function respondToAssignment(input: { incidentId: number; teamId: n
     const now = new Date();
     const nextStatus: IncidentStatus = input.accepted ? "aceita" : "aguardando_despacho";
     await tx.update(incidentAssignments).set({ status: input.accepted ? "aceita" : "recusada", acceptedAt: input.accepted ? now : null, declinedAt: input.accepted ? null : now, responseNote: input.note ?? null }).where(eq(incidentAssignments.id, assignment.id));
-    await tx.update(incidents).set({ status: nextStatus, statusRevision: sql`${incidents.statusRevision} + 1`, acceptedAt: input.accepted ? now : null, assignedTeamId: input.accepted ? input.teamId : null, responsibleAgentId: input.accepted ? liveActor.id : null, assignedVehicleId: input.accepted ? before.assignedVehicleId : null }).where(eq(incidents.id, input.incidentId));
+    await tx.update(incidents).set({ status: nextStatus, statusRevision: sql`${incidents.statusRevision} + 1`, acceptedAt: input.accepted ? now : null, assignedTeamId: input.accepted ? input.teamId : null, responsibleAgentId: input.accepted ? liveActor.id : null, ownershipClaimRequired: false, assignedVehicleId: input.accepted ? before.assignedVehicleId : null }).where(eq(incidents.id, input.incidentId));
     await tx.update(teams).set({ status: input.accepted ? "em_deslocamento" : "disponivel" }).where(eq(teams.id, input.teamId));
     const after = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1))[0];
     if (!after) throw new Error("Falha ao responder despacho.");
@@ -1026,6 +1030,69 @@ export async function respondToAssignment(input: { incidentId: number; teamId: n
       beforeData: { status: "pendente", responseNote: null },
       afterData: { status: input.accepted ? "aceita" : "recusada", responseNote: input.note ?? null },
     });
+    return after;
+  });
+}
+
+/** Change only the individual holder; the team's assignment, vehicle and incident status stay intact. */
+export async function changeIncidentOwnership(input: {
+  operation: IncidentOwnershipInput;
+  actorUserId: number;
+  expectedTenantId: number;
+  expectedActor: IncidentWriteActorSnapshot;
+  session: LocalSessionIdentity;
+}) {
+  const operation = incidentOwnershipInput.parse(input.operation);
+  if (!Number.isSafeInteger(input.expectedTenantId) || input.expectedTenantId <= 0)
+    throw new TRPCError({code:"FORBIDDEN",message:"Empresa autorizada obrigatória."});
+  const db = await requireDb();
+  return db.transaction(async tx => {
+    // Lock both user rows in ascending ID order before sessions, grants and incident.
+    const ids = operation.action === "redistribute"
+      ? [...new Set([input.actorUserId, operation.targetAgentId])].sort((a,b)=>a-b)
+      : [input.actorUserId];
+    const lockedUsers = await tx.select({id:users.id,active:users.active,openId:users.openId,
+      role:users.role,operationalRole:users.operationalRole,teamId:users.teamId})
+      .from(users).where(inArray(users.id,ids)).orderBy(users.id).for("update");
+    const actor = lockedUsers.find(user=>user.id===input.actorUserId);
+    await assertOperationalSessionAtWriteBoundary({
+      identity:input.session, actorUserId:input.actorUserId, lockUser:async()=>actor,
+      lockSession:async()=>(await tx.select({userId:localAuthSessions.userId,expiresAt:localAuthSessions.expiresAt,
+        revokedAt:localAuthSessions.revokedAt}).from(localAuthSessions)
+        .where(eq(localAuthSessions.sessionHash,hashLocalSessionId(input.session.jti))).limit(1).for("update"))[0],
+    });
+    const liveActor=assertIncidentWriteActor(actor,input.expectedActor);
+    assertOwnershipRole(liveActor.operationalRole,operation.action);
+    const {getLockedMutationPermission,assertLockedMutationTarget}=await import("./accessControl");
+    const scope=await getLockedMutationPermission(tx,liveActor,ownershipPermission(operation.action),"incidents.changeOwnership");
+    const before=(await tx.select().from(incidents).where(eq(incidents.id,operation.incidentId)).limit(1).for("update"))[0];
+    if(!before)throw new TRPCError({code:"NOT_FOUND",message:"Ocorrência não encontrada."});
+    await assertIncidentWriteTenant(tx,before.id,input.expectedTenantId);
+    assertCanReadIncident(liveActor,before);
+    if(before.assignedTeamId===null)throw new TRPCError({code:"CONFLICT",message:"Ocorrência sem equipe designada."});
+    const team=await assertIncidentWriteTeam(tx,before.assignedTeamId,input.expectedTenantId);
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    if(operation.action!=="redistribute")assertOwnTeam(liveActor,team.id);
+    assertExpectedIncidentStatusRevision(before.statusRevision,operation.expectedStatusRevision);
+    const decision=decideIncidentOwnership(operation,liveActor.id,before);
+    if(operation.action==="redistribute"){
+      const target=lockedUsers.find(user=>user.id===operation.targetAgentId);
+      if(!target?.active||target.operationalRole!=="agente"||target.teamId!==team.id)
+        throw new TRPCError({code:"FORBIDDEN",message:"Agente de destino indisponível ou fora da equipe."});
+      const targetScope=await getLockedMutationPermission(tx,target,"occurrences.transition","incidents.changeOwnership");
+      assertLockedMutationTarget(targetScope,team,input.expectedTenantId);
+    }
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    await tx.update(incidents).set({responsibleAgentId:decision.responsibleAgentId,
+      ownershipClaimRequired:decision.ownershipClaimRequired,statusRevision:sql`${incidents.statusRevision} + 1`})
+      .where(eq(incidents.id,before.id));
+    const [after]=await tx.select().from(incidents).where(eq(incidents.id,before.id)).limit(1);
+    if(!after)throw new Error("Falha ao registrar posse.");
+    await tx.insert(incidentEvents).values({incidentId:before.id,actorUserId:liveActor.id,teamId:team.id,
+      eventType:decision.action,previousStatus:before.status,nextStatus:after.status,
+      message:operation.reason,metadata:{previousResponsibleAgentId:before.responsibleAgentId,responsibleAgentId:after.responsibleAgentId}});
+    await tx.insert(auditLogs).values({resourceType:"incident",resourceId:before.id,action:decision.action,
+      actorUserId:liveActor.id,beforeData:snapshotIncident(before),afterData:{...snapshotIncident(after),reason:operation.reason}});
     return after;
   });
 }
