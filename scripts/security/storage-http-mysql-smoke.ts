@@ -228,6 +228,12 @@ async function main() {
     );
     incidentId = incident.insertId;
     await conn.execute("INSERT INTO incident_tenant_scopes (incident_id, organization_id) VALUES (?, ?)", [incidentId, organizationId]);
+    // The incident is seeded as accepted, so create the corresponding
+    // assignment ownership required by the operational evidence contract.
+    await conn.execute(
+      "INSERT INTO incident_assignments (incident_id, team_id, dispatched_by_user_id, claimed_by_user_id, status, accepted_at) VALUES (?, ?, ?, ?, 'aceita', NOW())",
+      [incidentId, teamId, userId, userId],
+    );
     const token = await createLocalSessionToken(userId, passwordHash);
     const identity = await verifyLocalSessionToken(token);
     assert.ok(identity);
