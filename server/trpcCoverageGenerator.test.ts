@@ -29,6 +29,7 @@ describe("inventário de contratos tRPC", () => {
       expect(coverage).toContain("`workShiftSchedules.resolveForUser`");
       expect(coverage).toContain("`workShiftSchedules.coverage`");
       expect(coverage).toContain("`dispatch.rankEligibleCandidates`");
+      expect(coverage).toContain("`incidents.changeOwnership`");
       expect(coverage).toContain("`integrations.embeddedApplications.list`");
       expect(coverage).toContain("`integrations.embeddedApplications.adminList`");
       expect(coverage).toContain("`gis.route`");
@@ -43,7 +44,7 @@ describe("inventário de contratos tRPC", () => {
       expect(coverage).toContain("`settings.evidenceRecovery`");
       expect(coverage).toContain("`settings.evidenceIntegrityReview`");
       expect(coverage).toContain("`settings.profilePhotoRecovery`");
-      expect(coverage).toContain("| Procedimentos inventariados | 126 |");
+      expect(coverage).toContain("| Procedimentos inventariados | 127 |");
       expect(coverage).toContain("D-010");
     } finally {
       fs.writeFileSync(coveragePath, originalCoverage);
