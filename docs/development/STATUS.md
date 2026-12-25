@@ -360,3 +360,6 @@ CI no SHA corretivo: [Qualidade](https://github.com/jeffaxe81/dispatch/actions/r
 
 ## 25/12/2026 BRT — inventário tRPC 127
 [Execução](runs/2026-12-25_0310_UTC_P0_TRPC_INVENTORY_127.md): corrigida a falha de CI do inventário após `f70b20f`; local 5081/5081 e typecheck PASS; CI PENDING. NO_GO.
+
+## 2026-12-25 UTC — P0 #320 fila offline do agente web, lote 1
+[Relatório](runs/2026-12-25_112148_UTC_P0_AGENT_OFFLINE_QUEUE.md). Commit `c9ae5354b5b625a4404096fc07f982d299d314dc`: pendência local de situação com envio manual e conferência de revisão. Local: 5088/5088, check e build PASS. CI, MySQL 8.4 e navegador real PENDING. Produção NO-GO.

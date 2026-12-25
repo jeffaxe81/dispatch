@@ -385,3 +385,6 @@ CI no SHA corretivo: [Qualidade](https://github.com/jeffaxe81/dispatch/actions/r
 
 ## 24/12/2026 BRT — P0 posse individual, lote 1
 [Execução](runs/2026-12-25_015937_UTC_P0_INDIVIDUAL_OWNERSHIP.md). GPS anterior CI sucessora [51704277295](https://github.com/jeffaxe81/dispatch/actions/runs/51704277295) SUCCESS. Central `c79729cb933d63c6d7f32891a74c23ddae46822e`: migração 0038 nullable, titular no aceite autenticado transacional, guarda de transições/evidência e auditoria, visibilidade web, regressão R004 com dois agentes e testes unitários. Sintaxe TS e journal PASS local; CIs MySQL/qualidade PENDING ([R004 51705788936](https://github.com/jeffaxe81/dispatch/actions/runs/51705788936)). P0 PARCIAL: devolução/redistribuição individual, Mobile, cobertura restante e homologação ainda pendentes. Sem merge/deploy; NO_GO.
+
+## 2026-12-25 UTC — P0 #320 fila offline do agente web, lote 1
+[Relatório](runs/2026-12-25_112148_UTC_P0_AGENT_OFFLINE_QUEUE.md). Commit `c9ae5354b5b625a4404096fc07f982d299d314dc`: pendência local de situação com envio manual e conferência de revisão. Local: 5088/5088, check e build PASS. CI, MySQL 8.4 e navegador real PENDING. Produção NO-GO.
