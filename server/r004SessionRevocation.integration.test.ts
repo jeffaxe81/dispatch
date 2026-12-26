@@ -1134,12 +1134,47 @@ async function pwaCase() {
     expect(Number(committed.position.lastLatitude)).toBe(next.latitude);
     expect(Number(committed.position.lastLongitude)).toBe(next.longitude);
     expect(committed.audits).toHaveLength(6);
-    expect(committed.audits[5].afterData).toEqual({locationStored:true,capturedAt:next.capturedAt.toISOString()});
+    const claim=dispatchHistory.find(row=>row.status==="aceita")!;
+    expect(committed.audits[5].afterData).toEqual({locationStored:true,capturedAt:next.capturedAt.toISOString(),incidentId:occurrence.id,assignmentId:claim.id});
     const replay=await writeSequence(a,next);
     expect(replay.status).toBe(200);
     expect(replay.data).toMatchObject({success:true,captureId:next.captureId});
     expect(await readGpsState()).toEqual(committed);
     console.log("AXD_GPS_SEQUENCE_ROLLBACK_PASS");
+
+    // #322: a different fully scoped agent from the same team cannot write.
+    const [otherAgent]=await db.insert(users).values({
+      openId:"gps-other-"+suffix,operationalRole:"agente",teamId:team.id,passwordHash,
+    }).$returningId();
+    await assignUserRole({userId:otherAgent.id,actorUserId:agent.id,organizationId:orgA.id,teamId:team.id,roleId:role.id});
+    const otherSession=identity(otherAgent.id);
+    await registerLocalAuthSession(otherSession,passwordHash);
+    await expect(recordTeamLocation({...gps,userId:otherAgent.id,session:otherSession,
+      expectedTenantId:orgA.id,expectedActor:{role:"user",operationalRole:"agente",teamId:team.id}}))
+      .rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(await readGpsState()).toEqual(committed);
+
+    // Known capture IDs are not credentials: revocation must deny both
+    // replay and a new sequence, without map/history/receipt/audit effects.
+    const deniedFresh={...next,captureId:randomUUID(),sequence:6};
+    try{
+      await db.update(incidentAssignments).set({claimedByUserId:null}).where(eq(incidentAssignments.id,claim.id));
+      expect((await writeSequence(a,next)).status).toBe(403);
+      expect((await writeSequence(b,deniedFresh)).status).toBe(403);
+      expect(await readGpsState()).toEqual(committed);
+      await db.update(incidentAssignments).set({claimedByUserId:agent.id,status:"cancelada"}).where(eq(incidentAssignments.id,claim.id));
+      expect((await writeSequence(b,next)).status).toBe(403);
+      await db.update(incidentAssignments).set({status:"aceita"}).where(eq(incidentAssignments.id,claim.id));
+      await db.update(incidents).set({status:"concluida"}).where(eq(incidents.id,occurrence.id));
+      expect((await writeSequence(a,next)).status).toBe(403);
+      expect(await readGpsState()).toEqual(committed);
+    }finally{
+      await db.update(incidentAssignments).set({claimedByUserId:agent.id,status:"aceita"}).where(eq(incidentAssignments.id,claim.id));
+      await db.update(incidents).set({status:"em_atendimento"}).where(eq(incidents.id,occurrence.id));
+    }
+    expect((await writeSequence(b,next)).status).toBe(200);
+    expect(await readGpsState()).toEqual(committed);
+    console.log("AXD_GPS_DISPATCH_OWNERSHIP_PASS");
     expect((await writeSequence(a,sequenced)).status).toBe(200);
     expect((await writeSequence(a,{...sequenced,latitude:-27.42})).status).toBe(409);
     expect((await writeSequence(b,{...next,captureId:randomUUID(),sequence:4})).status).toBe(409);
