@@ -1172,6 +1172,30 @@ async function pwaCase() {
       await db.update(incidentAssignments).set({claimedByUserId:agent.id,status:"aceita"}).where(eq(incidentAssignments.id,claim.id));
       await db.update(incidents).set({status:"em_atendimento"}).where(eq(incidents.id,occurrence.id));
     }
+    // Ambiguous active dispatches must never pick one arbitrarily.
+    try{
+      await db.update(incidents).set({status:"aceita"}).where(eq(incidents.id,closing.id));
+      expect((await writeSequence(a,next)).status).toBe(409);
+      expect(await readGpsState()).toEqual(committed);
+    }finally{
+      await db.update(incidents).set({status:"concluida"}).where(eq(incidents.id,closing.id));
+    }
+    // Hold a real uncommitted assignment withdrawal on the fixture
+    // connection; the independent HTTP process must wait, then deny.
+    let waiting:ReturnType<typeof writeSequence>|undefined;
+    let settled=false;
+    try{
+      await db.transaction(async tx=>{
+        await tx.update(incidentAssignments).set({claimedByUserId:null}).where(eq(incidentAssignments.id,claim.id));
+        waiting=writeSequence(b,next).finally(()=>{settled=true;});
+        await new Promise(resolve=>setTimeout(resolve,150));
+        expect(settled).toBe(false);
+      });
+      expect((await waiting)?.status).toBe(403);
+      expect(await readGpsState()).toEqual(committed);
+    }finally{
+      await db.update(incidentAssignments).set({claimedByUserId:agent.id}).where(eq(incidentAssignments.id,claim.id));
+    }
     expect((await writeSequence(b,next)).status).toBe(200);
     expect(await readGpsState()).toEqual(committed);
     console.log("AXD_GPS_DISPATCH_OWNERSHIP_PASS");
