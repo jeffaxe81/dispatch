@@ -1125,12 +1125,49 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     assertIncidentWriteActor(actor,input.expectedActor);
     assertOwnTeam(actor,input.teamId);
     const scope=await lockMutationPermission(tx,actor,"occurrences.transition",input);
+    // Match incident mutations' incident-before-team locking order. Re-read
+    // after locking the team so a changed candidate cannot authorize a write.
+    const lockActiveDispatches=()=>tx.select({id:incidents.id}).from(incidents)
+      .where(and(eq(incidents.assignedTeamId,input.teamId),
+        inArray(incidents.status,["aceita","em_atendimento","pausada"])))
+      .orderBy(incidents.id).limit(2).for("update");
+    const initialDispatches=await lockActiveDispatches();
     const team = (await tx.select({id:teams.id,active:teams.active,organizationId:teams.organizationId,organizationalUnitId:teams.organizationalUnitId})
       .from(teams).where(eq(teams.id,input.teamId)).limit(1).for("update"))[0];
     if (!team?.active || (input.expectedTenantId !== undefined && team.organizationId !== input.expectedTenantId))
       throw new TRPCError({code:"FORBIDDEN",message:"Equipe inativa ou fora da organização autorizada."});
     // Scope and expiration must be checked before any idempotency lookup,
     // including retries of a known capture after a role or unit changed.
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    // Resolve the operational dispatch from locked server state, never from
+    // the client or an earlier receipt. Do not filter by actor: ambiguity and
+    // a missing or revoked claim must fail closed, even for replays.
+    const activeIncidents=await lockActiveDispatches();
+    if(initialDispatches.length!==activeIncidents.length ||
+      initialDispatches.some((row,index)=>row.id!==activeIncidents[index]?.id))
+      throw new TRPCError({code:"CONFLICT",message:"Despacho alterado durante a captura. Atualize os dados."});
+    if(activeIncidents.length===0)
+      throw new TRPCError({code:"FORBIDDEN",message:"Localização operacional exige despacho aceito."});
+    if(activeIncidents.length!==1)
+      throw new TRPCError({code:"CONFLICT",message:"Mais de uma ocorrência ativa para a equipe. Atualize o despacho."});
+    const incidentId=activeIncidents[0].id;
+    if(team.organizationId===null)
+      throw new TRPCError({code:"FORBIDDEN",message:"Despacho sem organização operacional autorizada."});
+    await assertIncidentWriteTenant(tx,incidentId,team.organizationId);
+    // The latest assignment, including a refused or cancelled assignment,
+    // is authoritative. An older accepted assignment cannot restore a claim.
+    const [assignment]=await tx.select({
+      id:incidentAssignments.id,status:incidentAssignments.status,
+      claimedByUserId:incidentAssignments.claimedByUserId,
+    }).from(incidentAssignments)
+      .where(and(eq(incidentAssignments.incidentId,incidentId),eq(incidentAssignments.teamId,input.teamId)))
+      .orderBy(desc(incidentAssignments.createdAt),desc(incidentAssignments.id)).limit(1).for("update");
+    if(!assignment || assignment.status!=="aceita")
+      throw new TRPCError({code:"FORBIDDEN",message:"Despacho sem atribuição aceita."});
+    assertIncidentClaimOwner(input.userId,assignment.claimedByUserId,"Somente o agente responsável pelo despacho pode transmitir localização operacional.");
+    const assignmentId=assignment.id;
+    // Ownership and tenant rows stay locked through replay, quota, map and
+    // audit. Recheck session/scope after waiting on these additional locks.
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     // A capture can become stale while waiting for a database lock.
     assertRecentTeamLocation(input.capturedAt);
@@ -1156,7 +1193,7 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
       headingDegrees:input.headingDegrees?.toFixed(2)??null,capturedAt,
     };
     // A server-verified session, not a request-selected session or device, owns
-    // the stream. Lock order remains actor -> session -> scope -> team -> receipts.
+    // the stream. Lock order remains actor -> session -> scope -> incident -> team -> dispatch ownership -> receipts.
     const stream={sessionHash:hashLocalSessionId(input.session.jti),organizationId:captureScopeOrgId,teamId:input.teamId};
     const receiptScope=and(eq(teamLocationSequenceReceipts.sessionHash,stream.sessionHash),
       eq(teamLocationSequenceReceipts.organizationId,stream.organizationId),
@@ -1227,7 +1264,7 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     });
     await tx.update(teams).set({lastLatitude:fix.latitude,lastLongitude:fix.longitude,lastLocationAt:capturedAt})
       .where(teamLocationAdvancePredicate(input.teamId,capturedAt));
-    await tx.insert(auditLogs).values({ resourceType: "team", resourceId: input.teamId, action: "location_received", actorUserId: input.userId, beforeData: null, afterData: { locationStored: true, capturedAt: capturedAt.toISOString() } });
+    await tx.insert(auditLogs).values({ resourceType: "team", resourceId: input.teamId, action: "location_received", actorUserId: input.userId, beforeData: null, afterData: { locationStored: true, capturedAt: capturedAt.toISOString(), incidentId, assignmentId } });
   });
 }
 
