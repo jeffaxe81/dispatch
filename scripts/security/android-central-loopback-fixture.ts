@@ -9,7 +9,8 @@ import {rootRouter} from "../../server/rootRouter";
 import {createContext} from "../../server/_core/context";
 import {requireSameOriginTrpcMutation} from "../../server/_core/trpcCsrf";
 import {COOKIE_NAME} from "../../shared/const";
-import {users,teams,organizations,teamLocations,auditLogs} from "../../drizzle/schema";
+import {users,teams,organizations,teamLocations,auditLogs,incidents,incidentAssignments} from "../../drizzle/schema";
+import {incidentTenantScopes} from "../../drizzle/tenantScopeSchema";
 import {getDb} from "../../server/dbLegacy";
 import {createLocalSessionToken,revokeLocalSessionFromRequest} from "../../server/localAuth";
 import {registerMobileHomologationRoutes} from "../../server/mobileHomologationRoutes";
@@ -33,6 +34,14 @@ async function main(){
   const [a]=await db.insert(users).values({openId:label+"agent",operationalRole:"agente",teamId,passwordHash:pw});
   const [b]=await db.insert(users).values({openId:label+"admin",role:"admin",operationalRole:"administrador",passwordHash:pw});
   const userId=a.insertId,adminId=b.insertId;
+  const [incident]=await db.insert(incidents).values({
+    code:label+"GPS",category:"Synthetic Android GPS",description:"Disposable GPS assignment",
+    address:"Synthetic",latitude:"-27.6",longitude:"-48.6",createdByUserId:adminId,
+    assignedTeamId:teamId,status:"aceita",acceptedAt:new Date(),
+  });
+  await db.insert(incidentTenantScopes).values({incidentId:incident.insertId,organizationId});
+  await db.insert(incidentAssignments).values({incidentId:incident.insertId,teamId,
+    dispatchedByUserId:adminId,claimedByUserId:userId,status:"aceita",acceptedAt:new Date()});
   const agent=await createLocalSessionToken(userId,pw),admin=await createLocalSessionToken(adminId,pw);
   const app=express();
   app.disable("x-powered-by");
