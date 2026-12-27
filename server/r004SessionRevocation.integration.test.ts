@@ -761,6 +761,11 @@ async function pwaCase() {
       expect(done).toMatchObject({status:"concluida",statusRevision:sent.statusRevision+5,
         startedAt:firstStart,closedByUserId:agent.id,closeSummary:"Synthetic field action"});
       expect(done.completedAt).toBeInstanceOf(Date);
+      const [closedAssignment]=await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,closing.id));
+      expect(closedAssignment).toMatchObject({status:"concluida",claimedByUserId:agent.id});
+      expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"assignment"),
+        eq(auditLogs.resourceId,closedAssignment.id),eq(auditLogs.action,"complete"))))
+        .toEqual([expect.objectContaining({afterData:expect.objectContaining({status:"concluida",claimedByUserId:agent.id})})]);
       // AXD-TEST-000005: compiled field PWA, real HTTP and disposable MySQL.
       if(process.env.AXE_FIELD_BROWSER){
         const field=await createIncidentForTenant(orgA.id,{
@@ -1313,6 +1318,8 @@ async function pwaCase() {
       code:"dispatch.create",resource:"dispatch",action:"create",
     }).$returningId())[0];
     await db.insert(rolePermissions).values({roleId:adminRole.id,permissionId:dispatchCreate.id});
+    const [returnRule]=await db.select().from(accessPermissions).where(eq(accessPermissions.code,"occurrences.transition"));
+    await db.insert(rolePermissions).values({roleId:adminRole.id,permissionId:returnRule.id});
     if (process.env.AXE_V8_BROWSER_MODULE) {
       for (const code of ["roles.view", "roles.assign", "teams.view"]) {
         const [existing] = await db.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,code)).limit(1);
@@ -1466,6 +1473,85 @@ async function pwaCase() {
     const [notAssigned]=await db.select().from(incidents).where(eq(incidents.id,maintenanceIncident.id));
     expect(notAssigned).toMatchObject({assignedTeamId:null,assignedVehicleId:null,statusRevision:maintenanceIncident.statusRevision});
     expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,maintenanceIncident.id))).toHaveLength(0);
+
+    // #324: accepted dispatch returned to the queue, then redistributed.
+    // Use the actual authenticated Central endpoints on independent nodes.
+    const returning=await createRaceIncident();
+    const returnVehicle=await makeVehicle("r",team.id,orgA.id);
+    expect((await sendAssign(a,returning.id,team.id,returning.statusRevision,returnVehicle)).status).toBe(200);
+    expect((await centralRequest(a,"incidents.respondToAssignment",{...authorized,mutation:true,
+      input:{incidentId:returning.id,accepted:true,expectedStatusRevision:returning.statusRevision+1}})).status).toBe(200);
+    const [oldClaim]=await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,returning.id));
+    expect(oldClaim).toMatchObject({status:"aceita",claimedByUserId:agent.id,vehicleId:returnVehicle});
+    const revision=returning.statusRevision+2;
+    const returnDispatch=(node:Probe)=>centralRequest(node,"incidents.transition",{
+      cookie:adminCookie,tenant:String(orgA.id),mutation:true,input:{incidentId:returning.id,
+      nextStatus:"aguardando_despacho",expectedStatus:"aceita",expectedStatusRevision:revision,note:"Synthetic dispatch return"},
+    });
+    const releaseAudits=()=>db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"assignment"),
+      eq(auditLogs.resourceId,oldClaim.id),eq(auditLogs.action,"release")));
+    // Fail the assignment audit write; the accepted claim and incident must
+    // survive intact with no duplicate transition or partial release.
+    await connection!.query(
+      `ALTER TABLE audit_logs ADD CONSTRAINT r004_assignment_release_rollback CHECK (resource_type <> 'assignment' OR action <> 'release' OR resource_id <> ${oldClaim.id})`
+    );
+    try{
+      expect((await returnDispatch(a)).status).toBe(500);
+      const [unchangedReturn]=await db.select().from(incidents).where(eq(incidents.id,returning.id));
+      expect(unchangedReturn).toMatchObject({status:"aceita",statusRevision:revision,assignedTeamId:team.id,assignedVehicleId:returnVehicle});
+      expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.id,oldClaim.id))).toEqual([oldClaim]);
+      expect(await releaseAudits()).toHaveLength(0);
+      expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,returning.id),
+        eq(incidentEvents.nextStatus,"aguardando_despacho")))).toHaveLength(0);
+    }finally{await connection!.query("ALTER TABLE audit_logs DROP CHECK r004_assignment_release_rollback");}
+    const returned=await Promise.all([returnDispatch(a),returnDispatch(b)]);
+    expect(returned.map(x=>x.status).sort((x,y)=>x-y)).toEqual([200,409]);
+    const [queuedAgain]=await db.select().from(incidents).where(eq(incidents.id,returning.id));
+    expect(queuedAgain).toMatchObject({status:"aguardando_despacho",statusRevision:revision+1,
+      assignedTeamId:null,assignedVehicleId:null,acceptedAt:null});
+    expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.id,oldClaim.id)))
+      .toEqual([expect.objectContaining({status:"cancelada",claimedByUserId:agent.id,teamId:team.id,vehicleId:returnVehicle})]);
+    expect(await releaseAudits()).toEqual([expect.objectContaining({afterData:expect.objectContaining({
+      status:"cancelada",claimedByUserId:agent.id,incidentStatus:"aguardando_despacho"})})]);
+    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,returning.id),
+      eq(incidentEvents.nextStatus,"aguardando_despacho")))).toEqual([expect.objectContaining({teamId:team.id,
+      metadata:{assignmentId:oldClaim.id,assignmentStatus:"cancelada"}})]);
+    // Redispatch to the same team with a new individual owner, retaining the
+    // predecessor in audit. A stale historical claim is not authoritative.
+    expect((await sendAssign(b,returning.id,team.id,queuedAgain.statusRevision,returnVehicle)).status).toBe(200);
+    const otherCookie=COOKIE_NAME+"="+await createLocalSessionToken(otherAgent.id,passwordHash);
+    expect((await centralRequest(b,"incidents.respondToAssignment",{cookie:otherCookie,tenant:String(orgA.id),mutation:true,
+      input:{incidentId:returning.id,accepted:true,expectedStatusRevision:queuedAgain.statusRevision+1}})).status).toBe(200);
+    const claims=await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,returning.id)).orderBy(incidentAssignments.id);
+    expect(claims).toEqual([expect.objectContaining({id:oldClaim.id,status:"cancelada",claimedByUserId:agent.id}),
+      expect.objectContaining({status:"aceita",claimedByUserId:otherAgent.id})]);
+    const newClaim=claims[1];
+    expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"assignment"),
+      eq(auditLogs.resourceId,newClaim.id),eq(auditLogs.action,"create")))).toEqual([expect.objectContaining({
+      afterData:expect.objectContaining({previousAssignmentId:oldClaim.id,previousTeamId:team.id})})]);
+    const nextRevision=queuedAgain.statusRevision+2;
+    const staleOwnerTransition=()=>centralRequest(a,"incidents.transition",{...authorized,mutation:true,
+      input:{incidentId:returning.id,nextStatus:"em_atendimento",expectedStatus:"aceita",
+      expectedStatusRevision:nextRevision,note:"Synthetic stale owner"}});
+    expect((await staleOwnerTransition()).status).toBe(403);
+    // Historical inconsistency left by an older release: later cancelled
+    // row must block an older accepted row, not resurrect its owner.
+    try{
+      await db.update(incidentAssignments).set({status:"aceita"}).where(eq(incidentAssignments.id,oldClaim.id));
+      await db.update(incidentAssignments).set({status:"cancelada"}).where(eq(incidentAssignments.id,newClaim.id));
+      expect((await staleOwnerTransition()).status).toBe(403);
+    }finally{
+      await db.update(incidentAssignments).set({status:"cancelada"}).where(eq(incidentAssignments.id,oldClaim.id));
+      await db.update(incidentAssignments).set({status:"aceita"}).where(eq(incidentAssignments.id,newClaim.id));
+    }
+    expect((await centralRequest(b,"incidents.transition",{cookie:adminCookie,tenant:String(orgA.id),mutation:true,
+      input:{incidentId:returning.id,nextStatus:"cancelada",expectedStatus:"aceita",
+      expectedStatusRevision:nextRevision,note:"Synthetic cancellation"}})).status).toBe(200);
+    expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.id,newClaim.id)))
+      .toEqual([expect.objectContaining({status:"cancelada",claimedByUserId:otherAgent.id})]);
+    expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"assignment"),
+      eq(auditLogs.resourceId,newClaim.id),eq(auditLogs.action,"cancel")))).toHaveLength(1);
+    console.log("AXD_ASSIGNMENT_LIFECYCLE_PASS");
 
     const allUsers = await centralRequest(b, "administration.users", { cookie: adminCookie });
     expect(allUsers.status).toBe(200);
