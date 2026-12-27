@@ -7,6 +7,7 @@ import {
   assertCanEditIncident,
   assertCanReadIncident,
   assertCanTransitionIncident,
+  assertIncidentClaimOwner,
   assertOperation,
   assertOwnTeam,
 } from "./authorization";
@@ -78,6 +79,12 @@ describe("regras de autorização operacional", () => {
     const agent = user({ operationalRole: "agente", teamId: 3 });
     expect(() => assertCanTransitionIncident(agent, incident({ status: "despachada" }), "aceita")).not.toThrow();
     expect(() => assertCanTransitionIncident(agent, incident({ status: "despachada" }), "cancelada")).toThrow(TRPCError);
+  });
+
+  it("exige posse individual do agente para operar o despacho", () => {
+    expect(() => assertIncidentClaimOwner(7, 7, "não deveria falhar")).not.toThrow();
+    expect(() => assertIncidentClaimOwner(7, 8, "Somente o agente responsável pode operar.")).toThrow(TRPCError);
+    expect(() => assertIncidentClaimOwner(7, null, "Somente o agente responsável pode operar.")).toThrow(TRPCError);
   });
 
   it("permite evidência somente para agente da equipe em atendimento ativo", () => {

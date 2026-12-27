@@ -148,6 +148,7 @@ export const incidentAssignments = mysqlTable(
     teamId: int("team_id").notNull().references(() => teams.id),
     vehicleId: int("vehicle_id").references(() => vehicles.id, { onDelete: "set null" }),
     dispatchedByUserId: int("dispatched_by_user_id").notNull().references(() => users.id),
+    claimedByUserId: int("claimed_by_user_id").references(() => users.id, { onDelete: "set null" }),
     status: assignmentStatusEnum.notNull().default("pendente"),
     estimatedArrivalMinutes: int("estimated_arrival_minutes"),
     dispatchedAt: timestamp("dispatched_at").defaultNow().notNull(),
@@ -157,7 +158,7 @@ export const incidentAssignments = mysqlTable(
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
   },
-  table => [index("assignments_incident_idx").on(table.incidentId), index("assignments_team_status_idx").on(table.teamId, table.status)],
+  table => [index("assignments_incident_idx").on(table.incidentId), index("assignments_team_status_idx").on(table.teamId, table.status), index("assignments_claimed_user_idx").on(table.claimedByUserId)],
 );
 
 export const incidentEvidence = mysqlTable(

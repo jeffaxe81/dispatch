@@ -68,6 +68,12 @@ export function assertCanAddIncidentEvidence(user: CurrentUser, incident: Incide
   }
 }
 
+export function assertIncidentClaimOwner(actorUserId: number, claimedByUserId: number | null | undefined, message: string) {
+  if (claimedByUserId !== actorUserId) {
+    throw new TRPCError({ code: "FORBIDDEN", message });
+  }
+}
+
 export function assertOwnTeam(user: CurrentUser, teamId: number) {
   assertActiveOperationalUser(user);
   if (user.operationalRole !== "agente" || user.teamId !== teamId) {

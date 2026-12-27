@@ -152,6 +152,34 @@ function vitePluginManusDebugCollector(): Plugin {
 
 const plugins = [react(), tailwindcss(), jsxLocPlugin(), vitePluginManusRuntime(), vitePluginManusDebugCollector()];
 
+/**
+ * Keep the first paint small without coupling route code to a specific page.
+ * The heavy feature groups are already loaded through React.lazy in App.tsx;
+ * explicit vendor chunks prevent Rollup from pulling their dependencies back
+ * into the main entry chunk through shared imports.
+ */
+function manualChunks(id: string) {
+  if (!id.includes("node_modules")) return undefined;
+
+  if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("scheduler")) {
+    return "react-vendor";
+  }
+  if (id.includes("leaflet") || id.includes("react-leaflet") || id.includes("@googlemaps")) {
+    return "maps-vendor";
+  }
+  if (id.includes("recharts")) {
+    return "charts-vendor";
+  }
+  if (id.includes("framer-motion")) {
+    return "motion-vendor";
+  }
+  if (id.includes("@radix-ui")) {
+    return "ui-vendor";
+  }
+
+  return undefined;
+}
+
 export default defineConfig({
   plugins,
   resolve: {
@@ -167,6 +195,11 @@ export default defineConfig({
   build: {
     outDir: path.resolve(import.meta.dirname, "dist/public"),
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks,
+      },
+    },
   },
   server: {
     host: true,

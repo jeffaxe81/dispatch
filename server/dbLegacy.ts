@@ -73,7 +73,7 @@ import {
 } from "../shared/homologationProfiles";
 import { parseOpenapiDocument } from "./openapi";
 import { storageGet, storagePutReservedProfilePhoto, storagePutReservedIncidentEvidence } from "./storage";
-import { assertCanAddIncidentEvidence, assertCanEditIncident, assertCanReadIncident, assertCanTransitionIncident, assertOwnTeam } from "./authorization";
+import { assertCanAddIncidentEvidence, assertCanEditIncident, assertCanReadIncident, assertCanTransitionIncident, assertIncidentClaimOwner, assertOwnTeam } from "./authorization";
 import type {LockedMutationPermissionScope} from "./accessControl";
 import { TRPCError } from "@trpc/server";
 import { assertRecentTeamLocation } from "./teamLocationFreshness";
@@ -833,6 +833,21 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
       await assertIncidentWriteTeam(tx,before.assignedTeamId,input.expectedTenantId,liveActor.operationalRole==="agente"):undefined;
     // Authorization is authoritative before stale-state diagnostics.
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    const endsAssignment=input.nextStatus==="aguardando_despacho" || input.nextStatus==="cancelada" || input.nextStatus==="concluida";
+    // Select the latest row irrespective of its status. An older accepted
+    // assignment must never resurrect a revoked or superseded claim.
+    const assignment=before.assignedTeamId!==null && (endsAssignment || liveActor.operationalRole==="agente")?
+      (await tx.select().from(incidentAssignments)
+        .where(and(eq(incidentAssignments.incidentId,input.incidentId),eq(incidentAssignments.teamId,before.assignedTeamId)))
+        .orderBy(desc(incidentAssignments.createdAt),desc(incidentAssignments.id)).limit(1).for("update"))[0]:undefined;
+    if (liveActor.operationalRole === "agente") {
+      // A former owner of an already terminal occurrence may only receive
+      // the normal stale CAS conflict below, never authorize a new transition.
+      const terminal=before.status==="concluida" || before.status==="cancelada";
+      if(!terminal && assignment?.status!=="aceita")
+        throw new TRPCError({code:"FORBIDDEN",message:"Despacho sem atribuição aceita."});
+      assertIncidentClaimOwner(input.actorUserId,assignment?.claimedByUserId,"Somente o agente responsável pelo despacho pode alterar esta ocorrência.");
+    }
     if(input.expectedAssignedTeamId!==undefined && before.assignedTeamId!==input.expectedAssignedTeamId)
       throw new TRPCError({code:"CONFLICT",message:"Equipe da ocorrência alterada. Atualize os dados."});
     assertCurrentIncidentTransition(before.status, input.nextStatus, input.expectedStatus);
@@ -850,14 +865,37 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
       patch.closeSummary = input.note;
     }
     if (input.nextStatus === "cancelada") patch.cancelledAt = now;
+    if (input.nextStatus === "aguardando_despacho") {
+      // The queue is unassigned. Historical team, vehicle, acceptance and
+      // owner remain on the assignment and on the transition audit.
+      patch.assignedTeamId=null;
+      patch.assignedVehicleId=null;
+      patch.acceptedAt=null;
+    }
+    const retired=endsAssignment && assignment &&
+      (assignment.status==="pendente" || assignment.status==="aceita") ? assignment : undefined;
+    const retiredStatus=input.nextStatus==="concluida" && retired?.status==="aceita" ? "concluida" : "cancelada";
     await tx.update(incidents).set({ ...patch, statusRevision: sql`${incidents.statusRevision} + 1` }).where(eq(incidents.id, input.incidentId));
+    if(retired){
+      await tx.update(incidentAssignments).set({status:retiredStatus,updatedAt:now})
+        .where(eq(incidentAssignments.id,retired.id));
+      // Retain claimedByUserId on the historical row, but a terminal
+      // assignment never grants operational ownership.
+      await tx.insert(auditLogs).values({
+        resourceType:"assignment",resourceId:retired.id,actorUserId:input.actorUserId,
+        action:input.nextStatus==="aguardando_despacho"?"release":retiredStatus==="concluida"?"complete":"cancel",
+        beforeData:{incidentId:input.incidentId,teamId:retired.teamId,status:retired.status,claimedByUserId:retired.claimedByUserId},
+        afterData:{incidentId:input.incidentId,teamId:retired.teamId,status:retiredStatus,claimedByUserId:retired.claimedByUserId,incidentStatus:input.nextStatus},
+      });
+    }
     const after = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1))[0];
     if (!after) throw new Error("Falha ao alterar status.");
     await tx.insert(incidentEvents).values({
       incidentId: after.id,
       actorUserId: input.actorUserId,
-      teamId: after.assignedTeamId,
+      teamId: retired?.teamId ?? after.assignedTeamId,
       eventType: "status_changed",
+      ...(retired?{metadata:{assignmentId:retired.id,assignmentStatus:retiredStatus}}:{}),
       previousStatus: before.status,
       nextStatus: after.status,
       message: input.note,
@@ -924,6 +962,11 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
     assertExpectedIncidentStatusRevision(before.statusRevision, input.expectedStatusRevision);
     if (before.status !== "triagem" && before.status !== "aguardando_despacho")
       throw new TRPCError({code:"CONFLICT",message:"Ocorrência alterada antes do despacho. Atualize os dados."});
+    // The incident lock serializes redispatch and keeps the predecessor
+    // stable for the historical audit reference.
+    const [previousAssignment]=await tx.select({id:incidentAssignments.id,teamId:incidentAssignments.teamId})
+      .from(incidentAssignments).where(eq(incidentAssignments.incidentId,input.incidentId))
+      .orderBy(desc(incidentAssignments.createdAt),desc(incidentAssignments.id)).limit(1).for("update");
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     const now = new Date();
     const [assignment] = await tx.insert(incidentAssignments).values({
@@ -947,7 +990,8 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
       previousStatus: before.status,
       nextStatus: after.status,
       message: `Equipe ${team.code} designada para atendimento.`,
-      metadata: { vehicleId: input.vehicleId ?? null, estimatedArrivalMinutes: input.estimatedArrivalMinutes ?? null },
+      metadata: { vehicleId: input.vehicleId ?? null, estimatedArrivalMinutes: input.estimatedArrivalMinutes ?? null,
+        ...(previousAssignment?{previousAssignmentId:previousAssignment.id,previousTeamId:previousAssignment.teamId}:{}) },
     });
     await tx.insert(auditLogs).values({ resourceType: "incident", resourceId: after.id, action: "team_assigned", actorUserId: input.actorUserId, beforeData: snapshotIncident(before), afterData: snapshotIncident(after) });
     await tx.insert(auditLogs).values({
@@ -956,7 +1000,8 @@ export async function assignTeamToIncident(input: { incidentId: number; teamId: 
       action: "create",
       actorUserId: input.actorUserId,
       beforeData: null,
-      afterData: { incidentId: input.incidentId, teamId: input.teamId, vehicleId: input.vehicleId ?? null, status: "pendente" },
+      afterData: { incidentId: input.incidentId, teamId: input.teamId, vehicleId: input.vehicleId ?? null, status: "pendente",
+        ...(previousAssignment?{previousAssignmentId:previousAssignment.id,previousTeamId:previousAssignment.teamId}:{}) },
     });
     return after;
   });
@@ -1002,7 +1047,7 @@ export async function respondToAssignment(input: { incidentId: number; teamId: n
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     const now = new Date();
     const nextStatus: IncidentStatus = input.accepted ? "aceita" : "aguardando_despacho";
-    await tx.update(incidentAssignments).set({ status: input.accepted ? "aceita" : "recusada", acceptedAt: input.accepted ? now : null, declinedAt: input.accepted ? null : now, responseNote: input.note ?? null }).where(eq(incidentAssignments.id, assignment.id));
+    await tx.update(incidentAssignments).set({ status: input.accepted ? "aceita" : "recusada", claimedByUserId: input.accepted ? input.actorUserId : null, acceptedAt: input.accepted ? now : null, declinedAt: input.accepted ? null : now, responseNote: input.note ?? null }).where(eq(incidentAssignments.id, assignment.id));
     await tx.update(incidents).set({ status: nextStatus, statusRevision: sql`${incidents.statusRevision} + 1`, acceptedAt: input.accepted ? now : null, assignedTeamId: input.accepted ? input.teamId : null, assignedVehicleId: input.accepted ? before.assignedVehicleId : null }).where(eq(incidents.id, input.incidentId));
     await tx.update(teams).set({ status: input.accepted ? "em_deslocamento" : "disponivel" }).where(eq(teams.id, input.teamId));
     const after = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1))[0];
@@ -1015,7 +1060,7 @@ export async function respondToAssignment(input: { incidentId: number; teamId: n
       action: input.accepted ? "accept" : "decline",
       actorUserId: input.actorUserId,
       beforeData: { status: "pendente", responseNote: null },
-      afterData: { status: input.accepted ? "aceita" : "recusada", responseNote: input.note ?? null },
+      afterData: { status: input.accepted ? "aceita" : "recusada", claimedByUserId: input.accepted ? input.actorUserId : null, responseNote: input.note ?? null },
     });
     return after;
   });
@@ -1118,12 +1163,49 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     assertIncidentWriteActor(actor,input.expectedActor);
     assertOwnTeam(actor,input.teamId);
     const scope=await lockMutationPermission(tx,actor,"occurrences.transition",input);
+    // Match incident mutations' incident-before-team locking order. Re-read
+    // after locking the team so a changed candidate cannot authorize a write.
+    const lockActiveDispatches=()=>tx.select({id:incidents.id}).from(incidents)
+      .where(and(eq(incidents.assignedTeamId,input.teamId),
+        inArray(incidents.status,["aceita","em_atendimento","pausada"])))
+      .orderBy(incidents.id).limit(2).for("update");
+    const initialDispatches=await lockActiveDispatches();
     const team = (await tx.select({id:teams.id,active:teams.active,organizationId:teams.organizationId,organizationalUnitId:teams.organizationalUnitId})
       .from(teams).where(eq(teams.id,input.teamId)).limit(1).for("update"))[0];
     if (!team?.active || (input.expectedTenantId !== undefined && team.organizationId !== input.expectedTenantId))
       throw new TRPCError({code:"FORBIDDEN",message:"Equipe inativa ou fora da organização autorizada."});
     // Scope and expiration must be checked before any idempotency lookup,
     // including retries of a known capture after a role or unit changed.
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    // Resolve the operational dispatch from locked server state, never from
+    // the client or an earlier receipt. Do not filter by actor: ambiguity and
+    // a missing or revoked claim must fail closed, even for replays.
+    const activeIncidents=await lockActiveDispatches();
+    if(initialDispatches.length!==activeIncidents.length ||
+      initialDispatches.some((row,index)=>row.id!==activeIncidents[index]?.id))
+      throw new TRPCError({code:"CONFLICT",message:"Despacho alterado durante a captura. Atualize os dados."});
+    if(activeIncidents.length===0)
+      throw new TRPCError({code:"FORBIDDEN",message:"Localização operacional exige despacho aceito."});
+    if(activeIncidents.length!==1)
+      throw new TRPCError({code:"CONFLICT",message:"Mais de uma ocorrência ativa para a equipe. Atualize o despacho."});
+    const incidentId=activeIncidents[0].id;
+    if(team.organizationId===null)
+      throw new TRPCError({code:"FORBIDDEN",message:"Despacho sem organização operacional autorizada."});
+    await assertIncidentWriteTenant(tx,incidentId,team.organizationId);
+    // The latest assignment, including a refused or cancelled assignment,
+    // is authoritative. An older accepted assignment cannot restore a claim.
+    const [assignment]=await tx.select({
+      id:incidentAssignments.id,status:incidentAssignments.status,
+      claimedByUserId:incidentAssignments.claimedByUserId,
+    }).from(incidentAssignments)
+      .where(and(eq(incidentAssignments.incidentId,incidentId),eq(incidentAssignments.teamId,input.teamId)))
+      .orderBy(desc(incidentAssignments.createdAt),desc(incidentAssignments.id)).limit(1).for("update");
+    if(!assignment || assignment.status!=="aceita")
+      throw new TRPCError({code:"FORBIDDEN",message:"Despacho sem atribuição aceita."});
+    assertIncidentClaimOwner(input.userId,assignment.claimedByUserId,"Somente o agente responsável pelo despacho pode transmitir localização operacional.");
+    const assignmentId=assignment.id;
+    // Ownership and tenant rows stay locked through replay, quota, map and
+    // audit. Recheck session/scope after waiting on these additional locks.
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     // A capture can become stale while waiting for a database lock.
     assertRecentTeamLocation(input.capturedAt);
@@ -1149,7 +1231,7 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
       headingDegrees:input.headingDegrees?.toFixed(2)??null,capturedAt,
     };
     // A server-verified session, not a request-selected session or device, owns
-    // the stream. Lock order remains actor -> session -> scope -> team -> receipts.
+    // the stream. Lock order remains actor -> session -> scope -> incident -> team -> dispatch ownership -> receipts.
     const stream={sessionHash:hashLocalSessionId(input.session.jti),organizationId:captureScopeOrgId,teamId:input.teamId};
     const receiptScope=and(eq(teamLocationSequenceReceipts.sessionHash,stream.sessionHash),
       eq(teamLocationSequenceReceipts.organizationId,stream.organizationId),
@@ -1220,7 +1302,7 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     });
     await tx.update(teams).set({lastLatitude:fix.latitude,lastLongitude:fix.longitude,lastLocationAt:capturedAt})
       .where(teamLocationAdvancePredicate(input.teamId,capturedAt));
-    await tx.insert(auditLogs).values({ resourceType: "team", resourceId: input.teamId, action: "location_received", actorUserId: input.userId, beforeData: null, afterData: { locationStored: true, capturedAt: capturedAt.toISOString() } });
+    await tx.insert(auditLogs).values({ resourceType: "team", resourceId: input.teamId, action: "location_received", actorUserId: input.userId, beforeData: null, afterData: { locationStored: true, capturedAt: capturedAt.toISOString(), incidentId, assignmentId } });
   });
 }
 
@@ -1670,17 +1752,25 @@ export async function addIncidentEvidence(input: {
     const tenantId = mapping.organizationId;
     const team = await assertIncidentWriteTeam(tx, input.teamId, tenantId);
     await assertMutationTarget(tx, scope, team, tenantId, input.session);
-    return { scope, team, tenantId };
+    const [assignment]=await tx.select({id:incidentAssignments.id,status:incidentAssignments.status,claimedByUserId:incidentAssignments.claimedByUserId})
+      .from(incidentAssignments)
+      .where(and(eq(incidentAssignments.incidentId,input.incidentId),eq(incidentAssignments.teamId,input.teamId)))
+      .orderBy(desc(incidentAssignments.createdAt),desc(incidentAssignments.id)).limit(1).for("update");
+    if(assignment?.status!=="aceita")
+      throw new TRPCError({code:"FORBIDDEN",message:"Despacho sem atribuição aceita."});
+    assertIncidentClaimOwner(input.actorUserId,assignment.claimedByUserId,"Somente o agente responsável pelo despacho pode anexar evidências.");
+    await assertMutationTarget(tx, scope, team, tenantId, input.session);
+    return { scope, team, tenantId, assignmentId:assignment.id };
   };
 
-  const reservedTenantId = await db.transaction(async tx => {
+  const reservedDispatch = await db.transaction(async tx => {
     const authorization = await checkWriteBoundary(tx);
     await tx.insert(incidentEvidenceUploadAttempts).values({
       attemptId, storageKey, incidentId: input.incidentId,
       actorUserId: input.actorUserId, teamId: input.teamId,
       state: "reserved",
     });
-    return authorization.tenantId;
+    return {tenantId:authorization.tenantId,assignmentId:authorization.assignmentId};
   });
 
   try {
@@ -1690,7 +1780,11 @@ export async function addIncidentEvidence(input: {
     return await db.transaction(async tx => {
       // Keep the original tenant even if the caller omitted an explicit
       // selector and the incident/team ownership changes during the PUT.
-      const authorization = await checkWriteBoundary(tx, reservedTenantId);
+      const authorization = await checkWriteBoundary(tx, reservedDispatch.tenantId);
+      // A new acceptance by the same agent after release is still a new
+      // dispatch. Never publish a reservation under a different assignment.
+      if(authorization.assignmentId!==reservedDispatch.assignmentId)
+        throw new TRPCError({code:"FORBIDDEN",message:"A atribuição do despacho mudou durante o envio da evidência."});
       const [reservation] = await tx.select().from(incidentEvidenceUploadAttempts)
         .where(eq(incidentEvidenceUploadAttempts.attemptId, attemptId)).limit(1).for("update");
       if (!reservation || reservation.state !== "reserved" ||

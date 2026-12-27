@@ -267,6 +267,13 @@
       "when": 1794024000000,
       "tag": "0037_gps_cluster_ingress_quota",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "5",
+      "when": 1798168971332,
+      "tag": "0038_assignment_claim_ownership",
+      "breakpoints": true
     }
   ]
 }

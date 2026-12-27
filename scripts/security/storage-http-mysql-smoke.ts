@@ -13,7 +13,7 @@ import { registerStorageProxy } from "../../server/_core/storageProxy";
 import { COOKIE_NAME } from "../../shared/const";
 
 type Mode = "success" | "presign_503" | "put_503_after_store" | "revoke_during_put" | "deactivate_team_during_put"
-  | "revoke_grant_during_put" | "change_grant_scope_during_put" | "expire_grant_during_put" | "deactivate_org_during_put" | "transfer_tenant_during_put";
+  | "revoke_grant_during_put" | "change_grant_scope_during_put" | "expire_grant_during_put" | "deactivate_org_during_put" | "transfer_tenant_during_put" | "reassign_during_put";
 const STORE_ORIGIN = "http://127.0.0.1:8765";
 const CI_KEY = "ci-synthetic-storage-only";
 
@@ -59,6 +59,7 @@ async function main() {
   let scopedRoleId: number | null = null;
   let uploadRoleId: number | null = null;
   let incidentId: number | null = null;
+  let replacementAssignmentId: number | null = null;
   let mode: Mode = "success";
   // One-shot mutation inside the actual provider GET, before returning bytes.
   let duringGet: (() => Promise<unknown>) | undefined;
@@ -131,6 +132,13 @@ async function main() {
           await conn.execute("UPDATE teams SET organization_id=? WHERE id=?", [otherOrganizationId, teamId]);
           await conn.execute("UPDATE incident_tenant_scopes SET organization_id=? WHERE incident_id=?", [otherOrganizationId, incidentId]);
           await conn.execute("UPDATE user_role_assignments SET organization_id=? WHERE user_id=? AND role_id=?", [otherOrganizationId,userId,uploadRoleId]);
+        }
+        if (mode === "reassign_during_put") {
+          const [replacement] = await conn.execute<ResultSetHeader>(
+            "INSERT INTO incident_assignments (incident_id, team_id, dispatched_by_user_id, claimed_by_user_id, assignment_status, accepted_at) VALUES (?, ?, ?, ?, 'aceita', NOW())",
+            [incidentId, teamId, userId, userId],
+          );
+          replacementAssignmentId = replacement.insertId;
         }
         if (mode === "put_503_after_store")
           { res.writeHead(503); res.end("synthetic provider failure after object persistence"); return; }
@@ -228,6 +236,12 @@ async function main() {
     );
     incidentId = incident.insertId;
     await conn.execute("INSERT INTO incident_tenant_scopes (incident_id, organization_id) VALUES (?, ?)", [incidentId, organizationId]);
+    // The incident is seeded as accepted, so create the corresponding
+    // assignment ownership required by the operational evidence contract.
+    await conn.execute(
+      "INSERT INTO incident_assignments (incident_id, team_id, dispatched_by_user_id, claimed_by_user_id, assignment_status, accepted_at) VALUES (?, ?, ?, ?, 'aceita', NOW())",
+      [incidentId, teamId, userId, userId],
+    );
     const token = await createLocalSessionToken(userId, passwordHash);
     const identity = await verifyLocalSessionToken(token);
     assert.ok(identity);
@@ -278,6 +292,21 @@ async function main() {
         [incidentId],
       );
       assert.equal(Number(result[0]?.total), expected);
+    }
+
+    // A revoked latest dispatch cannot inherit ownership from historical acceptance.
+    const [revokedAssignment] = await conn.execute<ResultSetHeader>(
+      "INSERT INTO incident_assignments (incident_id, team_id, dispatched_by_user_id, claimed_by_user_id, assignment_status, accepted_at) VALUES (?, ?, ?, ?, 'cancelada', NOW())",
+      [incidentId, teamId, userId, userId],
+    );
+    try {
+      await assert.rejects(addIncidentEvidence({...input, fileName:"revoked-latest.pdf"}), /Despacho sem atribuição aceita/);
+      assert.equal(presignRequests, 0);
+      assert.equal(putRequests, 0);
+      assert.equal((await rows()).length, 0);
+      await checkNoExtraEvidence(0);
+    } finally {
+      await conn.execute("DELETE FROM incident_assignments WHERE id=?", [revokedAssignment.insertId]);
     }
 
     const successful = await addIncidentEvidence({
@@ -761,6 +790,12 @@ async function main() {
       await conn.execute("UPDATE teams SET organization_id=? WHERE id=?", [organizationId,teamId]);
       await conn.execute("UPDATE incident_tenant_scopes SET organization_id=? WHERE incident_id=?", [organizationId,incidentId]);
       await conn.execute("UPDATE user_role_assignments SET organization_id=? WHERE user_id=? AND role_id=?", [organizationId,userId,uploadRoleId]);
+    }
+    // Same agent and team, different assignment: the old reservation cannot publish.
+    try { await rejectAfterPut("reassign_during_put", "http-reassigned.pdf", /A atribuição do despacho mudou/); }
+    finally {
+      if (replacementAssignmentId !== null)
+        await conn.execute("DELETE FROM incident_assignments WHERE id=?", [replacementAssignmentId]);
     }
     console.log("PASS: evidence upload revalidates managed grant, team scope, expiration, active organization and original tenant before reservation and publication; denied uploads retain only reconciliation state, no evidence/event/audit.");
 
