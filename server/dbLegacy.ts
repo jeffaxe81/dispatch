@@ -1140,34 +1140,32 @@ export function decideGpsIncidentAuthorization(rows: GpsIncidentAuthorization[])
   return rows[0];
 }
 
-/**
- * Admission for authenticated, schema-valid GPS HTTP mutations. Commit this
- * short transaction separately so a replay, validation error or rolled-back
- * location write cannot undo the charge. No tenant, device or session supplied
- * by the request can reset it. The protected router owns actor identity.
- */
-export async function assertGpsRequestQuota(actorUserId:number):Promise<void>{
-  const db=await requireDb();
-  const allowed=await db.transaction(async tx=>{
-    // The unique actor row serializes independent application processes.
-    // The no-op upsert also handles the first-request race atomically.
-    await tx.insert(gpsActorRequestQuotas).values({actorUserId})
-      .onDuplicateKeyUpdate({set:{actorUserId}});
-    const [quota]=await tx.select({
-      requestCount:gpsActorRequestQuotas.requestCount,
-      expired:sql<number>`CASE WHEN TIMESTAMPADD(SECOND, ${GPS_REQUEST_WINDOW_SECONDS}, ${gpsActorRequestQuotas.windowStartedAt}) <= CURRENT_TIMESTAMP(3) THEN 1 ELSE 0 END`,
-    }).from(gpsActorRequestQuotas).where(eq(gpsActorRequestQuotas.actorUserId,actorUserId)).limit(1).for("update");
-    if(!quota)throw Error("Reserva de requisição GPS indisponível.");
-    if(Number(quota.expired)===1){
-      await tx.update(gpsActorRequestQuotas).set({windowStartedAt:sql`CURRENT_TIMESTAMP(3)`,requestCount:1})
-        .where(eq(gpsActorRequestQuotas.actorUserId,actorUserId));
-      return true;
-    }
-    if(quota.requestCount>=GPS_MAX_REQUESTS_PER_WINDOW)return false;
-    await tx.update(gpsActorRequestQuotas).set({requestCount:quota.requestCount+1})
+/** Update the actor request quota using an already-open transaction. */
+async function gpsRequestQuotaAllowed(tx:any,actorUserId:number):Promise<boolean>{
+  // The unique actor row serializes independent application processes.
+  // The no-op upsert also handles the first-request race atomically.
+  await tx.insert(gpsActorRequestQuotas).values({actorUserId})
+    .onDuplicateKeyUpdate({set:{actorUserId}});
+  const [quota]=await tx.select({
+    requestCount:gpsActorRequestQuotas.requestCount,
+    expired:sql<number>`CASE WHEN TIMESTAMPADD(SECOND, ${GPS_REQUEST_WINDOW_SECONDS}, ${gpsActorRequestQuotas.windowStartedAt}) <= CURRENT_TIMESTAMP(3) THEN 1 ELSE 0 END`,
+  }).from(gpsActorRequestQuotas).where(eq(gpsActorRequestQuotas.actorUserId,actorUserId)).limit(1).for("update");
+  if(!quota)throw Error("Reserva de requisição GPS indisponível.");
+  if(Number(quota.expired)===1){
+    await tx.update(gpsActorRequestQuotas).set({windowStartedAt:sql`CURRENT_TIMESTAMP(3)`,requestCount:1})
       .where(eq(gpsActorRequestQuotas.actorUserId,actorUserId));
     return true;
-  });
+  }
+  if(quota.requestCount>=GPS_MAX_REQUESTS_PER_WINDOW)return false;
+  await tx.update(gpsActorRequestQuotas).set({requestCount:quota.requestCount+1})
+    .where(eq(gpsActorRequestQuotas.actorUserId,actorUserId));
+  return true;
+}
+
+/** Admission for authenticated, schema-valid GPS HTTP mutations. */
+export async function assertGpsRequestQuota(actorUserId:number):Promise<void>{
+  const db=await requireDb();
+  const allowed=await db.transaction(tx=>gpsRequestQuotaAllowed(tx,actorUserId));
   if(!allowed)throw new TRPCError({code:"TOO_MANY_REQUESTS",message:"Limite de requisições GPS atingido. Aguarde e tente novamente."});
 }
 
@@ -1241,7 +1239,8 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     // A capture can become stale while waiting for a database lock.
     assertRecentTeamLocation(input.capturedAt);
     assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
-    await assertGpsRequestQuota(input.userId);
+    if(!await gpsRequestQuotaAllowed(tx,input.userId))
+      throw new TRPCError({code:"TOO_MANY_REQUESTS",message:"Limite de requisições GPS atingido. Aguarde e tente novamente."});
     // Match the UUID payload and TIMESTAMP(3) for both history and the map.
     const capturedAt=new Date(input.capturedAt.getTime());
     if(input.captureId!==undefined && (typeof input.captureId!=="string" || !GPS_CAPTURE_ID_RE.test(input.captureId)))
