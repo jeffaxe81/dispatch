@@ -8,7 +8,8 @@ const VALID_STATUSES = new Set(["triagem", "aguardando_despacho", "despachada", 
 const MAX_SNAPSHOT = 50;
 type StoragePort = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 export type AgentOfflineScope = { userId: number; organizationId: number; teamId: number };
-export type AgentOfflineAssignment = { id: number; code: string; category: string; status: string };
+// Optional only to read existing v1 snapshots; fresh saves require a valid revision.
+export type AgentOfflineAssignment = { id: number; code: string; category: string; status: string; statusRevision?: number };
 type Envelope<T> = { version: 1; scope: AgentOfflineScope; createdAt: number; expiresAt: number; payload: T };
 
 function validId(v: unknown): v is number {
@@ -22,7 +23,8 @@ function validAssignment(value: unknown): value is AgentOfflineAssignment {
   const v = value as Record<string, unknown>;
   return validId(v.id) && typeof v.code === "string" && /^[a-zA-Z0-9_-]{1,60}$/.test(v.code) &&
     typeof v.category === "string" && v.category.length > 0 && v.category.length <= 80 &&
-    typeof v.status === "string" && VALID_STATUSES.has(v.status);
+    typeof v.status === "string" && VALID_STATUSES.has(v.status) &&
+    (v.statusRevision === undefined || validId(v.statusRevision));
 }
 export function agentOfflineKey(scope: AgentOfflineScope, type: "list" | "note", incidentId?: number): string {
   if (!validScope(scope) || (type === "note" && !validId(incidentId))) {
@@ -61,13 +63,13 @@ function validList(value: unknown): value is AgentOfflineAssignment[] {
   return Array.isArray(value) && value.length <= MAX_SNAPSHOT && value.every(validAssignment) &&
     new Set(value.map(item => item.id)).size === value.length;
 }
-function redactAssignment({ id, code, category, status }: AgentOfflineAssignment): AgentOfflineAssignment {
-  return { id, code, category, status };
+function redactAssignment({ id, code, category, status, statusRevision }: AgentOfflineAssignment): AgentOfflineAssignment {
+  return { id, code, category, status, ...(statusRevision === undefined ? {} : { statusRevision }) };
 }
 /** F041: capture only explicitly authorized, redacted rows after a successful server query. */
 export function saveLastAuthorizedAssignments(storage: StoragePort, scope: AgentOfflineScope, rows: AgentOfflineAssignment[], now = Date.now()) {
   const safe = rows.slice(0, MAX_SNAPSHOT).map(redactAssignment);
-  if (!validList(safe)) throw new Error("Lista offline inválida.");
+  if (!validList(safe) || !safe.every(row => validId(row.statusRevision))) throw new Error("Lista offline inválida: revisão obrigatória.");
   write(storage, agentOfflineKey(scope, "list"), scope, safe, now);
 }
 export function loadLastAuthorizedAssignments(storage: StoragePort, scope: AgentOfflineScope, now = Date.now()): AgentOfflineAssignment[] {
