@@ -395,3 +395,10 @@ CI no SHA corretivo: [Qualidade](https://github.com/jeffaxe81/dispatch/actions/r
 | Requisito | Falha e correção | Commit / evidência | Estado |
 |---|---|---|---|
 | AXD-REQ-000003 / Issue #322 | Atualização GPS aceitava membro da equipe sem posse individual; consulta autoritativa exige ocorrência ativa + atribuição aceita + `responsibleAgentId`, com revalidação sob lock e quota posterior à autorização | `b0de24ec3f5d14e3dc8ffffd314cc69d7cafb895`; [relatório](runs/2026-12-27_1810_UTC_ISSUE322_GPS_OWNERSHIP.md); testes locais 42/42 PASS; [Qualidade 52150292327](https://github.com/jeffaxe81/dispatch/actions/runs/52150292327), [R004 52150292348](https://github.com/jeffaxe81/dispatch/actions/runs/52150292348) | CI e homologação operacional PENDING; Issue OPEN/NO_GO |
+
+
+## Adendo final 2026-12-27 UTC — Issue #322
+
+| Requisito | Correção | Evidência final | Estado |
+|---|---|---|---|
+| AXD-REQ-000003 / Issue #322 | Posse GPS individual no boundary transacional; quota após autorização; revalidação sob lock; auditoria com identificadores sem coordenadas | Runtime `c8cad5debf877ed0a904d63e54cb673bbcc8f2ca`, testes `7e5d985904183d1fdc3e296b6eeaf874308bd991`; [R004 52162661525](https://github.com/jeffaxe81/dispatch/actions/runs/52162661525) 38/38 MySQL 8.4.13; [Qualidade 52162661614](https://github.com/jeffaxe81/dispatch/actions/runs/52162661614); [Sessão 52162099726](https://github.com/jeffaxe81/dispatch/actions/runs/52162099726) | HOMOLOGADO tecnicamente; Issue autorizada para fechamento |
