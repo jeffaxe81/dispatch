@@ -64,8 +64,22 @@ export function queuePendingTransition(storage: StoragePort, scope: AgentOffline
   persist(storage, scope, [...items, next]);
 }
 
-export function removePendingTransition(storage: StoragePort, scope: AgentOfflineScope, incidentId: number, now = Date.now()) {
-  persist(storage, scope, loadPendingTransitions(storage, scope, now).filter(item => item.incidentId !== incidentId));
+function samePendingTransition(left: PendingTransition, right: PendingTransition) {
+  return left.incidentId === right.incidentId && left.createdAt === right.createdAt &&
+    left.code === right.code && left.expectedStatus === right.expectedStatus &&
+    left.expectedStatusRevision === right.expectedStatusRevision &&
+    left.nextStatus === right.nextStatus && left.note === right.note;
+}
+
+/** An older rendered entry must not send or delete its replacement. */
+export function isCurrentPendingTransition(storage: StoragePort, scope: AgentOfflineScope, expected: PendingTransition, now = Date.now()) {
+  return loadPendingTransitions(storage, scope, now).some(current => samePendingTransition(current, expected));
+}
+
+export function removePendingTransition(storage: StoragePort, scope: AgentOfflineScope, expected: PendingTransition, now = Date.now()) {
+  const items = loadPendingTransitions(storage, scope, now);
+  const remaining = items.filter(item => !samePendingTransition(item, expected));
+  if (remaining.length !== items.length) persist(storage, scope, remaining);
 }
 
 export function reconcilePendingTransition(item: PendingTransition, server?: { status: string; statusRevision: number }): PendingTransitionState {

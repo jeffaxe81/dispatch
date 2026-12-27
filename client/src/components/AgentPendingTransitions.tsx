@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import type { AgentOfflineScope } from "@/lib/agentOffline";
-import { loadPendingTransitions, reconcilePendingTransition, removePendingTransition, type PendingTransition, type PendingTransitionState } from "@/lib/agentPendingTransitions";
+import { isCurrentPendingTransition, loadPendingTransitions, reconcilePendingTransition, removePendingTransition, type PendingTransition, type PendingTransitionState } from "@/lib/agentPendingTransitions";
 import { statusLabels } from "@/lib/operational";
 
 type Props = {
@@ -32,22 +32,22 @@ export function AgentPendingTransitions({ scope, version, incidents, canSend, on
     return () => window.clearInterval(handle);
   }, [version]);
 
-  const discard = (incidentId: number) => {
-    removePendingTransition(window.sessionStorage, scope, incidentId);
+  const discard = (item: PendingTransition) => {
+    removePendingTransition(window.sessionStorage, scope, item);
     reload();
   };
   const send = async (item: PendingTransition) => {
     setSending(item.incidentId);
     setError("");
     try {
-      // Releitura: a pendência pode ter expirado desde a última renderização.
-      if (!loadPendingTransitions(window.sessionStorage, scope).some(current => current.incidentId === item.incidentId)) {
-        setError("A pendência expirou e não foi enviada.");
+      // Releia a identidade inteira: outra pendência pode ter substituído a exibida.
+      if (!isCurrentPendingTransition(window.sessionStorage, scope, item)) {
+        setError("A pendência expirou ou foi substituída e não foi enviada.");
         reload();
         return;
       }
       await onSend(item);
-      discard(item.incidentId);
+      discard(item);
     } catch (cause) {
       setError(`Envio não confirmado: ${cause instanceof Error ? cause.message : "falha de comunicação"}. Confira a situação antes de tentar de novo.`);
     } finally {
@@ -70,7 +70,7 @@ export function AgentPendingTransitions({ scope, version, incidents, canSend, on
           {canSend && <p>{STATE_TEXT[state]}</p>}
           <div className="flex gap-2">
             <Button type="button" size="sm" disabled={!canSend || state !== "ready" || sending !== null} onClick={() => void send(item)}>Enviar pendência</Button>
-            <Button type="button" size="sm" variant="outline" disabled={sending !== null} onClick={() => discard(item.incidentId)}>Descartar</Button>
+            <Button type="button" size="sm" variant="outline" disabled={sending !== null} onClick={() => discard(item)}>Descartar</Button>
           </div>
         </div>;
       })}

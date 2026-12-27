@@ -36,7 +36,7 @@ describe("fila offline de situação (#320)", () => {
   it("remove por descarte e no logout", () => {
     const storage = memory();
     queuePendingTransition(storage, scope, item);
-    removePendingTransition(storage, scope, 12);
+    removePendingTransition(storage, scope, loadPendingTransitions(storage, scope)[0]!);
     expect(storage.map.size).toBe(0);
     queuePendingTransition(storage, scope, item);
     clearSensitiveDispatchStorage(storage);
