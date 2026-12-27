@@ -14,15 +14,15 @@ function memory() {
     raw: store,
   };
 }
-const rows = [{ id: 15, code: "OCO-15", category: "Atendimento", status: "aceita", address: "NÃO PERSISTIR", description: "SEGREDO" }];
+const rows = [{ id: 15, code: "OCO-15", category: "Atendimento", status: "aceita", statusRevision: 4, address: "NÃO PERSISTIR", description: "SEGREDO" }];
 describe("AXED-F041/F042/F045/F046 — campo offline contido e sem replay", () => {
-  it("salva somente quatro campos da lista autorizada, sem endereço/descrição", () => {
+  it("salva somente cinco campos da lista autorizada, incluindo revisão e sem endereço/descrição", () => {
     const s = memory();
     saveLastAuthorizedAssignments(s, scope, rows, 1000);
     const raw = JSON.stringify([...s.raw.values()]);
     expect(raw).not.toContain("NÃO PERSISTIR");
     expect(raw).not.toContain("SEGREDO");
-    expect(loadLastAuthorizedAssignments(s, scope, 1200)).toEqual([{ id: 15, code: "OCO-15", category: "Atendimento", status: "aceita" }]);
+    expect(loadLastAuthorizedAssignments(s, scope, 1200)).toEqual([{ id: 15, code: "OCO-15", category: "Atendimento", status: "aceita", statusRevision: 4 }]);
   });
   it("isola usuário, organização e equipe por chave e por envelope", () => {
     const s = memory();
@@ -68,7 +68,8 @@ describe("AXED-F041/F042/F045/F046 — campo offline contido e sem replay", () =
 it("retorna somente campos permitidos ao ler um snapshot antigo", () => {
   const storage = memory();
   storage.setItem(agentOfflineKey(scope, "list"), JSON.stringify({
-    version: 1, scope, createdAt: 100, expiresAt: 100 + AGENT_OFFLINE_TTL_MS, payload: rows,
+    version: 1, scope, createdAt: 100, expiresAt: 100 + AGENT_OFFLINE_TTL_MS,
+    payload: rows.map(({statusRevision: _legacy, ...rest}) => rest),
   }));
   expect(loadLastAuthorizedAssignments(storage, scope, 110)).toEqual([
     { id: 15, code: "OCO-15", category: "Atendimento", status: "aceita" },
@@ -99,5 +100,20 @@ describe("F09/F10 — paridade de gravação offline", () => {
     saveLastAuthorizedAssignments(s, extendedScope, rows, 1000);
     expect(s.getItem(agentOfflineKey(scope, "list"))).not.toContain("NUNCA_PERSISTIR");
     expect(loadLastAuthorizedAssignments(s, scope, 1001)).toHaveLength(1);
+  });
+});
+
+
+describe("#326 — baseline offline monotônico", () => {
+  it.each([undefined, 0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER+1])("não grava revisão ausente/inválida: %s", statusRevision => {
+    const storage=memory();
+    expect(() => saveLastAuthorizedAssignments(storage, scope, [{...rows[0],statusRevision}], 100)).toThrow(/revisão obrigatória/);
+    expect(storage.raw.size).toBe(0);
+  });
+  it.each([0,-1,1.5,"4",null])("rejeita revisão adulterada na leitura: %s", statusRevision => {
+    const storage=memory();const key=agentOfflineKey(scope,"list");
+    storage.setItem(key, JSON.stringify({version:1,scope,createdAt:100,expiresAt:100+AGENT_OFFLINE_TTL_MS,payload:[{...rows[0],statusRevision}]}));
+    expect(loadLastAuthorizedAssignments(storage,scope,110)).toEqual([]);
+    expect(storage.getItem(key)).toBeNull();
   });
 });
