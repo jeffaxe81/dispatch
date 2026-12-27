@@ -218,14 +218,14 @@ function AgentContent() {
     {!online && <p role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">Sem conexão. Operações remotas, confirmação de plantão, localização e envio de evidências estão suspensos. Você pode guardar mudanças de situação como pendência; nenhum envio é feito automaticamente.</p>}
     {online && mustRevalidateAssignments && <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950"><p>Conexão restabelecida. Confirme as atribuições atuais no servidor antes de operar. Nenhuma ação pendente será enviada automaticamente.</p>{revalidationError && <p className="mt-1">{revalidationError}</p>}<Button type="button" size="sm" variant="outline" className="mt-2" onClick={() => void revalidateAssignments()} disabled={assignments.isFetching}>Revalidar atribuições</Button></div>}
     {offlineScope && <AgentOfflinePanel key={`${offlineScope.userId}-${offlineScope.organizationId}-${offlineScope.teamId}`} scope={offlineScope}
-      assignments={rows.map(({ incident }) => ({ id: incident.id, code: incident.code, category: incident.category, status: incident.status }))}
+      assignments={rows.map(({ incident }) => ({ id: incident.id, code: incident.code, category: incident.category, status: incident.status, statusRevision: incident.statusRevision }))}
       canSave={Boolean(remoteActionsAllowed && assignments.data && !assignments.error && !assignments.isLoading && !activeConflict)}
       canReconcile={Boolean(remoteActionsAllowed && assignments.data && !assignments.error && !assignments.isLoading)}
       onLoadFreshAssignments={async () => {
         if (!onlineNow.current || mustRevalidateAssignments) throw new Error("Rede não validada para conferência.");
         const latest = await assignments.refetch();
         if (!onlineNow.current || latest.error || !latest.data) throw new Error("Consulta atualizada indisponível.");
-        return latest.data.rows.map(({ incident }) => ({id: incident.id, code: incident.code, category: incident.category, status: incident.status}));
+        return latest.data.rows.map(({ incident }) => ({id: incident.id, code: incident.code, category: incident.category, status: incident.status, statusRevision: incident.statusRevision}));
       }}
       activeIncidentId={!activeConflict ? active?.id : undefined} note={note} onRestoreNote={setNote} />}
 
