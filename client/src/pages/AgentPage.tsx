@@ -188,10 +188,18 @@ function AgentContent() {
   const offlineScope = user?.active && user.operationalRole === "agente" && user.teamId && organizationId
     ? { userId: user.id, organizationId, teamId: user.teamId } : null;
   const canOperate = (incident: { responsibleAgentId?: number | null; ownershipClaimRequired?: boolean }) => incident.responsibleAgentId === user?.id || (incident.responsibleAgentId == null && !incident.ownershipClaimRequired);
-  function queueTransition(incident: { id: number; code: string; status: string; statusRevision: number }, nextStatus: PendingTransition["nextStatus"]) {
+  function queueTransition(incident: { id: number; code: string; status: string; statusRevision: number; responsibleAgentId?: number | null }, nextStatus: PendingTransition["nextStatus"]) {
     if (!offlineScope) return;
     try {
-      queuePendingTransition(window.sessionStorage, offlineScope, { incidentId: incident.id, code: incident.code, expectedStatus: incident.status as PendingTransition["expectedStatus"], expectedStatusRevision: incident.statusRevision, nextStatus, note });
+      queuePendingTransition(window.sessionStorage, offlineScope, {
+        incidentId: incident.id,
+        code: incident.code,
+        expectedStatus: incident.status as PendingTransition["expectedStatus"],
+        expectedStatusRevision: incident.statusRevision,
+        ...(incident.responsibleAgentId !== undefined ? { expectedResponsibleAgentId: incident.responsibleAgentId } : {}),
+        nextStatus,
+        note,
+      });
       setNote("");
       setQueueVersion(version => version + 1);
       setQueueMessage("Pendência guardada neste navegador. Ainda não foi enviada.");
@@ -232,10 +240,20 @@ function AgentContent() {
     {queueMessage && <p role="status" className="text-sm text-sky-800">{queueMessage}</p>}
     {offlineScope && <AgentPendingTransitions key={`queue-${offlineScope.userId}-${offlineScope.organizationId}-${offlineScope.teamId}`} scope={offlineScope} version={queueVersion}
       incidents={rows.map(({ incident }) => incident)} canSend={remoteActionsAllowed && !activeConflict && !transition.isPending && !ownership.isPending}
+      sendTimeoutMs={15_000}
+      onReconcile={async () => {
+        if (!onlineNow.current || mustRevalidateAssignments) throw new Error("Rede não validada para reconciliação.");
+        const latest = await assignments.refetch();
+        if (!onlineNow.current || latest.error || !latest.data) throw new Error("Consulta atualizada indisponível.");
+        const freshIncidents = latest.data.rows.map(({ incident }) => incident);
+        const freshActive = freshIncidents.filter(incident => ["aceita", "em_atendimento", "pausada"].includes(incident.status));
+        if (freshActive.length > 1) throw new Error("Conflito operacional: múltiplas ocorrências ativas para a equipe.");
+        return freshIncidents;
+      }}
       onSend={async item => {
-        if (!onlineNow.current) throw new Error("Sem conexão.");
+        if (!onlineNow.current || mustRevalidateAssignments) throw new Error("Sem conexão validada.");
         try {
-          await pendingSend.mutateAsync({ incidentId: item.incidentId, nextStatus: item.nextStatus, expectedStatus: item.expectedStatus, expectedStatusRevision: item.expectedStatusRevision, note: item.note });
+          return await pendingSend.mutateAsync({ incidentId: item.incidentId, nextStatus: item.nextStatus, expectedStatus: item.expectedStatus, expectedStatusRevision: item.expectedStatusRevision, note: item.note });
         } finally {
           await Promise.all([utils.incidents.list.invalidate(), utils.dashboard.summary.invalidate()]);
         }

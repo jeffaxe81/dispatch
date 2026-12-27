@@ -243,4 +243,26 @@ describe("AgentPage fila offline (#320)", () => {
     expect(mocks.transitionAsync).toHaveBeenCalledTimes(1);
     expect(mocks.transitionAsync).toHaveBeenCalledWith({ incidentId: 12, nextStatus: "pausada", expectedStatus: "em_atendimento", expectedStatusRevision: 3, note: "Aguardando apoio" });
   });
+
+  it("#326 — impede envio da pendência quando ocorrência foi redistribuída ou sofreu revisão ABA antes do envio", async () => {
+    const user = userEvent.setup();
+    mocks.rows = rows;
+    mocks.isOnline = false;
+    const redistributedRows = [{ incident: { ...rows[0].incident, status: "em_atendimento", statusRevision: 5, responsibleAgentId: 99 } }];
+    mocks.refetch
+      .mockResolvedValueOnce({ data: { rows }, error: null })
+      .mockResolvedValueOnce({ data: { rows: redistributedRows }, error: null });
+    const view = render(<AgentPage />);
+    await user.type(screen.getByPlaceholderText(/atualização operacional/i), "Aguardando reforço");
+    await user.click(screen.getByRole("button", { name: /guardar: pausar/i }));
+
+    mocks.isOnline = true;
+    view.rerender(<AgentPage />);
+    await waitFor(() => expect((screen.getByRole("button", { name: "Enviar pendência" }) as HTMLButtonElement).disabled).toBe(false));
+
+    await user.click(screen.getByRole("button", { name: "Enviar pendência" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/redistribuída/i));
+    expect(mocks.transitionAsync).not.toHaveBeenCalled();
+    expect(screen.getByText(/Aguardando reforço/)).toBeTruthy();
+  });
 });
