@@ -1025,7 +1025,7 @@ async function pwaCase() {
     }
     await expect(recordTeamLocation({
       ...gps,userId:agent.id,session:dispatchSession,expectedTenantId:orgB.id,
-    })).rejects.toThrow("fora da organização");
+    })).rejects.toThrow("O agente não possui ocorrência ativa sob sua responsabilidade.");
     const [otherGpsTeam]=await db.insert(teams).values({
       code:"r004-gps-"+suffix,name:"Synthetic other GPS team",agency:"Test only",organizationId:orgA.id,
     }).$returningId();

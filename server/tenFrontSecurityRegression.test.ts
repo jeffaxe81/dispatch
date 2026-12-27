@@ -17,7 +17,7 @@ describe("Frentes 04 e 05 — auditoria sem rastros desnecessários de localiza�
     expect(code).toContain("await tx.insert(teamLocations).values(fix)");
     expect(code).toContain("teamLocationAdvancePredicate(");
     const audit=code.slice(code.indexOf("await tx.insert(auditLogs)"));
-    expect(audit).toContain("afterData: { locationStored: true, capturedAt: capturedAt.toISOString() }");
+    expect(audit).toMatch(/afterData: \{ locationStored: true, capturedAt: capturedAt\.toISOString\(\), incidentId: ownership\.incidentId, assignmentId: ownership\.assignmentId \}/);
     expect(audit).not.toMatch(/latitude|longitude|accuracyMeters|speedMetersPerSecond|headingDegrees/);
   });
   it("mantém filtros salvos por usuário sem replicar nome livre no histórico",()=>{
