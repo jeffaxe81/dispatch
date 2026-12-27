@@ -363,3 +363,7 @@ CI no SHA corretivo: [Qualidade](https://github.com/jeffaxe81/dispatch/actions/r
 
 ## 2026-12-25 UTC — P0 #320 fila offline do agente web, lote 1
 [Relatório](runs/2026-12-25_112148_UTC_P0_AGENT_OFFLINE_QUEUE.md). Commit `c9ae5354b5b625a4404096fc07f982d299d314dc`: pendência local de situação com envio manual e conferência de revisão. Local: 5088/5088, check e build PASS. CI, MySQL 8.4 e navegador real PENDING. Produção NO-GO.
+
+
+## 2026-12-27 UTC — Issue #322: posse individual para atualização GPS
+[Relatório](runs/2026-12-27_1810_UTC_ISSUE322_GPS_OWNERSHIP.md). Correção funcional `b0de24ec3f5d14e3dc8ffffd314cc69d7cafb895` publicada exclusivamente em `integration/master-30-frentes`: `recordTeamLocation` exige ocorrência ativa, atribuição aceita e `responsibleAgentId` do agente autenticado, com revalidação sob lock; quota somente após posse; auditoria positiva com `incidentId`/`assignmentId`. Testes focados locais 42/42 PASS, check/build/diff PASS. Node local 22.23.4 versus requisito >=24. Workflows do SHA exato [Qualidade 52150292327](https://github.com/jeffaxe81/dispatch/actions/runs/52150292327), [sessão MySQL 52150292347](https://github.com/jeffaxe81/dispatch/actions/runs/52150292347), [R004 52150292348](https://github.com/jeffaxe81/dispatch/actions/runs/52150292348) e [PWA 52150292358](https://github.com/jeffaxe81/dispatch/actions/runs/52150292358) estavam in_progress na coleta. Issue #322 OPEN/NO_GO; homologação operacional ainda PENDING; sem merge/deploy/main.
