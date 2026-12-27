@@ -1139,7 +1139,7 @@ async function pwaCase() {
     expect(Number(committed.position.lastLatitude)).toBe(next.latitude);
     expect(Number(committed.position.lastLongitude)).toBe(next.longitude);
     expect(committed.audits).toHaveLength(6);
-    expect(committed.audits[5].afterData).toEqual({locationStored:true,capturedAt:next.capturedAt.toISOString()});
+    expect(committed.audits[5].afterData).toMatchObject({locationStored:true,capturedAt:next.capturedAt.toISOString(),incidentId:expect.any(Number),assignmentId:expect.any(Number)});
     const replay=await writeSequence(a,next);
     expect(replay.status).toBe(200);
     expect(replay.data).toMatchObject({success:true,captureId:next.captureId});
