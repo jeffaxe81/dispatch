@@ -1109,6 +1109,37 @@ export function teamLocationAdvancePredicate(teamId: number, capturedAt: Date) {
   );
 }
 
+type GpsIncidentAuthorization = { incidentId: number; assignmentId: number; organizationId: number };
+
+function activeGpsIncidentRows(tx: any, teamId: number, actorUserId: number, expectedTenantId?: number) {
+  return tx.select({
+    incidentId: incidents.id,
+    assignmentId: incidentAssignments.id,
+    organizationId: incidentTenantScopes.organizationId,
+  }).from(incidents)
+    .innerJoin(incidentAssignments, and(
+      eq(incidentAssignments.incidentId, incidents.id),
+      eq(incidentAssignments.teamId, teamId),
+      eq(incidentAssignments.status, "aceita"),
+    ))
+    .innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
+    .where(and(
+      eq(incidents.assignedTeamId, teamId),
+      eq(incidents.responsibleAgentId, actorUserId),
+      eq(incidents.ownershipClaimRequired, false),
+      inArray(incidents.status, ["aceita", "em_atendimento", "pausada"]),
+      expectedTenantId !== undefined ? eq(incidentTenantScopes.organizationId, expectedTenantId) : undefined,
+    ))
+    .orderBy(desc(incidentAssignments.acceptedAt), desc(incidentAssignments.id))
+    .for("update");
+}
+
+export function decideGpsIncidentAuthorization(rows: GpsIncidentAuthorization[]): GpsIncidentAuthorization {
+  if (rows.length === 0) throw new TRPCError({ code: "FORBIDDEN", message: "O agente não possui ocorrência ativa sob sua responsabilidade." });
+  if (rows.length !== 1) throw new TRPCError({ code: "CONFLICT", message: "Há mais de uma ocorrência ativa para o agente. Atualize a posse antes de registrar a localização." });
+  return rows[0];
+}
+
 /**
  * Admission for authenticated, schema-valid GPS HTTP mutations. Commit this
  * short transaction separately so a replay, validation error or rolled-back
@@ -1194,6 +1225,9 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     assertIncidentWriteActor(actor,input.expectedActor);
     assertOwnTeam(actor,input.teamId);
     const scope=await lockMutationPermission(tx,actor,"occurrences.transition",input);
+    // Resolve the current individual dispatch before quota, replay lookup or
+    // any GPS write. Team membership alone is not an authorization boundary.
+    const preTeamOwnership = decideGpsIncidentAuthorization(await activeGpsIncidentRows(tx,input.teamId,input.userId,input.expectedTenantId));
     const team = (await tx.select({id:teams.id,active:teams.active,organizationId:teams.organizationId,organizationalUnitId:teams.organizationalUnitId})
       .from(teams).where(eq(teams.id,input.teamId)).limit(1).for("update"))[0];
     if (!team?.active || (input.expectedTenantId !== undefined && team.organizationId !== input.expectedTenantId))
@@ -1201,9 +1235,13 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     // Scope and expiration must be checked before any idempotency lookup,
     // including retries of a known capture after a role or unit changed.
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    const ownership = decideGpsIncidentAuthorization(await activeGpsIncidentRows(tx,input.teamId,input.userId,input.expectedTenantId));
+    if (ownership.incidentId !== preTeamOwnership.incidentId || ownership.assignmentId !== preTeamOwnership.assignmentId)
+      throw new TRPCError({code:"CONFLICT",message:"A ocorrência responsável foi alterada durante a captura GPS."});
     // A capture can become stale while waiting for a database lock.
     assertRecentTeamLocation(input.capturedAt);
     assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
+    await assertGpsRequestQuota(input.userId);
     // Match the UUID payload and TIMESTAMP(3) for both history and the map.
     const capturedAt=new Date(input.capturedAt.getTime());
     if(input.captureId!==undefined && (typeof input.captureId!=="string" || !GPS_CAPTURE_ID_RE.test(input.captureId)))
@@ -1296,7 +1334,7 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     });
     await tx.update(teams).set({lastLatitude:fix.latitude,lastLongitude:fix.longitude,lastLocationAt:capturedAt})
       .where(teamLocationAdvancePredicate(input.teamId,capturedAt));
-    await tx.insert(auditLogs).values({ resourceType: "team", resourceId: input.teamId, action: "location_received", actorUserId: input.userId, beforeData: null, afterData: { locationStored: true, capturedAt: capturedAt.toISOString() } });
+    await tx.insert(auditLogs).values({ resourceType: "team", resourceId: input.teamId, action: "location_received", actorUserId: input.userId, beforeData: null, afterData: { locationStored: true, capturedAt: capturedAt.toISOString(), incidentId: ownership.incidentId, assignmentId: ownership.assignmentId } });
   });
 }
 

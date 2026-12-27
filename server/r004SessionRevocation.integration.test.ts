@@ -1055,6 +1055,11 @@ async function pwaCase() {
     expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(3);
     expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
       eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received")))).toHaveLength(3);
+    const [firstGpsAudit]=await db.select().from(auditLogs).where(and(
+      eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"),
+    )).orderBy(auditLogs.id);
+    expect(firstGpsAudit.afterData).toMatchObject({incidentId:occurrence.id});
+    expect(firstGpsAudit.afterData).toHaveProperty("assignmentId");
     // Reusing the ID with different coordinates/time must conflict; foreign tenant/team cannot use it.
     expect((await centralRequest(b,"teams.recordLocation",{...authorized,mutation:true,input:{...reconnectFix,latitude:-27.34}})).status).toBe(409);
     expect((await centralRequest(a,"teams.recordLocation",{...authorized,mutation:true,input:{...reconnectFix,capturedAt:new Date(gpsNow-1000+322)}})).status).toBe(409);
