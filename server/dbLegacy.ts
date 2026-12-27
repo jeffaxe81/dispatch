@@ -875,6 +875,7 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
     const retired=endsAssignment && assignment &&
       (assignment.status==="pendente" || assignment.status==="aceita") ? assignment : undefined;
     const retiredStatus=input.nextStatus==="concluida" && retired?.status==="aceita" ? "concluida" : "cancelada";
+    await tx.update(incidents).set({ ...patch, statusRevision: sql`${incidents.statusRevision} + 1` }).where(eq(incidents.id, input.incidentId));
     if(retired){
       await tx.update(incidentAssignments).set({status:retiredStatus,updatedAt:now})
         .where(eq(incidentAssignments.id,retired.id));
@@ -887,7 +888,6 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
         afterData:{incidentId:input.incidentId,teamId:retired.teamId,status:retiredStatus,claimedByUserId:retired.claimedByUserId,incidentStatus:input.nextStatus},
       });
     }
-    await tx.update(incidents).set({ ...patch, statusRevision: sql`${incidents.statusRevision} + 1` }).where(eq(incidents.id, input.incidentId));
     const after = (await tx.select().from(incidents).where(eq(incidents.id, input.incidentId)).limit(1))[0];
     if (!after) throw new Error("Falha ao alterar status.");
     await tx.insert(incidentEvents).values({
