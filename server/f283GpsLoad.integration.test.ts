@@ -500,33 +500,56 @@ describe.skipIf(!enabled)("F283 — GPS load, concurrency, saturation and recove
       const [rootCheck] = await root.query<RowDataPacket[]>("SELECT DATABASE() AS db, VERSION() AS version");
       expect(rootCheck[0].db).toBe("dispatch_r004_homologation");
       expect(String(rootCheck[0].version)).toMatch(/^8\.4\./);
-      let stop = false;
       let killed = 0;
-      const workers = runWorkers("db-recovery", () => stop);
-      await sleep(1_500);
-      for (let round = 0; round < 3; round += 1) {
-        killed += await killLabConnections(root);
-        await sleep(700);
+      const before = await readDbStatus();
+      let disruptedFirstAttempts = 0;
+      let firstAttempts = 0;
+      const round: LoadSample[] = [];
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        // Every actor sends one capture at once, so the KILL lands while
+        // queries and transactions are genuinely in flight. The first attempt
+        // is recorded as-is; the field client then retries the same capture.
+        const pending = actors.map(async actor => {
+          const capture = captureFor(actor);
+          try {
+            const result = await send(actor, capture);
+            firstAttempts += 1;
+            if (result.status !== 200) disruptedFirstAttempts += 1;
+          } catch {
+            firstAttempts += 1;
+            disruptedFirstAttempts += 1;
+          }
+          const sample = await sendUntilConfirmed(actor, capture, "db-recovery");
+          round.push(sample);
+          expect(sample.status, "db-recovery retry status").toBe(200);
+          actor.acknowledged.push(capture);
+        });
+        await sleep(3);
+        killed += await killLabConnections(root).catch(() => 0);
+        await sleep(40);
+        killed += await killLabConnections(root).catch(() => 0);
+        await Promise.all(pending);
       }
       // The lab reader itself was killed too; reopen it before inspecting.
       await reopenLabConnection();
-      await sleep(1_000);
-      stop = true;
-      await workers;
-      const phase = samples.filter(sample => sample.phase === "db-recovery");
-      const metrics = summarizePhase("db-recovery", phase, phase.length);
+      const metrics = summarizePhase("db-recovery", round, round.length);
       expect(killed).toBeGreaterThan(0);
       expect(metrics).toMatchObject({ conflicts: 0, quotaDenied: 0, serverErrors: 0, networkErrors: 0 });
-      // Disruption was real (field clients had to retry) and every retry was
-      // confirmed idempotently once the database accepted connections again.
-      expect(metrics.retried).toBeGreaterThan(0);
+      expect(firstAttempts).toBe(actors.length * 3);
+      // Disruption was real: at least one first attempt was interrupted, and
+      // every retry was confirmed idempotently once connections were accepted.
+      expect(disruptedFirstAttempts).toBeGreaterThan(0);
       for (const probe of aliveNodes()) {
         expect((await centralRequest(probe, "auth.me", { cookie: actors[0].cookie })).status).toBe(200);
       }
       const afterKills = await readDbStatus();
       expect(afterKills.abortedClients + afterKills.abortedConnects).toBeGreaterThanOrEqual(killed);
+      // The killed connections were replaced: the pools reconnected.
+      expect(afterKills.connections - before.connections).toBeGreaterThanOrEqual(killed);
       await verifyInvariants();
-      console.log("AXD_F283_DB_RECOVERY_METRICS", JSON.stringify({ killedConnections: killed, dbRecovery: metrics, afterKills }));
+      console.log("AXD_F283_DB_RECOVERY_METRICS", JSON.stringify({
+        killedConnections: killed, firstAttempts, disruptedFirstAttempts, dbRecovery: metrics, afterKills,
+      }));
       console.log("AXD_F283_DB_UNAVAILABLE_RECOVERY_PASS");
     } finally {
       await root.end();
