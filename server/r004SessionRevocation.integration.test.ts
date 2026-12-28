@@ -3731,6 +3731,71 @@ describe("R004 GPS admission/write revision fence",()=>{
       const [after]=await db.select().from(gpsActorRequestQuotas).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
       expect(after.requestCount).toBe(4);
       console.log("AXD_GPS_ADMISSION_REVISION_FENCE_PASS");
+
+      // F282: the sequenced contract is scoped to the authenticated session
+      // and team. A revoked session cannot downgrade or replay; a legitimate
+      // replacement profile must establish a fresh authenticated scope.
+      const firstScope=async()=>({
+        history:await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id)).orderBy(teamLocations.id),
+        receipts:await db.select().from(teamLocationSequenceReceipts).where(eq(teamLocationSequenceReceipts.teamId,team.id)).orderBy(teamLocationSequenceReceipts.sessionHash,teamLocationSequenceReceipts.sequence),
+        audits:await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"))).orderBy(auditLogs.id),
+        position:(await db.select({lastLocationAt:teams.lastLocationAt}).from(teams).where(eq(teams.id,team.id)))[0],
+      });
+      const original=await firstScope();
+      expect(original.history).toHaveLength(2);
+      expect(original.receipts.map(row=>row.sequence)).toEqual([1]);
+      await db.update(localAuthSessions).set({revokedAt:new Date()}).where(eq(localAuthSessions.sessionHash,hashLocalSessionId(active.jti)));
+      const oldLegacy={...common,capturedAt:new Date(common.capturedAt.getTime()+1)};
+      await expect(recordTeamLocation(oldLegacy)).rejects.toMatchObject({code:"UNAUTHORIZED"});
+      await expect(recordTeamLocation({...oldLegacy,captureId:randomUUID(),sequence:2,deviceId:"synthetic-fence-device"})).rejects.toMatchObject({code:"UNAUTHORIZED"});
+      expect(await firstScope()).toEqual(original);
+
+      const renewed=identity(agent.id);
+      await registerLocalAuthSession(renewed,syntheticHash);
+      await recordTeamLocation({...oldLegacy,session:renewed});
+      const renewedCapture={...oldLegacy,session:renewed,capturedAt:new Date(common.capturedAt.getTime()+2),
+        captureId:randomUUID(),sequence:1,deviceId:"synthetic-renewed-device"};
+      await recordTeamLocation(renewedCapture);
+      const renewedState=await firstScope();
+      expect(renewedState.history).toHaveLength(4);
+      expect(renewedState.receipts.map(row=>row.sessionHash).sort()).toEqual(
+        [hashLocalSessionId(active.jti),hashLocalSessionId(renewed.jti)].sort());
+      expect(renewedState.receipts.every(row=>row.sequence===1)).toBe(true);
+      await expect(recordTeamLocation({...oldLegacy,session:renewed,capturedAt:new Date(common.capturedAt.getTime()+3)})).rejects.toMatchObject({code:"CONFLICT"});
+      expect(await firstScope()).toEqual(renewedState);
+
+      // Establish an authorized different team through the profile replacement
+      // service, which revokes the previous sessions. Only the fixture changes.
+      const [newTeam]=await db.insert(teams).values({code:"gps-next-"+suffix,name:"Synthetic next team",agency:"Test only",organizationId:org.id}).$returningId();
+      await db.update(users).set({teamId:newTeam.id}).where(eq(users.id,agent.id));
+      await assignUserRole({userId:agent.id,roleId:role.id,organizationId:org.id,teamId:newTeam.id,actorUserId:agent.id});
+      const [newIncident]=await db.insert(incidents).values({
+        code:"gps-next-"+suffix,category:"Synthetic",description:"GPS new scope",address:"Synthetic address",
+        latitude:"0.0000000",longitude:"0.0000000",createdByUserId:agent.id,assignedTeamId:newTeam.id,
+        responsibleAgentId:agent.id,status:"aceita",statusRevision:1,
+      }).$returningId();
+      await db.insert(incidentTenantScopes).values({incidentId:newIncident.id,organizationId:org.id});
+      await db.insert(incidentAssignments).values({incidentId:newIncident.id,teamId:newTeam.id,dispatchedByUserId:agent.id,status:"aceita",acceptedAt:new Date()});
+      const newSession=identity(agent.id);
+      await registerLocalAuthSession(newSession,syntheticHash);
+      const switched={...common,teamId:newTeam.id,session:newSession,capturedAt:new Date(),
+        expectedActor:{...common.expectedActor,teamId:newTeam.id}};
+      await expect(recordTeamLocation({...switched,session:renewed})).rejects.toMatchObject({code:"UNAUTHORIZED"});
+      await expect(recordTeamLocation({...common,session:newSession})).rejects.toMatchObject({code:"FORBIDDEN"});
+      expect(await firstScope()).toEqual(renewedState);
+      expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,newTeam.id))).toHaveLength(0);
+      await recordTeamLocation(switched);
+      await recordTeamLocation({...switched,capturedAt:new Date(switched.capturedAt.getTime()+1),
+        captureId:randomUUID(),sequence:1,deviceId:"synthetic-next-device"});
+      await expect(recordTeamLocation({...switched,capturedAt:new Date(switched.capturedAt.getTime()+2)})).rejects.toMatchObject({code:"CONFLICT"});
+      expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,newTeam.id))).toHaveLength(2);
+      const nextReceipts=await db.select().from(teamLocationSequenceReceipts).where(eq(teamLocationSequenceReceipts.teamId,newTeam.id));
+      expect(nextReceipts).toHaveLength(1);
+      expect(nextReceipts[0]).toMatchObject({sessionHash:hashLocalSessionId(newSession.jti),sequence:1,organizationId:org.id});
+      expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,newTeam.id),eq(auditLogs.action,"location_received")))).toHaveLength(2);
+      expect(await firstScope()).toEqual(renewedState);
+      console.log("AXD_GPS_LEGACY_SESSION_TEAM_SCOPE_PASS");
+
     }finally{
       setDbForTesting(db);
       await client.end();
