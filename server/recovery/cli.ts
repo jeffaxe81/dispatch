@@ -257,11 +257,8 @@ export async function runCli(
       const packageRoot = requireAbsolutePath(requiredFlag(flags, "--package"));
       await validatePackageRoot(packageRoot);
       // Explicit dispatch: never index the operations object with argv text.
-      const packageOperations: Record<"restore" | "verify", (input: { packageRoot: string; env: RecoveryEnvironment }) => Promise<RecoveryOperationResult>> = {
-        restore: input => operations.restore(input),
-        verify: input => operations.verify(input),
-      };
-      result = await packageOperations[command]({ packageRoot, env });
+      const input = { packageRoot, env };
+      result = command === "restore" ? await operations.restore(input) : await operations.verify(input);
     }
 
     const elapsedMs = Math.max(0, Date.now() - startedAt);
