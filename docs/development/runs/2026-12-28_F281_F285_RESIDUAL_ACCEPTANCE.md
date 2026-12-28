@@ -16,7 +16,7 @@ Referências: #266, #297, #192, #320, #326 (encerrada), PR #327. Escopo exclusiv
 - Preservar R004 52235658951 (39/39, evidência histórica). Definir carga e SLA com responsável operacional; medir p50/p95/p99, erros, saturação, quotas e recuperação em MySQL 8.4 isolado, com múltiplas instâncias. Não extrapolar o ensaio anterior de 32 chamadas.
 
 ## F284 — fila offline
-- Status 2026-12-28: contrato definido (`runs/2026-12-28_F284_OFFLINE_QUEUE_DURABLE_CONTRACT.md`); implementação pendente de aprovação operacional.
+- Status 2026-12-28: contrato **v2 revisado** (`runs/2026-12-28_F284_OFFLINE_QUEUE_DURABLE_CONTRACT.md`) com DDL do recibo, ordem de autorização/replay, resposta do replay e matriz de testes; implementação pendente de D8–D11.
 - Requisito separado da #326. Definir operações elegíveis, identidade imutável do comando, revisão esperada, TTL, escopo, armazenamento protegido e ACK durável antes de implementação.
 - Revalidar autorização, sessão, equipe e revisão a cada reenvio; conflitos e expiração não são reenviados cegamente. Testar restart, perda de ACK, duplicação, ABA e troca de tenant. Não persistir tokens ou coordenadas sem aprovação específica.
 
