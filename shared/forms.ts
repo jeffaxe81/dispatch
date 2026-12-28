@@ -31,6 +31,66 @@ const textLimits = {
   pattern: z.string().max(500).optional(),
 };
 
+function isSafePattern(pattern: string) {
+  try {
+    new RegExp(pattern);
+  } catch {
+    return false;
+  }
+
+  let inClass = false;
+  const groups: Array<{ quantified: boolean }> = [];
+  let previousAtomQuantified = false;
+  for (let index = 0; index < pattern.length; index += 1) {
+    const character = pattern[index];
+    if (character === "\\") {
+      index += 1;
+      previousAtomQuantified = false;
+      continue;
+    }
+    if (character === "[") {
+      inClass = true;
+      previousAtomQuantified = false;
+      continue;
+    }
+    if (character === "]" && inClass) {
+      inClass = false;
+      previousAtomQuantified = false;
+      continue;
+    }
+    if (inClass) continue;
+    if (character === "(") {
+      if (pattern[index + 1] === "?") return false;
+      groups.push({ quantified: false });
+      previousAtomQuantified = false;
+      continue;
+    }
+    if (character === ")") {
+      const group = groups.pop();
+      if (!group) return false;
+      previousAtomQuantified = group.quantified;
+      continue;
+    }
+    if (character === "*" || character === "+" || character === "?") {
+      if (previousAtomQuantified) return false;
+      previousAtomQuantified = true;
+      if (groups.length > 0) groups[groups.length - 1].quantified = true;
+      continue;
+    }
+    if (character === "{") {
+      const end = pattern.indexOf("}", index + 1);
+      if (end === -1 || !/^\d+(,\d*)?$/.test(pattern.slice(index + 1, end))) return false;
+      if (previousAtomQuantified) return false;
+      previousAtomQuantified = true;
+      if (groups.length > 0) groups[groups.length - 1].quantified = true;
+      index = end;
+      continue;
+    }
+    if (character !== "|") previousAtomQuantified = false;
+  }
+  return !inClass && groups.length === 0;
+}
+
 const numericLimits = {
   min: z.number().finite().optional(),
   max: z.number().finite().optional(),
@@ -102,6 +162,9 @@ export const formSchemaDefinitionSchema = z.object({
       keys.add(field.key);
     }
 
+    if ((field.type === "short_text" || field.type === "long_text" || field.type === "address") && field.pattern !== undefined && !isSafePattern(field.pattern)) {
+      ctx.addIssue({ code: "custom", path: ["fields", index, "pattern"], message: "Padrão regex inválido ou potencialmente inseguro." });
+    }
     if ((field.type === "short_text" || field.type === "long_text" || field.type === "address") && field.minLength !== undefined && field.maxLength !== undefined && field.minLength > field.maxLength) {
       ctx.addIssue({ code: "custom", path: ["fields", index], message: "minLength não pode ser maior que maxLength." });
     }
@@ -171,11 +234,7 @@ function validateText(field: Extract<FormFieldDefinition, { type: "short_text" |
   if (field.minLength !== undefined && value.length < field.minLength) return false;
   if (field.maxLength !== undefined && value.length > field.maxLength) return false;
   if (field.pattern !== undefined) {
-    try {
-      if (!new RegExp(field.pattern).test(value)) return false;
-    } catch {
-      return false;
-    }
+    if (!isSafePattern(field.pattern) || !new RegExp(field.pattern).test(value)) return false;
   }
   return true;
 }

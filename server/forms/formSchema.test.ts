@@ -138,4 +138,18 @@ describe("D-008 form schema contract", () => {
     validateFormAnswers(representativeSchema, { protocolo: "OS-123", risco: "alto" });
     expect(JSON.stringify(representativeSchema)).toBe(before);
   });
+
+  it("mantém regex simples compatível e rejeita padrões com retrocesso potencialmente ilimitado", () => {
+    const base = {
+      schemaVersion: 1 as const,
+      title: "Padrões",
+      fields: [{ id: "code", key: "codigo", type: "short_text" as const, label: "Código", required: true, pattern: "^[A-Z]{2}-[0-9]+$" }],
+    };
+    expect(formSchemaDefinitionSchema.safeParse(base).success).toBe(true);
+    expect(validateFormAnswers(base, { codigo: "AB-123" }).success).toBe(true);
+    expect(formSchemaDefinitionSchema.safeParse({
+      ...base,
+      fields: [{ ...base.fields[0], pattern: "^(a+)+$" }],
+    }).success).toBe(false);
+  });
 });
