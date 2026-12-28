@@ -1,0 +1,97 @@
+name: F283 GPS load and recovery MySQL 8.4 (isolated)
+on:
+  push:
+    branches: ["integration/master-30-frentes"]
+    paths:
+      - 'server/f283GpsLoad.integration.test.ts'
+      - 'server/f283LoadMetrics.ts'
+      - 'server/test/r004HttpProbe.ts'
+      - 'server/dbLegacy.ts'
+      - 'server/teamLocationSequence.ts'
+      - 'server/teamLocationCapture.ts'
+      - 'server/localAuth.ts'
+      - 'server/localAuthSessions.ts'
+      - 'server/tenantOperational.ts'
+      - 'server/_core/gps*.ts'
+      - 'shared/const.ts'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'vitest.integration.config.ts'
+      - 'drizzle/**'
+      - '.github/workflows/v1-gps-load-mysql.yml'
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: v1-gps-load-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  gps-load:
+    if: github.ref == 'refs/heads/integration/master-30-frentes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI: "true"
+      NODE_ENV: test
+      AXE_RUNTIME_ENV: homologation
+      AXE_R004_MYSQL_TESTS: "true"
+      AXE_F283_LOAD_TESTS: "true"
+      AXE_F283_NODES: "3"
+      AXE_F283_AGENTS: "24"
+      AXE_F283_INTERVAL_MS: "700"
+      AXE_F283_SUSTAINED_SECONDS: "45"
+      AXE_F283_BURST_PER_AGENT: "8"
+      # Disposable lab credentials only; never reused outside this job.
+      AXE_F283_MYSQL_ROOT_PASSWORD: ci-only-disposable-f283-root
+      JWT_SECRET: f283-ci-disposable-session-secret-only
+      LOCAL_AUTH_BOOTSTRAP_USERNAME: f283_ci_not_used
+      LOCAL_AUTH_BOOTSTRAP_PASSWORD: f283-ci-disposable-bootstrap-only
+      DATABASE_URL: mysql://r004_test:f283-ci-disposable-user@127.0.0.1:3306/dispatch_r004_homologation
+      AXE_R004_MYSQL_TEST_DATABASE_URL: mysql://r004_test:f283-ci-disposable-user@127.0.0.1:3306/dispatch_r004_homologation
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-disposable-f283-root
+          MYSQL_DATABASE: dispatch_r004_homologation
+          MYSQL_USER: r004_test
+          MYSQL_PASSWORD: f283-ci-disposable-user
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: corepack enable
+      - run: corepack pnpm install --frozen-lockfile
+      - name: GPS load, concurrency, saturation and recovery against disposable MySQL
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          status=0
+          corepack pnpm exec vitest run --config vitest.integration.config.ts server/f283GpsLoad.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/f283-vitest.log" || status=$?
+          # Vitest may color stdout; require standalone markers emitted by the
+          # actual test, not command echoes, descriptions or partial strings.
+          sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g;s/\r$//' "$RUNNER_TEMP/f283-vitest.log" > "$RUNNER_TEMP/f283-vitest-markers.log"
+          test "$status" -eq 0
+          grep -Fxq 'AXD_F283_SUSTAINED_LOAD_PASS' "$RUNNER_TEMP/f283-vitest-markers.log"
+          grep -Fxq 'AXD_F283_DB_SATURATION_PASS' "$RUNNER_TEMP/f283-vitest-markers.log"
+          grep -Fxq 'AXD_F283_BURST_LOAD_PASS' "$RUNNER_TEMP/f283-vitest-markers.log"
+          grep -Fxq 'AXD_F283_SEQUENCE_INVARIANTS_PASS' "$RUNNER_TEMP/f283-vitest-markers.log"
+          grep -Fxq 'AXD_F283_SEQUENCE_SAFETY_PASS' "$RUNNER_TEMP/f283-vitest-markers.log"
+          grep -Fxq 'AXD_F283_INSTANCE_RECOVERY_PASS' "$RUNNER_TEMP/f283-vitest-markers.log"
+          grep -Fxq 'AXD_F283_DB_UNAVAILABLE_RECOVERY_PASS' "$RUNNER_TEMP/f283-vitest-markers.log"
+          grep -Fxq 'AXD_F283_QUOTA_PASS' "$RUNNER_TEMP/f283-vitest-markers.log"
+          grep -Fxq 'AXD_F283_FINAL_INVARIANTS_PASS' "$RUNNER_TEMP/f283-vitest-markers.log"
+          grep -E '^AXD_F283_LOAD_METRICS ' "$RUNNER_TEMP/f283-vitest-markers.log" | tail -1
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
