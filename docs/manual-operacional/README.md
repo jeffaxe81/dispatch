@@ -1,11 +1,12 @@
 # AXE Despacho — Manual operacional V1.0
 
-**Fonte de trabalho — complemento à revisão PDF 0.2, 24/12/2026 (BRT). Não publicado na ajuda.**
+**Fonte de trabalho — escopo mínimo V1.0 publicado como referência controlada.** A versão resumida está em [MANUAL-V1.0-ESCOPO-MINIMO.md](MANUAL-V1.0-ESCOPO-MINIMO.md); esta fonte completa permanece como material de evolução e rastreabilidade.
 
 Escopo: issue [#316](https://github.com/jeffaxe81/dispatch/issues/316).
 Base consultada: [Central b61dc6a](https://github.com/jeffaxe81/dispatch/tree/b61dc6a45972fb9597074ada2165a26582f39cac) (pacote 2.19.0-rc.1) e [Mobile a4c296a](https://github.com/jeffaxe81/axe-despacho-mobile/tree/a4c296ae9de2ae26cafe08d6312e64ad381f8920). Os rótulos/rotas abaixo foram confrontados com o código; os passos ainda precisam ser demonstrados nas telas executadas. Não há aprovação de produção (NO_GO).
 
 ## Índice
+- [Escopo mínimo aprovado](MANUAL-V1.0-ESCOPO-MINIMO.md)
 - [Antes de começar](#antes-de-começar)
 - [Operador](#1-operador)
 - [Despachador](#2-despachador)
@@ -240,6 +241,7 @@ Consulte [o capítulo de anotações](ANOTACOES-REGISTROS.md): AN01–AN09, desc
 ## Aceite do documento
 
 - [x] Primeira redação por perfil, diagramas e caminhos alternativos.
+- [x] Escopo mínimo V1.0 publicado com limites explícitos e referências de evidência real.
 - [ ] Capturas reais com IDs e destaques, revisão passo a passo em versão homologada. Consultar [matriz](CAPTURAS.md).
 - [ ] PDF navegável ilustrado com capturas revisadas, índice e versão.
 - [ ] Aceite didático por representante de cada perfil / aparelho físico.
