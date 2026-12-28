@@ -408,3 +408,7 @@ Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna
 
 ## 2026-12-28 UTC — #240 critério 9 e F07 parcial
 R004 52352844228 SUCCESS 42/42 com leitura exata do registro de sessão por requisição (p95 1,0 ms), carga HTTP concorrente sem alteração do registro e expurgo que preserva revogações válidas; Qualidade 52352844325 SUCCESS. CKV_DOCKER_7 mitigado (defaults por digest; regra não resolve ARG); F07 continua NO-GO (CKV_GHA_7, Gitleaks histórico, Semgrep). #240 tecnicamente completa, não encerrada: aprovação institucional de política pendente. #266/#297 abertas, #273 adiada, #326 encerrada, GLOBAL NO_GO.
+
+
+## 2026-12-28 UTC — Ciclo 1 / #240: aceite do dono
+[Relatório](runs/2026-12-28_CICLO1_240.md) · aceite registrado no commit `0e1c28203eb5e5a7a93836c4852aeee51bf5aa8f`. Decisão 1 APROVADA: revogação persistente e expurgo manual somente de sessões expiradas, preservando todas as revogações válidas. Nove critérios com evidência técnica; [R004 52352844228](https://github.com/jeffaxe81/dispatch/actions/runs/52352844228) SUCCESS 42/42 conforme relatório, marcadores AXD_SESSION_REVOCATION_LOOKUP_PASS / AXD_SESSION_REVOCATION_PURGE_PASS; [Qualidade 52354415559](https://github.com/jeffaxe81/dispatch/actions/runs/52354415559) jobs obrigatórios SUCCESS. #240 apta para encerramento no ciclo, sem produção; #253/#266/#297 abertas, #273 adiada, #326 encerrada. F07 pendente. Sem expurgo, alteração de runtime, merge ou deploy. GLOBAL NO_GO.
