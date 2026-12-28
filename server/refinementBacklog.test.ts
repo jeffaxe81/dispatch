@@ -22,10 +22,10 @@ describe("100 refinements: unique, traceable and not falsely marked complete",()
       expect(["PENDENTE","CODIFICADO / CI PENDENTE","INTEGRADO / CI VALIDADA"]).toContain(cells[4]);
     }
     expect(rows.filter(x=>x.includes("CODIFICADO / CI PENDENTE"))).toHaveLength(0);
-    expect(rows.filter(x=>x.includes("INTEGRADO / CI VALIDADA"))).toHaveLength(11);
-    expect(rows.filter(x=>x.includes("| PENDENTE |"))).toHaveLength(89);
+    expect(rows.filter(x=>x.includes("INTEGRADO / CI VALIDADA"))).toHaveLength(25);
+    expect(rows.filter(x=>x.includes("| PENDENTE |"))).toHaveLength(75);
     const integrated = rows.filter(x=>x.includes("INTEGRADO / CI VALIDADA")).map(line=>line.match(/R\d{3}/)![0]);
-    expect(integrated).toEqual(["R001","R002","R003","R004","R009","R011","R013","R014","R021","R055","R056"]);
+    expect(integrated).toEqual(["R001","R002","R003","R004","R009","R011","R012","R013","R014","R021","R023","R024","R031","R032","R033","R041","R042","R052","R053","R055","R056","R071","R081","R091","R093"]);
   });
   it("explicitly does not claim real field homologation",()=>{
     expect(text).toContain("Não houve acesso ao ambiente real");
