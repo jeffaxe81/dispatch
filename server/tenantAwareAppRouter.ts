@@ -387,15 +387,20 @@ const tenantOverrides = router({
   }),
 });
 
-function nestedRecordFromProcedures(procedures: Record<string, unknown>) {
-  const record: Record<string, unknown> = {};
+const unsafeRouterKey = (key: string) => key === "__proto__" || key === "prototype" || key === "constructor";
+
+export function nestedRecordFromProcedures(procedures: Record<string, unknown>) {
+  const record: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const [path, procedure] of Object.entries(procedures)) {
     const parts = path.split(".");
+    // Router paths with prototype keys would let a nested write reach
+    // Object.prototype; such procedures are rejected instead.
+    if (parts.some(unsafeRouterKey)) throw new Error(`Caminho de procedimento inválido: ${path}`);
     let cursor: Record<string, unknown> = record;
     for (let index = 0; index < parts.length - 1; index += 1) {
       const part = parts[index];
-      const existing = cursor[part];
-      if (!existing || typeof existing !== "object") cursor[part] = {};
+      const existing = Object.prototype.hasOwnProperty.call(cursor, part) ? cursor[part] : undefined;
+      if (!existing || typeof existing !== "object") cursor[part] = Object.create(null) as Record<string, unknown>;
       cursor = cursor[part] as Record<string, unknown>;
     }
     cursor[parts.at(-1)!] = procedure;
