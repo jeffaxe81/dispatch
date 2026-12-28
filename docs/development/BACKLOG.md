@@ -347,3 +347,7 @@ CI no SHA corretivo: [Qualidade](https://github.com/jeffaxe81/dispatch/actions/r
 
 ## 2026-12-25 UTC — P0 #320 fila offline do agente web, lote 1
 [Relatório](runs/2026-12-25_112148_UTC_P0_AGENT_OFFLINE_QUEUE.md). Commit `c9ae5354b5b625a4404096fc07f982d299d314dc`: pendência local de situação com envio manual e conferência de revisão. Local: 5088/5088, check e build PASS. CI, MySQL 8.4 e navegador real PENDING. Produção NO-GO.
+
+## 2026-12-28 UTC — reconciliação #266/#273/#297
+[Registro](runs/2026-12-28_053802_UTC_ISSUES266_273_297_GATE_RECONCILIATION.md)
+HEAD inicial 1b349107, Qualidade 52192616520 SUCCESS (5133/5133, 453 arquivos); R004 52162661525 SUCCESS 38/38 no candidato 7e5d985, sem diferenças posteriores em server/drizzle/shared/workflows. Quotas de gravação, requisição e cluster comprovadas no laboratório; retenção/autorização institucional, contrato legado, carga real e dispositivo físico pendentes. #273 adiada sem implementação; #297 mantém 20 frentes abertas para aceite integral. Nenhuma repetição de homologações, alteração de runtime ou liberação. NO_GO.

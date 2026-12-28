@@ -402,3 +402,7 @@ CI no SHA corretivo: [Qualidade](https://github.com/jeffaxe81/dispatch/actions/r
 | Requisito | Correção | Evidência final | Estado |
 |---|---|---|---|
 | AXD-REQ-000003 / Issue #322 | Posse GPS individual no boundary transacional; quota após autorização; revalidação sob lock; auditoria com identificadores sem coordenadas | Runtime `c8cad5debf877ed0a904d63e54cb673bbcc8f2ca`, testes `7e5d985904183d1fdc3e296b6eeaf874308bd991`; [R004 52162661525](https://github.com/jeffaxe81/dispatch/actions/runs/52162661525) 38/38 MySQL 8.4.13; [Qualidade 52162661614](https://github.com/jeffaxe81/dispatch/actions/runs/52162661614); [Sessão 52162099726](https://github.com/jeffaxe81/dispatch/actions/runs/52162099726) | HOMOLOGADO tecnicamente; Issue autorizada para fechamento |
+
+## 2026-12-28 UTC — reconciliação #266/#273/#297
+[Registro](runs/2026-12-28_053802_UTC_ISSUES266_273_297_GATE_RECONCILIATION.md)
+HEAD inicial 1b349107, Qualidade 52192616520 SUCCESS (5133/5133, 453 arquivos); R004 52162661525 SUCCESS 38/38 no candidato 7e5d985, sem diferenças posteriores em server/drizzle/shared/workflows. Quotas de gravação, requisição e cluster comprovadas no laboratório; retenção/autorização institucional, contrato legado, carga real e dispositivo físico pendentes. #273 adiada sem implementação; #297 mantém 20 frentes abertas para aceite integral. Nenhuma repetição de homologações, alteração de runtime ou liberação. NO_GO.
