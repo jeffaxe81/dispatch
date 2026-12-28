@@ -189,6 +189,9 @@ jobs:
       - name: Testar proteção offline da homologação externa
         run: node --test scripts/inventory-external-preflight.test.mjs
 
+      - name: Testar prévia não destrutiva da retenção GPS (F281)
+        run: node --test scripts/gps-retention-preview.test.mjs
+
       - name: Gerar build
         run: corepack pnpm build
 
