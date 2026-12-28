@@ -120,6 +120,10 @@ describe("empacotamento Docker para produção", () => {
   it("monitora a aplicação pelo endpoint de liveness já existente", () => {
     const healthcheck = JSON.stringify(compose.services?.app?.healthcheck ?? {});
     expect(healthcheck).toContain("/health/live");
+    const runtime = dockerfile.split("FROM node:24-bookworm-slim AS runtime")[1];
+    expect(runtime).toContain("HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3");
+    expect(runtime).toContain(JSON.stringify(compose.services.app.healthcheck.test.slice(1)));
+
   });
 
   it("valida configuração, imagens e subida real do Docker Compose na CI", () => {

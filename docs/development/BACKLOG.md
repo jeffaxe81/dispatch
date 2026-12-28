@@ -366,3 +366,6 @@ Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna
 
 ## 2026-12-28 UTC — #297 F07 scanners independentes
 [Registro](runs/2026-12-28_093212_UTC_ISSUE297_F07_SCANNERS.md). Baseline f16e2dc: Qualidade 52265633689 SUCCESS 5144/5144, SLA 52265633819 12/12 e Outbox 52265633804 27/27 SUCCESS. F07 sem gate independente: pipeline isolada Gitleaks/Semgrep/Checkov com imagens fixadas por digest, regras Semgrep por SHA, rede desabilitada durante análise e saída sanitizada, sem supressões. RED 2/2; GREEN 12/12 Vitest e 5/5 Python, scanners reais PENDING. Matriz 16 parciais, 1 pendente F07, 3 bloqueadas externamente F09/F16/F19, zero aceites integrais. #273 adiada, #266/#297 abertas, NO_GO.
+
+## 2026-12-28 UTC — #297 F07 primeira execução e correção
+[Registro](runs/2026-12-28_093526_UTC_ISSUE297_F07_FIRST_FINDINGS.md). F07 52267020935 FAILURE: Gitleaks ERROR sem contagem; Semgrep 1569 achados mistos, 1455 arquivos, 1 erro; Checkov 4 achados, 1329 verificações, 0 erros. Corrigida lacuna de HEALTHCHECK do runtime independente, diagnóstico Gitleaks conforme CLI upstream e resumo Semgrep por regra/categoria com segurança primeiro. Sem supressões; 3 achados Checkov remanescentes são incompatibilidade de política a revisar, não exploração comprovada. RED 2; GREEN 25/25 Vitest e 6/6 Python. Novo CI PENDING, F07 pendente; NO_GO.

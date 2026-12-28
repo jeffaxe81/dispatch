@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 IMAGES = {
@@ -42,15 +43,26 @@ def location(rule, file, line, commit=None):
 def summarize(scanner, data, returncode):
     """Never copy raw messages, snippets, secret values, or scanner stderr."""
     findings, errors, coverage = [], 0, None
+    categories, diagnostic_codes = Counter(), Counter()
     if scanner == "gitleaks":
+        if data is None and returncode == 0:
+            data = []  # Go JSON encodes a nil findings slice as null.
         if not isinstance(data, list):
             raise ValueError("invalid gitleaks report")
         for match in data:
             findings.append(location(match["RuleID"], match["File"], match["StartLine"], match.get("Commit")))
     elif scanner == "semgrep":
         for match in data["results"]:
-            findings.append(location(match["check_id"], match["path"], match["start"]["line"]))
+            item = location(match["check_id"], match["path"], match["start"]["line"])
+            category = safe_id(match.get("extra", {}).get("metadata", {}).get("category"))
+            item["category"] = category
+            categories[category] += 1
+            findings.append(item)
+        findings.sort(key=lambda item: (item["category"] != "security", item["rule"], item["file"], item["line"]))
         errors = len(data["errors"])
+        for error in data["errors"]:
+            code = error.get("code")
+            diagnostic_codes[str(code) if type(code) is int else "unavailable"] += 1
         coverage = len(data["paths"]["scanned"])
         if coverage == 0:
             errors += 1
@@ -73,12 +85,15 @@ def summarize(scanner, data, returncode):
     else:
         raise ValueError("unknown scanner")
     # A run that fails without findings, or emits findings despite a zero exit, is not clean.
-    if returncode not in (0, 1) or (returncode == 1 and not findings):
+    finding_code = 42 if scanner == "gitleaks" else 1
+    if returncode not in (0, finding_code) or (returncode == finding_code and not findings):
         errors += 1
     state = "ERROR" if errors else "FINDINGS" if findings else "PASS"
     return {"scanner": scanner, "state": state, "findings": len(findings),
             "errors": errors, "coverage": coverage, "locations": findings[:200],
-            "locations_truncated": len(findings) > 200}
+            "locations_truncated": len(findings) > 200,
+            "rule_counts": dict(Counter(item["rule"] for item in findings)),
+            "categories": dict(categories), "diagnostic_codes": dict(diagnostic_codes)}
 
 
 def quiet_run(args, **kwargs):
@@ -86,47 +101,63 @@ def quiet_run(args, **kwargs):
                           timeout=900, check=False, **kwargs)
 
 
-def require(args):
-    result = quiet_run(args)
+class ScanFailure(Exception):
+    def __init__(self, stage, returncode=None, output_bytes=None):
+        self.stage = stage
+        self.returncode = returncode
+        self.output_bytes = output_bytes
+
+
+def require(args, stage):
+    try:
+        result = quiet_run(args)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ScanFailure(stage) from None
     if result.returncode:
-        raise RuntimeError("preparation failed")
+        raise ScanFailure(stage, result.returncode, len(result.stdout))
     return result.stdout.decode().strip()
 
 
 def scan(scanner):
-    sha = require(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
-    if sha != os.environ["GITHUB_SHA"] or require(["git", "-C", str(ROOT), "status", "--porcelain"]):
-        raise RuntimeError("candidate mismatch")
+    sha = require(["git", "-C", str(ROOT), "rev-parse", "HEAD"], "candidate")
+    if sha != os.environ["GITHUB_SHA"] or require(["git", "-C", str(ROOT), "status", "--porcelain"], "candidate"):
+        raise ScanFailure("candidate-mismatch")
     image = IMAGES[scanner]
-    require(["docker", "pull", image])
+    require(["docker", "pull", image], "image-pull")
     with tempfile.TemporaryDirectory(prefix="axe-f07-") as tmp:
         args = ["docker", "run", "--rm", "--network=none", "--read-only",
                 "--cap-drop=ALL", "--security-opt=no-new-privileges",
                 "--tmpfs", "/tmp:rw,nosuid,nodev,size=1024m", "-e", "HOME=/tmp",
                 "-v", f"{ROOT}:/repo:ro", "-w", "/repo"]
         if scanner == "gitleaks":
-            if require(["git", "-C", str(ROOT), "rev-parse", "--is-shallow-repository"]) != "false":
-                raise RuntimeError("incomplete history")
+            if require(["git", "-C", str(ROOT), "rev-parse", "--is-shallow-repository"], "history") != "false":
+                raise ScanFailure("history-incomplete")
             args += ["-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory",
                      "-e", "GIT_CONFIG_VALUE_0=/repo", "--entrypoint", "gitleaks", image,
                      "git", "--log-opts=HEAD", "--redact=100", "--no-banner",
-                     "--report-format=json", "--report-path=/dev/stdout", "/repo"]
+                     "--report-format=json", "--report-path=-", "--exit-code=42", "/repo"]
         elif scanner == "semgrep":
             rules = Path(tmp) / "rules"
-            require(["git", "init", "-q", str(rules)])
+            require(["git", "init", "-q", str(rules)], "rules-init")
             require(["git", "-C", str(rules), "fetch", "--depth=1",
-                     "https://github.com/semgrep/semgrep-rules.git", RULES])
-            require(["git", "-C", str(rules), "checkout", "--detach", "FETCH_HEAD"])
-            if require(["git", "-C", str(rules), "rev-parse", "HEAD"]) != RULES:
-                raise RuntimeError("rules mismatch")
+                     "https://github.com/semgrep/semgrep-rules.git", RULES], "rules-fetch")
+            require(["git", "-C", str(rules), "checkout", "--detach", "FETCH_HEAD"], "rules-checkout")
+            if require(["git", "-C", str(rules), "rev-parse", "HEAD"], "rules-verify") != RULES:
+                raise ScanFailure("rules-mismatch")
             args += ["-v", f"{rules}:/rules:ro", "--entrypoint", "semgrep", image,
                      "scan", "--metrics=off", "--disable-version-check", "--strict", "--error",
                      "--json", "--config", "/rules/javascript", "--config", "/rules/typescript", "."]
         else:
             args += ["--entrypoint", "checkov", image, "--directory", "/repo",
                      "--framework", "dockerfile", "github_actions", "--skip-download", "--output", "json"]
-        result = quiet_run(args)
-        summary = summarize(scanner, json.loads(result.stdout), result.returncode)
+        try:
+            result = quiet_run(args)
+        except (OSError, subprocess.TimeoutExpired):
+            raise ScanFailure("scanner-run") from None
+        try:
+            summary = summarize(scanner, json.loads(result.stdout), result.returncode)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            raise ScanFailure("report-parse", result.returncode, len(result.stdout)) from None
     summary.update({"sha": sha, "image": image})
     if scanner == "semgrep":
         summary["rules_sha"] = RULES
@@ -139,6 +170,10 @@ def main():
         return 2
     try:
         summary = scan(scanner)
+    except ScanFailure as failure:
+        print(json.dumps({"scanner": scanner, "state": "ERROR", "stage": failure.stage,
+                          "returncode": failure.returncode, "output_bytes": failure.output_bytes}))
+        return 2
     except Exception:
         # Exception objects can contain full scanner output. Never print them.
         print(json.dumps({"scanner": scanner, "state": "ERROR", "reason": "preparation, execution or report validation failed"}))
