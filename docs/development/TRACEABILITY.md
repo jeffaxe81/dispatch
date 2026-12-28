@@ -418,3 +418,6 @@ Baseline fee41f0: R004 52234066831 38/38 (marcador quota rollback real), sessão
 ## 2026-12-28 UTC — #297 gates SLA e Outbox MySQL
 [Registro](runs/2026-12-28_092335_UTC_ISSUE297_SLA_OUTBOX_GATE.md)
 Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna comprovada: SLA/Outbox não disparavam por push na integração, apesar de evolução de schema desde d77d795. Chamadores com paths relevantes, reutilização dos jobs sem alterações, RED 2/2, GREEN 14/14 de configuração; TypeScript dedicado PASS. Gate real pendente no candidato. #273 adiada, #266 e #297 abertas, NO_GO.
+
+## 2026-12-28 UTC — #297 F07 scanners independentes
+[Registro](runs/2026-12-28_093212_UTC_ISSUE297_F07_SCANNERS.md). Baseline f16e2dc: Qualidade 52265633689 SUCCESS 5144/5144, SLA 52265633819 12/12 e Outbox 52265633804 27/27 SUCCESS. F07 sem gate independente: pipeline isolada Gitleaks/Semgrep/Checkov com imagens fixadas por digest, regras Semgrep por SHA, rede desabilitada durante análise e saída sanitizada, sem supressões. RED 2/2; GREEN 12/12 Vitest e 5/5 Python, scanners reais PENDING. Matriz 16 parciais, 1 pendente F07, 3 bloqueadas externamente F09/F16/F19, zero aceites integrais. #273 adiada, #266/#297 abertas, NO_GO.
