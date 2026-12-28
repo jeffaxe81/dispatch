@@ -463,3 +463,6 @@ Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna
 
 ## 2026-12-28 UTC — Encerramentos autorizados: #43, #198, #55
 O dono autorizou ("seguir e autorizar"). #43: tag anotada `v2.16.0` (objeto `0777ad0b`) no commit aprovado `2ebdec3b8627bb2fbb09ad6422119f243756a790` (package.json 2.16.0, ancestral da main) e [GitHub Release v2.16.0](https://github.com/jeffaxe81/dispatch/releases/tag/v2.16.0) publicada com notas NO_GO; sem deploy/migration/grant. #198: aceite do dono sobre [run 52378794989](https://github.com/jeffaxe81/dispatch/actions/runs/52378794989) (10/10 isolamento de auditoria MySQL). #55: encerrada como substituída por D-012J J15–J25. Nenhum merge, deploy ou alteração na main. GLOBAL NO_GO.
+
+## 2026-12-28 UTC — Encerramentos #130/#133 e triagem Semgrep (#297 F07)
+O dono aceitou ("seguir"): #130 e #133 encerradas. [Inventário Semgrep](runs/2026-12-28_F07_SEMGREP_TRIAGE.md) · `dc08cd000f89f6c68fa877c91cc46b95f9ec524f`. 14 sinais de segurança: 4 corrigidos (open-redirect, 2 métodos dinâmicos, prototype pollution), 10 falsos positivos justificados; sem supressão. Suíte local 5.178/5.178. F07 NO_GO; GLOBAL NO_GO.
