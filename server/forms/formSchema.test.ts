@@ -151,5 +151,17 @@ describe("D-008 form schema contract", () => {
       ...base,
       fields: [{ ...base.fields[0], pattern: "^(a+)+$" }],
     }).success).toBe(false);
+    expect(formSchemaDefinitionSchema.safeParse({
+      ...base,
+      fields: [{ ...base.fields[0], pattern: "^(a|aa)+$" }],
+    }).success).toBe(false);
+    expect(formSchemaDefinitionSchema.safeParse({
+      ...base,
+      fields: [{ ...base.fields[0], pattern: "^(a|a?)+$" }],
+    }).success).toBe(false);
+    expect(formSchemaDefinitionSchema.safeParse({
+      ...base,
+      fields: [{ ...base.fields[0], pattern: "^(yes|no)$" }],
+    }).success).toBe(true);
   });
 });

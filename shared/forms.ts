@@ -39,54 +39,70 @@ function isSafePattern(pattern: string) {
   }
 
   let inClass = false;
-  const groups: Array<{ quantified: boolean }> = [];
+  const groups: Array<{ quantified: boolean; hasAlternation: boolean }> = [];
   let previousAtomQuantified = false;
+  let lastAtomHasAlternation = false;
   for (let index = 0; index < pattern.length; index += 1) {
     const character = pattern[index];
     if (character === "\\") {
       index += 1;
       previousAtomQuantified = false;
+      lastAtomHasAlternation = false;
       continue;
     }
     if (character === "[") {
       inClass = true;
       previousAtomQuantified = false;
+      lastAtomHasAlternation = false;
       continue;
     }
     if (character === "]" && inClass) {
       inClass = false;
       previousAtomQuantified = false;
+      lastAtomHasAlternation = false;
       continue;
     }
     if (inClass) continue;
     if (character === "(") {
       if (pattern[index + 1] === "?") return false;
-      groups.push({ quantified: false });
+      groups.push({ quantified: false, hasAlternation: false });
       previousAtomQuantified = false;
+      lastAtomHasAlternation = false;
       continue;
     }
     if (character === ")") {
       const group = groups.pop();
       if (!group) return false;
+      if (groups.length > 0 && group.hasAlternation) groups[groups.length - 1].hasAlternation = true;
       previousAtomQuantified = group.quantified;
+      lastAtomHasAlternation = group.hasAlternation;
       continue;
     }
     if (character === "*" || character === "+" || character === "?") {
-      if (previousAtomQuantified) return false;
+      if (previousAtomQuantified || lastAtomHasAlternation) return false;
       previousAtomQuantified = true;
       if (groups.length > 0) groups[groups.length - 1].quantified = true;
+      lastAtomHasAlternation = false;
       continue;
     }
     if (character === "{") {
       const end = pattern.indexOf("}", index + 1);
       if (end === -1 || !/^\d+(,\d*)?$/.test(pattern.slice(index + 1, end))) return false;
-      if (previousAtomQuantified) return false;
+      if (previousAtomQuantified || lastAtomHasAlternation) return false;
       previousAtomQuantified = true;
       if (groups.length > 0) groups[groups.length - 1].quantified = true;
+      lastAtomHasAlternation = false;
       index = end;
       continue;
     }
-    if (character !== "|") previousAtomQuantified = false;
+    if (character === "|") {
+      if (groups.length > 0) groups[groups.length - 1].hasAlternation = true;
+      previousAtomQuantified = false;
+      lastAtomHasAlternation = false;
+      continue;
+    }
+    previousAtomQuantified = false;
+    lastAtomHasAlternation = false;
   }
   return !inClass && groups.length === 0;
 }
