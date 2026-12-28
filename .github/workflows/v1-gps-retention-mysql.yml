@@ -1,0 +1,64 @@
+name: F281 GPS retention preview MySQL 8.4 (isolated)
+on:
+  push:
+    branches: ["integration/master-30-frentes"]
+    paths:
+      - 'scripts/gps-retention-preview.mjs'
+      - 'scripts/gps-retention-preview.mysql.test.mjs'
+      - 'drizzle/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/v1-gps-retention-mysql.yml'
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: f281-retention-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  retention-preview:
+    if: github.ref == 'refs/heads/integration/master-30-frentes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: f281-ci-disposable-root
+          MYSQL_DATABASE: dispatch_f281_homologation
+          MYSQL_USER: f281_test
+          MYSQL_PASSWORD: f281-ci-disposable-user
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      CI: "true"
+      NODE_ENV: test
+      AXE_RUNTIME_ENV: homologation
+      AXE_F281_MYSQL_TESTS: "true"
+      AXE_F281_MYSQL_TEST_DATABASE_URL: mysql://f281_test:f281-ci-disposable-user@127.0.0.1:3306/dispatch_f281_homologation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: corepack enable
+      - run: corepack pnpm install --frozen-lockfile
+        env:
+          NODE_ENV: development
+      - name: Read-only retention preview on migrated disposable MySQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node --test --test-reporter spec scripts/gps-retention-preview.mysql.test.mjs | tee "$RUNNER_TEMP/f281-preview.log"
+          grep -Fxq 'AXD_F281_MYSQL_PREVIEW_PASS' "$RUNNER_TEMP/f281-preview.log"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
