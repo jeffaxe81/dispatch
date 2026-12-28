@@ -12,9 +12,11 @@ Referências: #266, #297, #192, #320, #326 (encerrada), PR #327. Escopo exclusiv
 - Testar primeiro POST legado, adoção de sequência, recusa de downgrade, revogação e troca de equipe. Não enfraquecer autorização nem exigir novo contrato sem compatibilidade comprovada.
 
 ## F283 — carga
+- Status 2026-12-28: laboratório isolado PASS (`runs/2026-12-28_1540_UTC_F283_GPS_LOAD_LAB.md`, run 52329003485). SLA e perfil de carga ainda não definidos por responsável operacional; WAF/borda e observabilidade PENDENTES.
 - Preservar R004 52235658951 (39/39, evidência histórica). Definir carga e SLA com responsável operacional; medir p50/p95/p99, erros, saturação, quotas e recuperação em MySQL 8.4 isolado, com múltiplas instâncias. Não extrapolar o ensaio anterior de 32 chamadas.
 
 ## F284 — fila offline
+- Status 2026-12-28: contrato definido (`runs/2026-12-28_F284_OFFLINE_QUEUE_DURABLE_CONTRACT.md`); implementação pendente de aprovação operacional.
 - Requisito separado da #326. Definir operações elegíveis, identidade imutável do comando, revisão esperada, TTL, escopo, armazenamento protegido e ACK durável antes de implementação.
 - Revalidar autorização, sessão, equipe e revisão a cada reenvio; conflitos e expiração não são reenviados cegamente. Testar restart, perda de ACK, duplicação, ABA e troca de tenant. Não persistir tokens ou coordenadas sem aprovação específica.
 
