@@ -38,12 +38,13 @@ class SanitizationTests(unittest.TestCase):
              "extra": {"metadata": {"category": "portability"}}},
             {"check_id": "rules.security.example", "path": "b.ts", "start": {"line": 2},
              "extra": {"metadata": {"category": "security"}}}],
-            "errors": [{"code": 2, "type": "Parse error", "message": "synthetic-sensitive-content"}],
+            "errors": [{"code": 2, "type": "Parse error", "message": "synthetic-sensitive-content", "path": "server/b.ts", "start": {"line": 9}}],
             "paths": {"scanned": ["a.ts", "b.ts"]}}
         report = scanners.summarize("semgrep", data, 2)
         self.assertEqual(report["locations"][0]["rule"], "rules.security.example")
         self.assertEqual(report["categories"], {"portability": 1, "security": 1})
         self.assertEqual(report["diagnostic_codes"], {"2": 1})
+        self.assertEqual(report["diagnostic_locations"], [{"rule": "diagnostic", "file": "server/b.ts", "line": 9}])
         self.assertNotIn("synthetic-sensitive-content", json.dumps(report))
 
     def test_checkov_requires_both_frameworks_and_no_raw_report(self):

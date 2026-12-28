@@ -44,6 +44,7 @@ def summarize(scanner, data, returncode):
     """Never copy raw messages, snippets, secret values, or scanner stderr."""
     findings, errors, coverage = [], 0, None
     categories, diagnostic_codes = Counter(), Counter()
+    diagnostic_locations = []
     if scanner == "gitleaks":
         if data is None and returncode == 0:
             data = []  # Go JSON encodes a nil findings slice as null.
@@ -63,6 +64,8 @@ def summarize(scanner, data, returncode):
         for error in data["errors"]:
             code = error.get("code")
             diagnostic_codes[str(code) if type(code) is int else "unavailable"] += 1
+            start = error.get("start") or error.get("location", {}).get("start") or {}
+            diagnostic_locations.append(location("diagnostic", error.get("path") or error.get("location", {}).get("path"), start.get("line")))
         coverage = len(data["paths"]["scanned"])
         if coverage == 0:
             errors += 1
@@ -93,7 +96,9 @@ def summarize(scanner, data, returncode):
             "errors": errors, "coverage": coverage, "locations": findings[:200],
             "locations_truncated": len(findings) > 200,
             "rule_counts": dict(Counter(item["rule"] for item in findings)),
-            "categories": dict(categories), "diagnostic_codes": dict(diagnostic_codes)}
+            "categories": dict(categories), "diagnostic_codes": dict(diagnostic_codes),
+            "diagnostic_locations": diagnostic_locations[:200],
+            "diagnostic_locations_truncated": len(diagnostic_locations) > 200}
 
 
 def quiet_run(args, **kwargs):
