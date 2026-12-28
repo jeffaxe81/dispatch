@@ -27,7 +27,17 @@ const kanbanSettingsSchema = z.object({
 }).strict();
 const incidentDetailSettingsSchema = z.object({ compact: z.boolean().default(false) }).strict();
 const resourcesSettingsSchema = z.object({ includeVehicles: z.boolean().default(true) }).strict();
-const slaAlertsSettingsSchema = z.object({ riskMinutes: z.number().int().min(0).max(1440).default(15) }).strict();
+// D-012J #130: the widget reads the Workflow SLA read model (limit + filters).
+// `riskMinutes` belonged to the removed occurrence-age heuristic; it is still
+// accepted so persisted layouts keep loading, but it is never consumed.
+const slaAlertsSettingsSchema = z.object({
+  limit: z.number().int().min(1).max(100).default(50),
+  eventKinds: z.array(z.enum(["reminder", "overdue", "escalation"])).max(3).default([]),
+  deliveryStatuses: z.array(z.enum(["pending", "leased", "dead_letter"])).max(3).default([]),
+  taskId: z.number().int().positive().optional(),
+  assigneeUserId: z.number().int().positive().optional(),
+  riskMinutes: z.number().int().min(0).max(1440).optional(),
+}).strict().transform(({ riskMinutes: _legacy, ...settings }) => settings);
 const neoCommunicationSettingsSchema = z.object({ applicationId: z.literal("neo-interact").default("neo-interact") }).strict();
 const operationalTimelineSettingsSchema = z.object({ mode: z.enum(["summary", "full"]).default("summary") }).strict();
 const dynamicFormSettingsSchema = z.object({ formId: z.number().int().positive().optional() }).strict();
