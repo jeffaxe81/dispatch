@@ -536,24 +536,37 @@ describe.skipIf(!enabled)("F283 — GPS load, concurrency, saturation and recove
   it("enforces per-actor admission and storage quotas on a fresh actor", async () => {
     const actor = await newActor(AGENTS);
     const attempts = GPS_MAX_REQUESTS_PER_WINDOW + 20;
-    const captures = Array.from({ length: attempts }, () => captureFor(actor));
-    const results = await Promise.all(captures.map((capture, index) =>
-      send(actor, capture, nodeFor(index)).catch(() => ({ status: 0, elapsedMs: 0, ackCaptureId: undefined }))));
-    const accepted = captures.filter((_, index) => results[index].status === 200);
-    const denied = results.filter(result => result.status === 429);
-    expect(results.every(result => result.status === 200 || result.status === 429)).toBe(true);
-    expect(accepted.length + denied.length).toBe(attempts);
-    // Storage quota (120 per window) is tighter than admission (240 per window)
-    // and must hold across all Central instances sharing the disposable schema.
-    expect(accepted.length).toBeLessThanOrEqual(GPS_MAX_WRITES_PER_WINDOW);
-    expect(accepted.length).toBeGreaterThan(0);
-    expect(denied.length).toBeGreaterThanOrEqual(attempts - GPS_MAX_WRITES_PER_WINDOW);
+    // A field device emits captures one after another; concurrent captures of
+    // one device would be reordered by the server and legitimately rejected
+    // as non-monotonic (409), so the quota scenario keeps device order while
+    // rotating between all Central instances.
+    const captures: Capture[] = [];
+    const statuses: number[] = [];
+    const started = performance.now();
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const capture = captureFor(actor);
+      captures.push(capture);
+      const result = await send(actor, capture, nodeFor(attempt)).catch(() => ({ status: 0, elapsedMs: 0, ackCaptureId: undefined }));
+      statuses.push(result.status);
+      if (result.status === 200) actor.acknowledged.push(capture);
+    }
+    const elapsedSeconds = (performance.now() - started) / 1000;
+    const unexpected = statuses.filter(status => status !== 200 && status !== 429);
+    expect(unexpected, `unexpected quota statuses: ${JSON.stringify(unexpected)}`).toEqual([]);
+    const accepted = captures.filter((_, index) => statuses[index] === 200);
+    const denied = statuses.filter(status => status === 429).length;
+    // All attempts fit inside one quota window, so the storage quota (120 per
+    // window) is the binding limit across every Central instance sharing the
+    // disposable schema; admission (240 per window) is charged for all 260.
+    expect(elapsedSeconds).toBeLessThan(60);
+    expect(accepted).toHaveLength(GPS_MAX_WRITES_PER_WINDOW);
+    expect(denied).toBe(attempts - GPS_MAX_WRITES_PER_WINDOW);
     const persisted = await db.select().from(teamLocations).where(eq(teamLocations.teamId, actor.teamId));
     const acceptedIds = new Set(accepted.map(capture => capture.captureId));
     expect(persisted).toHaveLength(accepted.length);
     expect(persisted.every(row => acceptedIds.has(String(row.captureId)))).toBe(true);
     console.log("AXD_F283_QUOTA_METRICS", JSON.stringify({
-      attempts, accepted: accepted.length, denied: denied.length,
+      attempts, accepted: accepted.length, denied, elapsedSeconds: Math.round(elapsedSeconds * 100) / 100,
       admissionLimit: GPS_MAX_REQUESTS_PER_WINDOW, storageLimit: GPS_MAX_WRITES_PER_WINDOW,
     }));
     console.log("AXD_F283_QUOTA_PASS");
