@@ -6,6 +6,7 @@ on:
   push:
     branches: ["feat/d012j-*"]
   workflow_dispatch: {}
+  workflow_call: {}
 
 permissions:
   contents: read

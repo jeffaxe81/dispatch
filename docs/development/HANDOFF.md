@@ -370,3 +370,7 @@ Baseline 518d7f83 (Qualidade 52233195102 SUCCESS 5133/5133); regressão comprova
 ## 2026-12-28 UTC — #266 revisão ABA e #297 matriz
 [Registro](runs/2026-12-28_055756_UTC_ISSUES266_297_GPS_REVISION_FENCE.md)
 Baseline fee41f0: R004 52234066831 38/38 (marcador quota rollback real), sessão 52234066874 e Qualidade 52234066879 5141/5141 SUCCESS. Nova falha ABA entre admissão/escrita reproduzida (RED 1/1), revisão monotônica adicionada, GREEN 21/21 local com SQL simulado para quota/revisão; runtime TypeScript PASS. R004 acrescenta fence de revogação/ABA, legado e carga limitada 32 chamadas em dois processos; CI PENDING. #297: 12 parciais, 5 pendentes, 3 bloqueadas externamente, zero aceites integrais. D-005B sem ambiente autorizado; #273 adiada, NO_GO sem merge/deploy.
+
+## 2026-12-28 UTC — #297 gates SLA e Outbox MySQL
+[Registro](runs/2026-12-28_092335_UTC_ISSUE297_SLA_OUTBOX_GATE.md)
+Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna comprovada: SLA/Outbox não disparavam por push na integração, apesar de evolução de schema desde d77d795. Chamadores com paths relevantes, reutilização dos jobs sem alterações, RED 2/2, GREEN 14/14 de configuração; TypeScript dedicado PASS. Gate real pendente no candidato. #273 adiada, #266 e #297 abertas, NO_GO.

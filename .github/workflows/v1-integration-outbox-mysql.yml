@@ -1,0 +1,29 @@
+name: V1.0 integration outbox MySQL gate
+
+on:
+  push:
+    branches: ["integration/master-30-frentes"]
+    paths:
+      - "server/integration*"
+      - "server/integration*/**"
+      - "server/zz*Integration*.mysql-homologation.ts"
+      - "server/test/integrationOutboxMysqlEnvironment*"
+      - "server/dbLegacy.ts"
+      - "server/db.ts"
+      - "shared/**"
+      - "drizzle/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "tsconfig.json"
+      - "tsconfig.integration-outbox-mysql.json"
+      - "vitest.integration-outbox-mysql.config.ts"
+      - ".github/workflows/integration-outbox-mysql-homologation.yml"
+      - ".github/workflows/v1-integration-outbox-mysql.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  integration-outbox-mysql:
+    uses: ./.github/workflows/integration-outbox-mysql-homologation.yml
