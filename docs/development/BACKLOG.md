@@ -390,3 +390,7 @@ Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna
 
 ## 2026-12-28 UTC — #297 D4: inventário Gitleaks e R004 efêmero
 [Inventário](runs/2026-12-28_223400_UTC_ISSUE297_D4_GITLEAKS_CONTEXT_R004.md) · `1efad60b92a8c96e3ff1423be5da72778697afc6`: 12 localizações históricas (6 configuração de lab MySQL, 4 fixtures de teste, 2 registros simulados); dois grupos de igualdade de root e duplicidade da simulação, zero rotação institucional verificada. R004 credenciais efêmeras/loopback/cleanup + regressão estrutural; [R004 52399849732](https://github.com/jeffaxe81/dispatch/actions/runs/52399849732) SUCCESS 42/42, PWA pin aef497e7; [Qualidade 52399849723](https://github.com/jeffaxe81/dispatch/actions/runs/52399849723) SUCCESS 5179/5179 e Node 8/8, 5/5, 7/7 + Docker. [Scanners 52399849674](https://github.com/jeffaxe81/dispatch/actions/runs/52399849674) FAIL (12 Gitleaks histórico, 3 Checkov, 1566 Semgrep/11 segurança, zero erros técnicos). Quatro workflows GL-02–GL-05 ainda fixos, próximo lote; F284 D8–D11 PENDING. #297/#266 abertas, #273 adiada, GLOBAL NO_GO.
+
+
+## 2026-12-28 UTC — Lote 1 #297 D4: quatro laboratórios MySQL
+[Relatório](runs/2026-12-28_225011_UTC_LOTE1_297_BROWSER_MYSQL_EPHEMERAL.md) · correção `07d209f13c9fa3a99fe5cd35db0e6920ad4c85d3`: GL-02–GL-05 credenciais efêmeras, loopback e cleanup; regressão estrutural Node 4/4, YAML/bash e preservação dos gates 4/4. Seis CIs disparadas, IN_PROGRESS. F284 D8–D11 aguardam aceite; #266 D1–D7 pendentes, não repetir testes aprovados; #273 roadmap sem IA. GLOBAL NO_GO.
