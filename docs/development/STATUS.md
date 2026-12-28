@@ -433,3 +433,7 @@ O dono autorizou ("seguir e autorizar"). #43: tag anotada `v2.16.0` (objeto `077
 
 ## 2026-12-28 UTC — Encerramentos #130/#133 e triagem Semgrep (#297 F07)
 O dono aceitou ("seguir"): #130 e #133 encerradas. [Inventário Semgrep](runs/2026-12-28_F07_SEMGREP_TRIAGE.md) · `dc08cd000f89f6c68fa877c91cc46b95f9ec524f`. 14 sinais de segurança: 4 corrigidos (open-redirect, 2 métodos dinâmicos, prototype pollution), 10 falsos positivos justificados; sem supressão. Suíte local 5.178/5.178. F07 NO_GO; GLOBAL NO_GO.
+
+
+## 2026-12-28 UTC — F281 / #266 prévia MySQL 8.4 homologada
+[Relatório](runs/2026-12-28_214021_UTC_F281_MYSQL_RETENTION_PREVIEW.md) · Código `268f5f6e5c1f9b27ee883635cea0dbf806fa9624` · [F281 52391167897](https://github.com/jeffaxe81/dispatch/actions/runs/52391167897) SUCCESS 3/3, zero SKIP, marcador AXD_F281_MYSQL_PREVIEW_PASS. Schema migrado descartável; consultas reais sob snapshot READ ONLY, isolamento histórico após transferência, milissegundos, recibos/watermark invariantes e inserção concorrente invisível até commit. F282 R004 52321610468 SUCCESS 39/39 com marcador legado e Qualidade 52321818192 5147/5147 + prévia 7/7; F283 52329003485 SUCCESS 7/7, sem repetição. F281/F282/F283 PASS no escopo laboratorial, não aceite integral; política D1–D7, frota, SLA/WAF/observabilidade, F284 D8–D11 e F285 externos pendentes. Scanners HEAD inicial FAILURE; não suprimir. #266/#297 abertas, #273 adiada, #326 não reabrir. GLOBAL NO_GO sem expurgo, merge ou deploy.
