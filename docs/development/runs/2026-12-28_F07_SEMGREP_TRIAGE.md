@@ -1,6 +1,6 @@
 # #297 F07 — Triagem dos sinais Semgrep de segurança (2026-12-28)
 
-Ferramenta: Semgrep 1.190.0 com `semgrep-rules` fixado em `bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3` (mesma versão da CI). Nenhuma regra foi suprimida, nenhum `nosemgrep` foi adicionado. Reprodução local sobre o HEAD `3cdb832b` produziu os mesmos 14 sinais de segurança (`security`) que o run 52383841264. Após as correções, o run [52387544394](https://github.com/jeffaxe81/dispatch/actions/runs/52387544394) no SHA `1cba1101` registra **12** sinais de segurança (open-redirect zerado; 2º método dinâmico migrado para ternário).
+Ferramenta: Semgrep 1.190.0 com `semgrep-rules` fixado em `bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3` (mesma versão da CI). Nenhuma regra foi suprimida, nenhum `nosemgrep` foi adicionado. Reprodução local sobre o HEAD `3cdb832b` produziu os mesmos 14 sinais de segurança (`security`) que o run 52383841264. Após as correções, o run [52388575706](https://github.com/jeffaxe81/dispatch/actions/runs/52388575706) no SHA `11c3e53b` registra **11** sinais de segurança (eram 14): `js-open-redirect-from-function` e `unsafe-dynamic-method` zerados; restam 11 falsos positivos justificados abaixo. Qualidade 5.178/5.178.
 
 O gate da CI continua falhando por achados. Este documento registra a classificação de cada um; os de correção (`best-practice`/`portability`, 1.457 sinais) continuam como residual documentado.
 
