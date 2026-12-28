@@ -369,3 +369,7 @@ Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna
 
 ## 2026-12-28 UTC — #297 F07 primeira execução e correção
 [Registro](runs/2026-12-28_093526_UTC_ISSUE297_F07_FIRST_FINDINGS.md). F07 52267020935 FAILURE: Gitleaks ERROR sem contagem; Semgrep 1569 achados mistos, 1455 arquivos, 1 erro; Checkov 4 achados, 1329 verificações, 0 erros. Corrigida lacuna de HEALTHCHECK do runtime independente, diagnóstico Gitleaks conforme CLI upstream e resumo Semgrep por regra/categoria com segurança primeiro. Sem supressões; 3 achados Checkov remanescentes são incompatibilidade de política a revisar, não exploração comprovada. RED 2; GREEN 25/25 Vitest e 6/6 Python. Novo CI PENDING, F07 pendente; NO_GO.
+
+
+## 2026-12-28 UTC — F281 / #266 prévia não destrutiva de retenção
+[Relatório](runs/2026-12-28_142250_UTC_F281_GPS_RETENTION_PREVIEW.md) · Código `9749ca02b3aa44a4eb6e17236fd2a13f74c6d327` · 7/7 testes Node/SQLite sintéticos, somente leitura; CI [52314291833](https://github.com/jeffaxe81/dispatch/actions/runs/52314291833) em andamento na coleta. F281 PARCIAL: contagem por escopo histórico, recibos/fluxos e watermark atual, sem elegibilidade de expurgo. Pendentes MySQL 8.4, atribuição de legado/auditoria/backup, preservação comprovada após expiração e política institucional; nenhuma exclusão. Próximo F282: inventário de versões e lacunas comprovadas do legado. #266/#297 abertas; #273 adiada; #326 não reabrir sem regressão. GLOBAL NO_GO.
