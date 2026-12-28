@@ -4,7 +4,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { COOKIE_NAME } from "../shared/const";
-import { createLocalSessionToken, hashLocalPassword } from "./localAuth";
+import { authenticateLocalRequest, createLocalSessionToken, hashLocalPassword, verifyLocalSessionToken } from "./localAuth";
 import superjson from "superjson";
 import { SignJWT } from "jose";
 import { createConnection, createPool, type Connection } from "mysql2/promise";
@@ -28,7 +28,7 @@ import { reviewAdministrativeDelegation } from "./administrativeDelegationReview
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant, listTeamsForTenant, listVehiclesForTenant } from "./tenantOperational";
 import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, consumeAlrtDistributedRateLimit, reserveGpsClusterIngress, setDbForTesting } from "./dbLegacy";
-import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
+import { hashLocalSessionId, isLocalAuthSessionActive, purgeExpiredLocalAuthSessions, registerLocalAuthSession, revokeLocalAuthSession } from "./localAuthSessions";
 import { gpsCapturePayloadHash } from "./teamLocationCapture";
 import { GPS_CLUSTER_INGRESS_POLICY } from "./_core/gpsClusterIngress";
 import { GPS_MAX_WRITES_PER_WINDOW, GPS_WRITE_WINDOW_SECONDS, GPS_MAX_REQUESTS_PER_WINDOW, GPS_REQUEST_WINDOW_SECONDS } from "./teamLocationSequence";
@@ -3801,4 +3801,167 @@ describe("R004 GPS admission/write revision fence",()=>{
       await client.end();
     }
   },30_000);
+});
+
+// #240 criterion 9 — cost of the durable registry read on every authenticated
+// request and a purge policy that never removes a still-valid revocation.
+// Measurements describe one disposable lab run only; they are not a
+// production capacity or SLA claim.
+describe("R004 #240 session registry lookup cost and purge policy", () => {
+  /** Count durable SELECTs by table without changing their behaviour. */
+  async function countingDatabase() {
+    const counts = { local_auth_sessions: 0, users: 0, other: 0 };
+    const wrapped = new Proxy(db as object, {
+      get(target, prop, receiver) {
+        if (prop !== "select") {
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+        return (...args: unknown[]) => {
+          const builder = (target as Record<string, (...a: unknown[]) => object>)["select"](...args);
+          return new Proxy(builder, {
+            get(b, p, r) {
+              const value = Reflect.get(b, p, r);
+              if (p === "from" && typeof value === "function") {
+                return (...fromArgs: unknown[]) => {
+                  const name = String((fromArgs[0] as Record<symbol, unknown> | undefined)?.[
+                    Symbol.for("drizzle:Name")] ?? "other");
+                  if (Object.hasOwn(counts, name)) counts[name as keyof typeof counts] += 1;
+                  else counts.other += 1;
+                  return (value as (...a: unknown[]) => object).apply(b, fromArgs);
+                };
+              }
+              return typeof value === "function" ? value.bind(b) : value;
+            },
+          });
+        };
+      },
+    });
+    return { wrapped: wrapped as typeof db, counts };
+  }
+  const cookieRequest = (token: string) =>
+    ({ headers: { cookie: `${COOKIE_NAME}=${token}` } }) as Parameters<typeof authenticateLocalRequest>[0];
+
+  it("reads the durable registry exactly once per authenticated request, before the user", async () => {
+    const f = await fixture();
+    const token = await createLocalSessionToken(f.target.id, syntheticHash);
+    const { wrapped, counts } = await countingDatabase();
+    setDbForTesting(wrapped);
+    try {
+      for (let i = 0; i < 20; i++) {
+        counts.local_auth_sessions = 0; counts.users = 0;
+        expect((await authenticateLocalRequest(cookieRequest(token)))?.id).toBe(f.target.id);
+        expect(counts.local_auth_sessions).toBe(1);
+        expect(counts.users).toBe(1);
+      }
+      // A revoked session is rejected after the registry read; the user row
+      // is never loaded for it.
+      const revokedToken = await createLocalSessionToken(f.other.id, syntheticHash);
+      const revokedIdentity = await verifyLocalSessionToken(revokedToken);
+      if (!revokedIdentity) throw new Error("synthetic session missing");
+      await revokeLocalAuthSession(revokedIdentity);
+      counts.local_auth_sessions = 0; counts.users = 0;
+      expect(await authenticateLocalRequest(cookieRequest(revokedToken))).toBeNull();
+      expect(counts.local_auth_sessions).toBe(1);
+      expect(counts.users).toBe(0);
+      // Tokens without jti or with an invalid signature never reach MySQL.
+      counts.local_auth_sessions = 0; counts.users = 0;
+      expect(await authenticateLocalRequest(cookieRequest("not-a-jwt"))).toBeNull();
+      expect(counts.local_auth_sessions + counts.users + counts.other).toBe(0);
+
+      const samples: number[] = [];
+      for (let i = 0; i < 200; i++) {
+        const started = performance.now();
+        expect((await authenticateLocalRequest(cookieRequest(token)))?.id).toBe(f.target.id);
+        samples.push(performance.now() - started);
+      }
+      samples.sort((a, b) => a - b);
+      const pct = (q: number) => Math.round(samples[Math.ceil(q * samples.length) - 1] * 10) / 10;
+      console.log("AXD_SESSION_REVOCATION_LOOKUP_METRICS", JSON.stringify({
+        path: "authenticateLocalRequest", samples: samples.length,
+        p50Ms: pct(.5), p95Ms: pct(.95), maxMs: pct(1),
+      }));
+      // Generous lab ceiling for a two-query loopback path on a shared runner.
+      expect(pct(.95)).toBeLessThanOrEqual(250);
+    } finally {
+      setDbForTesting(db);
+    }
+  }, 60_000);
+
+  it("keeps concurrent authenticated HTTP bounded on two processes without touching the registry", async () => {
+    const f = await fixture();
+    const token = await createLocalSessionToken(f.target.id, syntheticHash);
+    const session = await verifyLocalSessionToken(token);
+    if (!session) throw new Error("synthetic session missing");
+    const probes = [await startProbe(), await startProbe()];
+    try {
+      const startedLoad = performance.now();
+      const samples = await Promise.all(Array.from({ length: 32 }, async (_, i) => {
+        const started = performance.now();
+        const result = await probeRequest(probes[i % 2], "identity", token);
+        return { status: result.status, data: result.data, elapsed: performance.now() - started };
+      }));
+      const totalMs = performance.now() - startedLoad;
+      expect(samples.every(s => s.status === 200)).toBe(true);
+      expect(samples.every(s => (s.data as { userId?: number }).userId === f.target.id)).toBe(true);
+      const latencies = samples.map(s => s.elapsed).sort((a, b) => a - b);
+      const pct = (q: number) => Math.round(latencies[Math.ceil(q * latencies.length) - 1]);
+      console.log("AXD_SESSION_REVOCATION_HTTP_LOOKUP_METRICS", JSON.stringify({
+        requests: 32, nodes: 2, totalMs: Math.round(totalMs),
+        p50Ms: pct(.5), p95Ms: pct(.95), maxMs: pct(1),
+      }));
+      const rows = await db.select().from(localAuthSessions)
+        .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(session.jti)));
+      expect(rows).toHaveLength(1);
+      expect(rows[0].revokedAt).toBeNull();
+      expect(rows[0].expiresAt.getTime()).toBe(session.expiresAt.getTime());
+      // Logout through one node invalidates replay on the other after load.
+      await revokeLocalAuthSession(session);
+      for (const probe of probes) expect((await probeRequest(probe, "identity", token)).status).toBe(401);
+      console.log("AXD_SESSION_REVOCATION_LOOKUP_PASS");
+    } finally {
+      const stopped = await Promise.allSettled(probes.map(probe => stopProbe(probe.child)));
+      expect(stopped.every(result => result.status === "fulfilled")).toBe(true);
+    }
+  }, 60_000);
+
+  it("purges only expired registry rows and never an active revocation", async () => {
+    const f = await fixture();
+    const active = identity(f.target.id);
+    const revokedActive = identity(f.target.id);
+    const expiredPlain = identity(f.target.id);
+    const expiredRevoked = identity(f.other.id);
+    for (const session of [active, revokedActive, expiredPlain, expiredRevoked])
+      await registerLocalAuthSession(session, syntheticHash);
+    await revokeLocalAuthSession(revokedActive);
+    await revokeLocalAuthSession(expiredRevoked);
+    const past = new Date(Date.now() - 60_000);
+    for (const session of [expiredPlain, expiredRevoked])
+      await db.update(localAuthSessions).set({ expiresAt: past })
+        .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(session.jti)));
+    // A purge horizon in the future or an invalid date is refused outright.
+    await expect(purgeExpiredLocalAuthSessions(new Date(Date.now() + 60_000)))
+      .rejects.toThrow("Limite de expiração inválido.");
+    await expect(purgeExpiredLocalAuthSessions(new Date(Number.NaN))).rejects.toThrow();
+    const auditBefore = await auditCount(f.target.id);
+    await purgeExpiredLocalAuthSessions(new Date());
+    const hashes = (await db.select().from(localAuthSessions)).map(row => row.sessionHash);
+    expect(hashes).toContain(hashLocalSessionId(active.jti));
+    expect(hashes).toContain(hashLocalSessionId(revokedActive.jti));
+    expect(hashes).not.toContain(hashLocalSessionId(expiredPlain.jti));
+    expect(hashes).not.toContain(hashLocalSessionId(expiredRevoked.jti));
+    expect(await isLocalAuthSessionActive(active)).toBe(true);
+    expect(await isLocalAuthSessionActive(revokedActive)).toBe(false);
+    expect(await isLocalAuthSessionActive(expiredPlain)).toBe(false);
+    expect(await isLocalAuthSessionActive(expiredRevoked)).toBe(false);
+    // The retained revocation keeps its durable marker; only a hash is stored.
+    const [retained] = await db.select().from(localAuthSessions)
+      .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(revokedActive.jti)));
+    expect(retained.revokedAt).toBeInstanceOf(Date);
+    expect(retained.sessionHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(retained.sessionHash).not.toContain(revokedActive.jti);
+    // Purge writes no audit trail and emits no session material.
+    expect(await auditCount(f.target.id)).toBe(auditBefore);
+    console.log("AXD_SESSION_REVOCATION_PURGE_PASS");
+  }, 20_000);
 });
