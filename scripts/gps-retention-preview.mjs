@@ -8,12 +8,7 @@ export function buildGpsRetentionPreview(organizationId, cutoff) {
   if (!Number.isInteger(organizationId) || organizationId < 1 || organizationId > 2147483647) {
     throw new Error("A positive historical organization ID is required.");
   }
-  // MySQL TIMESTAMP(3) range; reject implicit/coerced cutoffs and retain milliseconds.
-  const ms = cutoff instanceof Date ? cutoff.getTime() : NaN;
-  if (!Number.isFinite(ms) || ms < 1000 || ms > 2147483647000) {
-    throw new Error("An explicit UTC cutoff in the MySQL TIMESTAMP range is required.");
-  }
-  const utc = cutoff.toISOString().slice(0, 23).replace("T", " ");
+  const utc = explicitUtcCutoff(cutoff);
   return {
     points: {
       // Current teams.organization_id must not reattribute historical captures.
@@ -42,5 +37,33 @@ export function buildGpsRetentionPreview(organizationId, cutoff) {
         FROM teams WHERE organization_id = ?`,
       params: [organizationId],
     },
+  };
+}
+
+function explicitUtcCutoff(cutoff) {
+  // MySQL TIMESTAMP(3) range; reject implicit/coerced cutoffs and retain milliseconds.
+  const ms = cutoff instanceof Date ? cutoff.getTime() : NaN;
+  if (!Number.isFinite(ms) || ms < 1000 || ms > 2147483647000) {
+    throw new Error("An explicit UTC cutoff in the MySQL TIMESTAMP range is required.");
+  }
+  return cutoff.toISOString().slice(0, 23).replace("T", " ");
+}
+
+/**
+ * Global UNATTRIBUTED inventory for an explicitly authorized isolated laboratory.
+ * Deliberately separate from the tenant-scoped preview; never call from a tenant
+ * endpoint or use counts to assign ownership. Not an expurge or eligibility plan.
+ */
+export function buildUnscopedGpsLegacyInventory(cutoff) {
+  const utc = explicitUtcCutoff(cutoff);
+  return {
+    sql: `SELECT COUNT(*) AS total,
+      COUNT(CASE WHEN capture_scope_org_id IS NULL THEN 1 END) AS null_scope,
+      COUNT(CASE WHEN capture_scope_org_id = 0 THEN 1 END) AS zero_scope,
+      COUNT(CASE WHEN captured_at < ? AND received_at < ? THEN 1 END) AS older,
+      COUNT(CASE WHEN capture_id IS NOT NULL AND capture_payload_hash IS NOT NULL THEN 1 END) AS complete_capture_identity,
+      COUNT(CASE WHEN capture_id IS NULL OR capture_payload_hash IS NULL THEN 1 END) AS incomplete_capture_identity
+      FROM team_locations WHERE capture_scope_org_id IS NULL OR capture_scope_org_id = 0`,
+    params: [utc, utc],
   };
 }

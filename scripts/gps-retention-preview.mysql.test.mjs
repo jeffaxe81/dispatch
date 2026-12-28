@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { buildGpsRetentionPreview } from "./gps-retention-preview.mjs";
+import { buildGpsRetentionPreview, buildUnscopedGpsLegacyInventory } from "./gps-retention-preview.mjs";
 
 const labDb = "dispatch_f281_homologation";
 const labUser = "f281_test";
@@ -147,6 +147,10 @@ test("F281 executes the actual preview on migrated MySQL 8.4 in a consistent rea
       assert.deepEqual(await execute(pA.map),{teams:2,teams_with_watermark:1});
       assert.deepEqual(await execute(pB.map),{teams:1,teams_with_watermark:1});
       assert.deepEqual(await execute(pC.map),{teams:0,teams_with_watermark:0});
+      const legacy = buildUnscopedGpsLegacyInventory(cutoff);
+      const legacyExpected = {total:2,null_scope:1,zero_scope:1,older:2,complete_capture_identity:1,incomplete_capture_identity:1};
+      assert.deepEqual(await execute(legacy),legacyExpected);
+      assert.equal((await execute(buildUnscopedGpsLegacyInventory(new Date("2026-01-02T00:00:00.000Z")))).older,0);
       // The server, not merely a convention, must refuse even a no-op update.
       await assert.rejects(reader.execute("UPDATE teams SET last_location_at=last_location_at WHERE id=?", [moved]),
         error => error?.code === "ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION");
@@ -158,6 +162,7 @@ test("F281 executes the actual preview on migrated MySQL 8.4 in a consistent rea
       // until the reader ends the snapshot. No production write or deletion.
       await reader.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
       assert.deepEqual(await execute(pA.points),expectedA);
+      assert.deepEqual(await execute(legacy),legacyExpected);
       await point(randomUUID(),own,a,old,old);
       assert.deepEqual(await execute(pA.points),expectedA);
       await reader.commit();
@@ -165,7 +170,23 @@ test("F281 executes the actual preview on migrated MySQL 8.4 in a consistent rea
       const after = await state(writer);
       assert.deepEqual(after.receipts,before.receipts);
       assert.deepEqual(after.map,before.map);
+      assert.deepEqual(await execute(legacy),legacyExpected);
       assert.deepEqual(after.history.slice(0,before.history.length),before.history);
+
+      // A new unscoped synthetic record cannot appear within an open snapshot,
+      // nor alter any tenant-specific inventory after commit.
+      await reader.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+      assert.deepEqual(await execute(legacy),legacyExpected);
+      await point(null,moved,null,old,edge);
+      assert.deepEqual(await execute(legacy),legacyExpected);
+      await reader.commit();
+      assert.deepEqual(await execute(legacy),{...legacyExpected,total:3,null_scope:2,incomplete_capture_identity:2});
+      assert.deepEqual(await execute(pA.points),{total:6,older:3,older_with_capture_identity:2,older_without_capture_identity:1});
+      assert.deepEqual(await execute(pB.points),{total:1,older:1,older_with_capture_identity:1,older_without_capture_identity:0});
+      const final = await state(writer);
+      assert.deepEqual(final.receipts,before.receipts);
+      assert.deepEqual(final.map,before.map);
+      assert.deepEqual(final.history.slice(0,before.history.length),before.history);
       console.log("AXD_F281_MYSQL_PREVIEW_PASS");
     } finally {
       await reader?.end();

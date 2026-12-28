@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { buildGpsRetentionPreview } from "./gps-retention-preview.mjs";
+import * as preview from "./gps-retention-preview.mjs";
+const { buildGpsRetentionPreview, buildUnscopedGpsLegacyInventory } = preview;
 
 const cutoff = new Date("2026-01-02T00:00:00.001Z");
 const older = "2026-01-02 00:00:00.000";
@@ -115,4 +116,33 @@ test("all statements execute on a read-only database and report only aggregate c
     assert.equal(db.prepare("SELECT MAX(sequence_no) AS seq FROM team_location_sequence_receipts").get().seq, 9);
     assert.equal(db.prepare("SELECT last_location_at FROM teams WHERE id=1").get().last_location_at, recent);
   });
+});
+
+test("legacy inventory counts NULL and zero independently without assigning current team ownership", () => {
+  fixture(execute => {
+    const query = buildUnscopedGpsLegacyInventory(cutoff);
+    assert.deepEqual(execute(query), {
+      total: 2, null_scope: 1, zero_scope: 1, older: 2,
+      complete_capture_identity: 1, incomplete_capture_identity: 1,
+    });
+    assert.equal(execute(buildUnscopedGpsLegacyInventory(new Date("2026-01-02T00:00:00.000Z"))).older, 0);
+    assert.match(query.sql, /WHERE capture_scope_org_id IS NULL OR capture_scope_org_id = 0/);
+    assert.doesNotMatch(query.sql, /JOIN|latitude|longitude|GROUP BY/i);
+    assert.ok(!Object.keys(buildGpsRetentionPreview(10, cutoff)).includes("legacy"));
+  });
+});
+
+test("legacy inventory requires explicit valid cutoff and reports aggregates on an empty snapshot", () => {
+  for (const date of [undefined, null, "2026-01-02", new Date(NaN), new Date("1900-01-01"), new Date("2100-01-01")]) {
+    assert.throws(() => buildUnscopedGpsLegacyInventory(date));
+  }
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE team_locations (capture_scope_org_id INTEGER, capture_id TEXT, capture_payload_hash TEXT, captured_at TEXT, received_at TEXT); PRAGMA query_only = ON");
+    const { sql, params } = buildUnscopedGpsLegacyInventory(cutoff);
+    assert.deepEqual({ ...db.prepare(sql).get(...params) }, {
+      total: 0, null_scope: 0, zero_scope: 0, older: 0,
+      complete_capture_identity: 0, incomplete_capture_identity: 0,
+    });
+  } finally { db.close(); }
 });
