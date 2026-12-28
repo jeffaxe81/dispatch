@@ -79,6 +79,15 @@ describe("empacotamento Docker para produção", () => {
     expect(stage).toContain('CMD ["--help"]');
   });
 
+  it("fixa a imagem base de recuperação por digest no Dockerfile e no compose", () => {
+    // Checkov CKV_DOCKER_7: a mutable tag would let an operator build the
+    // recovery tool on an unreviewed base. Digest = mysql:8.4 OCI index.
+    const pinned = "mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea";
+    expect(dockerfile).toContain(`ARG RECOVERY_MYSQL_BASE=${pinned}\n`);
+    expect(compose.services?.recovery?.build?.args?.RECOVERY_MYSQL_BASE)
+      .toBe(`\${RECOVERY_MYSQL_BASE:-${pinned}}`);
+  });
+
   it("homologa a imagem de recuperação somente na integração e sem rede durante a execução", () => {
     const job = YAML.parse(qualityWorkflow).jobs["integration-recovery-image"];
     expect(job.if).toBe("github.ref == 'refs/heads/integration/master-30-frentes'");
