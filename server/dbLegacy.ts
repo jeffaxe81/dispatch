@@ -1201,7 +1201,7 @@ export async function reserveGpsClusterIngress(requested:number):Promise<GpsClus
 
 export async function recordTeamLocation(input: { teamId: number; userId: number; latitude: number; longitude: number; accuracyMeters?: number; speedMetersPerSecond?: number; headingDegrees?: number; capturedAt: Date; captureId?: string; sequence?: number; deviceId?: string; session: LocalSessionIdentity; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot }) {
   const db = await requireDb();
-  await db.transaction(async tx => {
+  async function authorize(tx:MutationTx) {
     // Recheck the authenticated actor under the same user -> session lock
     // order used by logout, profile replacement and incident writes.
     const actor = (await tx.select({
@@ -1239,8 +1239,28 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     // A capture can become stale while waiting for a database lock.
     assertRecentTeamLocation(input.capturedAt);
     assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
+    return {scope,team,ownership};
+  }
+
+  // Charge only after locked authorization, but commit independently of the
+  // GPS persistence transaction: conflicts, write quota and rollbacks must
+  // not undo admission. Never open a nested database transaction while
+  // holding the user lock (the quota row references that same user).
+  const admitted=await db.transaction(async tx=>{
+    const authorized=await authorize(tx);
     if(!await gpsRequestQuotaAllowed(tx,input.userId))
       throw new TRPCError({code:"TOO_MANY_REQUESTS",message:"Limite de requisições GPS atingido. Aguarde e tente novamente."});
+    return authorized.ownership;
+  });
+
+  await db.transaction(async tx=>{
+    // Reacquire the full authorization boundary: logout, tenant/role/team
+    // changes or redistribution between these transactions must deny writes.
+    const {scope,team,ownership}=await authorize(tx);
+    if(ownership.incidentId!==admitted.incidentId ||
+      ownership.assignmentId!==admitted.assignmentId ||
+      ownership.organizationId!==admitted.organizationId)
+      throw new TRPCError({code:"CONFLICT",message:"A ocorrência responsável foi alterada durante a captura GPS."});
     // Match the UUID payload and TIMESTAMP(3) for both history and the map.
     const capturedAt=new Date(input.capturedAt.getTime());
     if(input.captureId!==undefined && (typeof input.captureId!=="string" || !GPS_CAPTURE_ID_RE.test(input.captureId)))

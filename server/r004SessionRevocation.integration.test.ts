@@ -1108,6 +1108,11 @@ async function pwaCase() {
     expect(Number(beforeRollback.position.lastLatitude)).toBe(sequenced.latitude);
     expect(Number(beforeRollback.position.lastLongitude)).toBe(sequenced.longitude);
     expect(Number.isSafeInteger(team.id)&&team.id>0).toBe(true);
+    // Seed a fresh quota window to verify that even a failed audit INSERT
+    // does not roll back the already-authorized HTTP admission charge.
+    await db.insert(gpsActorRequestQuotas).values({
+      actorUserId:agent.id,windowStartedAt:new Date(),requestCount:10,
+    }).onDuplicateKeyUpdate({set:{windowStartedAt:new Date(),requestCount:10}});
     // Scope the temporary CHECK to this fixture and its exact ISO timestamp,
     // leaving prior audit rows and every other team unaffected.
     await connection!.query(
@@ -1117,6 +1122,9 @@ async function pwaCase() {
       expect((await writeSequence(a,next)).status).toBe(500);
       // Read from the independent fixture connection, not the failing pool.
       expect(await readGpsState()).toEqual(beforeRollback);
+      const [chargedAfterRollback]=await db.select().from(gpsActorRequestQuotas)
+        .where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+      expect(chargedAfterRollback.requestCount).toBe(11);
     } finally {
       await connection!.query("ALTER TABLE audit_logs DROP CHECK r004_gps_sequence_rollback");
     }
@@ -1233,6 +1241,22 @@ async function pwaCase() {
       .where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
     expect(renewed.requestCount).toBe(2);
     expect(await readGpsState()).toEqual(beforeRequestQuota);
+    // A schema-valid request with a conflicting sequence is still admitted.
+    // It must consume the final slot even though no GPS state is published.
+    await db.update(gpsActorRequestQuotas).set({
+      windowStartedAt:new Date(),requestCount:GPS_MAX_REQUESTS_PER_WINDOW-1,
+    }).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+    expect((await writeSequence(a,{...limited,captureId:randomUUID()})).status).toBe(409);
+    const [chargedConflict]=await db.select().from(gpsActorRequestQuotas)
+      .where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+    expect(chargedConflict.requestCount).toBe(GPS_MAX_REQUESTS_PER_WINDOW);
+    expect((await writeSequence(b,limited)).status).toBe(429);
+    expect(await readGpsState()).toEqual(beforeRequestQuota);
+    // Restore the laboratory fixture's budget for later tests.
+    await db.update(gpsActorRequestQuotas).set({
+      windowStartedAt:new Date(),requestCount:2,
+    }).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+    console.log("AXD_GPS_REQUEST_QUOTA_ROLLBACK_PASS");
     console.log("AXD_GPS_ACTOR_REQUEST_QUOTA_PASS");
 
     // Grant users.view to a distinct synthetic administrator; never grant it

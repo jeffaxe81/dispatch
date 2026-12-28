@@ -376,3 +376,7 @@ A correção GPS foi confirmada no candidato final `c8cad5debf877ed0a904d63e54cb
 ## 2026-12-28 UTC — reconciliação #266/#273/#297
 [Registro](runs/2026-12-28_053802_UTC_ISSUES266_273_297_GATE_RECONCILIATION.md)
 HEAD inicial 1b349107, Qualidade 52192616520 SUCCESS (5133/5133, 453 arquivos); R004 52162661525 SUCCESS 38/38 no candidato 7e5d985, sem diferenças posteriores em server/drizzle/shared/workflows. Quotas de gravação, requisição e cluster comprovadas no laboratório; retenção/autorização institucional, contrato legado, carga real e dispositivo físico pendentes. #273 adiada sem implementação; #297 mantém 20 frentes abertas para aceite integral. Nenhuma repetição de homologações, alteração de runtime ou liberação. NO_GO.
+
+## 2026-12-28 UTC — #266 quota independente em rollback
+[Registro](runs/2026-12-28_054506_UTC_ISSUE266_GPS_REQUEST_QUOTA_ROLLBACK.md)
+Baseline 518d7f83 (Qualidade 52233195102 SUCCESS 5133/5133); regressão comprovada de cobrança revertida em conflito/rollback. Separadas admissão autorizada e escrita com revalidação transacional. RED 3/6 (2 falhas de quota e 1 cenário exigido pelo desenho novo), GREEN 20/20 em 5 arquivos (8/8 regressões novas com SQL simulado); TypeScript PASS. R004 real e Qualidade do candidato PENDING. Nenhuma alteração de IA, retenção ou contrato. #266/#273/#297 OPEN; NO_GO.
