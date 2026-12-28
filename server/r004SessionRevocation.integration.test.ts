@@ -1007,34 +1007,6 @@ async function pwaCase() {
       eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,occurrence.id),eq(auditLogs.action,"status_transition"),
     ))).toHaveLength(3);
 
-    // F284 laboratory backend: the same locked write, real receipt, lost ACK replay.
-    const { transitionIncidentDurableLab } = await import("./dbLegacy");
-    const durable = await createIncidentForTenant(orgA.id,{
-      actorUserId:agent.id,session:dispatchSession,category:"Synthetic F284",priority:"media",origin:"central",
-      description:"Synthetic F284 fixture",address:"Synthetic address",latitude:0,longitude:0,
-    });
-    const durableDispatch=await assignTeamToIncident({incidentId:durable.id,teamId:team.id,actorUserId:agent.id,session:dispatchSession});
-    expect((await centralRequest(a,"incidents.respondToAssignment",{
-      ...authorized,mutation:true,input:{incidentId:durable.id,accepted:true,expectedStatusRevision:durableDispatch.statusRevision},
-    })).status).toBe(200);
-    const [durableAccepted]=await db.select().from(incidents).where(eq(incidents.id,durable.id));
-    const durableCommand={
-      commandId:randomUUID(),incidentId:durable.id,actorUserId:agent.id,session:dispatchSession,
-      expectedTenantId:orgA.id,expectedAssignedTeamId:team.id,expectedStatus:"aceita" as const,
-      expectedStatusRevision:durableAccepted.statusRevision,nextStatus:"em_atendimento" as const,note:"Synthetic F284 start",
-    };
-    const durableApplied=await transitionIncidentDurableLab(durableCommand);
-    expect(durableApplied).toMatchObject({kind:"applied",ack:{id:durable.id,status:"em_atendimento",statusRevision:durableAccepted.statusRevision+1,replayed:false}});
-    // Later state must not replace the original ACK.
-    expect((await centralRequest(b,"incidents.transition",{
-      ...authorized,mutation:true,input:{incidentId:durable.id,expectedStatus:"em_atendimento",nextStatus:"pausada",expectedStatusRevision:durableAccepted.statusRevision+1,note:"Synthetic later pause"},
-    })).status).toBe(200);
-    expect(await transitionIncidentDurableLab(durableCommand)).toMatchObject({kind:"replay",ack:{id:durable.id,status:"em_atendimento",statusRevision:durableAccepted.statusRevision+1,replayed:true}});
-    expect(await transitionIncidentDurableLab({...durableCommand,note:"Changed payload"})).toEqual({kind:"conflict"});
-    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,durable.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(2);
-    expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,durable.id),eq(auditLogs.action,"status_transition")))).toHaveLength(2);
-    console.log("AXD_F284_DURABLE_REPLAY_PASS");
-
     const gps = { teamId: team.id, latitude: -27.0, longitude: -48.0, accuracyMeters: 10, capturedAt: new Date() };
     expect((await centralRequest(b, "teams.recordLocation", {
       ...authorized, mutation: true, input: gps, crossSite: true,
@@ -1647,6 +1619,35 @@ async function pwaCase() {
       expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,owned.id),eq(auditLogs.action,action)))).toHaveLength(1);
     }
     console.log("AXD_INDIVIDUAL_OWNERSHIP_HANDOVER_PASS");
+
+    // Keep the extra active F284 incident after all authorized GPS scenarios.
+    // F284 laboratory backend: the same locked write, real receipt, lost ACK replay.
+    const { transitionIncidentDurableLab } = await import("./dbLegacy");
+    const durable = await createIncidentForTenant(orgA.id,{
+      actorUserId:agent.id,session:dispatchSession,category:"Synthetic F284",priority:"media",origin:"central",
+      description:"Synthetic F284 fixture",address:"Synthetic address",latitude:0,longitude:0,
+    });
+    const durableDispatch=await assignTeamToIncident({incidentId:durable.id,teamId:team.id,actorUserId:agent.id,session:dispatchSession});
+    expect((await centralRequest(a,"incidents.respondToAssignment",{
+      ...authorized,mutation:true,input:{incidentId:durable.id,accepted:true,expectedStatusRevision:durableDispatch.statusRevision},
+    })).status).toBe(200);
+    const [durableAccepted]=await db.select().from(incidents).where(eq(incidents.id,durable.id));
+    const durableCommand={
+      commandId:randomUUID(),incidentId:durable.id,actorUserId:agent.id,session:dispatchSession,
+      expectedTenantId:orgA.id,expectedAssignedTeamId:team.id,expectedStatus:"aceita" as const,
+      expectedStatusRevision:durableAccepted.statusRevision,nextStatus:"em_atendimento" as const,note:"Synthetic F284 start",
+    };
+    const durableApplied=await transitionIncidentDurableLab(durableCommand);
+    expect(durableApplied).toMatchObject({kind:"applied",ack:{id:durable.id,status:"em_atendimento",statusRevision:durableAccepted.statusRevision+1,replayed:false}});
+    // Later state must not replace the original ACK.
+    expect((await centralRequest(b,"incidents.transition",{
+      ...authorized,mutation:true,input:{incidentId:durable.id,expectedStatus:"em_atendimento",nextStatus:"pausada",expectedStatusRevision:durableAccepted.statusRevision+1,note:"Synthetic later pause"},
+    })).status).toBe(200);
+    expect(await transitionIncidentDurableLab(durableCommand)).toMatchObject({kind:"replay",ack:{id:durable.id,status:"em_atendimento",statusRevision:durableAccepted.statusRevision+1,replayed:true}});
+    expect(await transitionIncidentDurableLab({...durableCommand,note:"Changed payload"})).toEqual({kind:"conflict"});
+    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,durable.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(2);
+    expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,durable.id),eq(auditLogs.action,"status_transition")))).toHaveLength(2);
+    console.log("AXD_F284_DURABLE_REPLAY_PASS");
 
     await assignUserRole({ ...scope, roleId: replacement.id });
     // Simulated reconnect with the previously cached browser cookie.

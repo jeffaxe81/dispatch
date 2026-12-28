@@ -437,6 +437,10 @@ async function main(){
     const transferredCapture={...capture,captureId:randomUUID(),capturedAt:new Date(),latitude:-27.7};
     await db.update(teams).set({organizationId:otherOrganizationId}).where(eq(teams.id,teamId));
     try{
+      // Team transfer alone is not permission to capture in the new tenant.
+      // Move only the disposable incident scope after proving the denial.
+      assert.equal(await gps(transferredCapture,s,otherOrganizationId),403);
+      await db.update(incidentTenantScopes).set({organizationId:otherOrganizationId}).where(eq(incidentTenantScopes.incidentId,incidentId));
       assert.equal(await gps(transferredCapture,s,otherOrganizationId),200);
       assert.equal(await gps(transferredCapture,s2,otherOrganizationId),200);
       assert.equal(await gps(capture,s2,otherOrganizationId),409);
@@ -445,7 +449,12 @@ async function main(){
       assert.equal(afterTransfer.length,2);
       assert.equal(afterTransfer.find(row=>row.captureId===capture.captureId)?.captureScopeOrgId,organizationId);
       assert.equal(afterTransfer.find(row=>row.captureId===transferredCapture.captureId)?.captureScopeOrgId,otherOrganizationId);
-    }finally{await db.update(teams).set({organizationId}).where(eq(teams.id,teamId));}
+    }finally{
+      await db.transaction(async tx=>{
+        await tx.update(incidentTenantScopes).set({organizationId}).where(eq(incidentTenantScopes.incidentId,incidentId));
+        await tx.update(teams).set({organizationId}).where(eq(teams.id,teamId));
+      });
+    }
     assert.equal(await gps(capture,s2),200);
     assert.equal(await gps(transferredCapture,s2),409);
     console.log("PASS: GPS UUID cannot cross a tenant transfer; fresh destination capture and original-scope retry remain valid");
