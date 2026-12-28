@@ -146,6 +146,9 @@ jobs:
             grep -Fxq 'AXD_GPS_SEQUENCE_ROLLBACK_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_GPS_ACTOR_WRITE_QUOTA_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_GPS_ACTOR_REQUEST_QUOTA_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+            grep -Fxq 'AXD_GPS_REQUEST_QUOTA_ROLLBACK_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+            grep -Fxq 'AXD_GPS_BOUNDED_LOAD_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+            grep -Fxq 'AXD_GPS_ADMISSION_REVISION_FENCE_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_LOST_ACK_NO_REPLAY_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             # Bind the real browser/MySQL proof to the exact checked-out pair.
             test "$(git rev-parse HEAD)" = "$GITHUB_SHA"

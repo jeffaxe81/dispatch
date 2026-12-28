@@ -410,3 +410,7 @@ HEAD inicial 1b349107, Qualidade 52192616520 SUCCESS (5133/5133, 453 arquivos); 
 ## 2026-12-28 UTC — #266 quota independente em rollback
 [Registro](runs/2026-12-28_054506_UTC_ISSUE266_GPS_REQUEST_QUOTA_ROLLBACK.md)
 Baseline 518d7f83 (Qualidade 52233195102 SUCCESS 5133/5133); regressão comprovada de cobrança revertida em conflito/rollback. Separadas admissão autorizada e escrita com revalidação transacional. RED 3/6 (2 falhas de quota e 1 cenário exigido pelo desenho novo), GREEN 20/20 em 5 arquivos (8/8 regressões novas com SQL simulado); TypeScript PASS. R004 real e Qualidade do candidato PENDING. Nenhuma alteração de IA, retenção ou contrato. #266/#273/#297 OPEN; NO_GO.
+
+## 2026-12-28 UTC — #266 revisão ABA e #297 matriz
+[Registro](runs/2026-12-28_055756_UTC_ISSUES266_297_GPS_REVISION_FENCE.md)
+Baseline fee41f0: R004 52234066831 38/38 (marcador quota rollback real), sessão 52234066874 e Qualidade 52234066879 5141/5141 SUCCESS. Nova falha ABA entre admissão/escrita reproduzida (RED 1/1), revisão monotônica adicionada, GREEN 21/21 local com SQL simulado para quota/revisão; runtime TypeScript PASS. R004 acrescenta fence de revogação/ABA, legado e carga limitada 32 chamadas em dois processos; CI PENDING. #297: 12 parciais, 5 pendentes, 3 bloqueadas externamente, zero aceites integrais. D-005B sem ambiente autorizado; #273 adiada, NO_GO sem merge/deploy.

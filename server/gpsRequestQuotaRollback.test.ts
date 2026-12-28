@@ -8,7 +8,7 @@ import { GPS_MAX_REQUESTS_PER_WINDOW } from "./teamLocationSequence";
 // Exercise the actual service and authorization/sequence checks. Only the SQL
 // connection is simulated: each committed transaction publishes its snapshot;
 // an exception discards the snapshot. MySQL behavior is covered separately by R004.
-function fixture(options: { conflict?: boolean; auditFailure?: boolean; unauthorized?: boolean; revokeAfterAdmission?: boolean; redistributeAfterAdmission?: boolean; count?: number } = {}) {
+function fixture(options: { conflict?: boolean; auditFailure?: boolean; unauthorized?: boolean; revokeAfterAdmission?: boolean; redistributeAfterAdmission?: boolean; abaAfterAdmission?: boolean; count?: number } = {}) {
   const session = { userId: 1, jti: "a".repeat(64), expiresAt: new Date(Date.now() + 60_000) };
   const deviceId = "synthetic-device-01";
   const captureId = randomUUID();
@@ -30,7 +30,7 @@ function fixture(options: { conflict?: boolean; auditFailure?: boolean; unauthor
             for() {
               if (table === users) return [{ id: 1, active: true, openId: "synthetic", role: "user", operationalRole: "agente", teamId: 2 }];
               if (table === localAuthSessions) return [{ userId: 1, expiresAt: session.expiresAt, revokedAt: options.revokeAfterAdmission && committed > 0 ? new Date() : null }];
-              if (table === incidents) return options.unauthorized ? [] : [{ incidentId: 3, assignmentId: options.redistributeAfterAdmission && committed > 0 ? 6 : 4, organizationId: 5 }];
+              if (table === incidents) return options.unauthorized ? [] : [{ incidentId: 3, assignmentId: options.redistributeAfterAdmission && committed > 0 ? 6 : 4, organizationId: 5, statusRevision: options.abaAfterAdmission && committed > 0 ? 3 : 1 }];
               if (table === teams) return [{ id: 2, active: true, organizationId: 5, organizationalUnitId: null }];
               if (table === organizations) return [{ active: true }];
               if (table === gpsActorRequestQuotas) return [{ requestCount: draft.count, expired: 0 }];
@@ -100,6 +100,12 @@ describe("#266 — quota GPS independente da gravação", () => {
 
   it("não associa uma captura à atribuição substituída após a admissão", async () => {
     const f = fixture({ redistributeAfterAdmission: true });
+    await expect(recordTeamLocation(f.input)).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(f.state()).toEqual({ count: 1, history: 0, receipts: 0, map: 0, audit: 0 });
+  });
+
+  it("rejeita uma captura admitida antes de redistribuição ABA com os mesmos IDs", async () => {
+    const f = fixture({ abaAfterAdmission: true });
     await expect(recordTeamLocation(f.input)).rejects.toMatchObject({ code: "CONFLICT" });
     expect(f.state()).toEqual({ count: 1, history: 0, receipts: 0, map: 0, audit: 0 });
   });

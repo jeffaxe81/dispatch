@@ -1259,6 +1259,37 @@ async function pwaCase() {
     console.log("AXD_GPS_REQUEST_QUOTA_ROLLBACK_PASS");
     console.log("AXD_GPS_ACTOR_REQUEST_QUOTA_PASS");
 
+    // New bounded load scenario: 32 concurrent authenticated requests across
+    // two real Central processes, half exact replay and half sequence conflicts.
+    // Measure the candidate only; no institutional performance SLA implied.
+    const loadBefore=await readGpsState();
+    await db.update(gpsActorRequestQuotas).set({
+      windowStartedAt:new Date(),requestCount:2,
+    }).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+    const startLoad=performance.now();
+    const samples=await Promise.all(Array.from({length:32},async(_,i)=>{
+      const started=performance.now();
+      const replay=i%4<2; // both nodes receive both request types
+      const result=await writeSequence(i%2===0?a:b!,replay?limited:{...limited,captureId:randomUUID()});
+      return {status:result.status,expected:replay?200:409,elapsed:performance.now()-started};
+    }));
+    const totalMs=performance.now()-startLoad;
+    expect(samples.map(sample=>sample.status)).toEqual(samples.map(sample=>sample.expected));
+    const [loadQuota]=await db.select().from(gpsActorRequestQuotas)
+      .where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+    expect(loadQuota.requestCount).toBe(34);
+    expect(await readGpsState()).toEqual(loadBefore);
+    const latencies=samples.map(sample=>sample.elapsed).sort((a,b)=>a-b);
+    const percentile=(q:number)=>Math.round(latencies[Math.ceil(q*latencies.length)-1]);
+    console.log("AXD_GPS_BOUNDED_LOAD_METRICS",JSON.stringify({
+      requests:32,nodes:2,ack:16,conflict:16,totalMs:Math.round(totalMs),
+      p50Ms:percentile(.5),p95Ms:percentile(.95),maxMs:percentile(1),
+    }));
+    console.log("AXD_GPS_BOUNDED_LOAD_PASS");
+    await db.update(gpsActorRequestQuotas).set({
+      windowStartedAt:new Date(),requestCount:2,
+    }).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+
     // Grant users.view to a distinct synthetic administrator; never grant it
     // to the PWA agent. Test both listing endpoints with real MySQL data.
     const adminName = "r004-admin-" + suffix;
@@ -3612,6 +3643,97 @@ describe("R004 distributed pre-auth GPS admission",()=>{
     }finally{
       await Promise.allSettled(probes.map(probe=>stopProbe(probe.child)));
       await db.delete(gpsClusterIngressQuota).where(eq(gpsClusterIngressQuota.id,1));
+    }
+  },30_000);
+});
+
+
+describe("R004 GPS admission/write revision fence",()=>{
+  it("blocks committed revocation and ABA redistribution between real MySQL transactions",async()=>{
+    const suffix=randomUUID().replaceAll("-","").slice(0,12);
+    const [org]=await db.insert(organizations).values({code:"gps-fence-"+suffix,name:"Synthetic GPS fence"}).$returningId();
+    const [team]=await db.insert(teams).values({code:"gps-team-"+suffix,name:"Synthetic fence team",agency:"Test only",organizationId:org.id}).$returningId();
+    const [agent,other]=await db.insert(users).values([
+      {openId:"gps-fence-a-"+suffix,operationalRole:"agente",teamId:team.id,passwordHash:syntheticHash},
+      {openId:"gps-fence-b-"+suffix,operationalRole:"agente",teamId:team.id,passwordHash:syntheticHash},
+    ]).$returningId();
+    const [role]=await db.insert(accessRoles).values({code:"gps-fence-role-"+suffix,name:"Synthetic GPS role",defaultScope:"equipe"}).$returningId();
+    const [known]=await db.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,"occurrences.transition")).limit(1);
+    const permission=known??(await db.insert(accessPermissions).values({code:"occurrences.transition",resource:"occurrences",action:"transition"}).$returningId())[0];
+    await db.insert(rolePermissions).values({roleId:role.id,permissionId:permission.id});
+    await assignUserRole({userId:agent.id,roleId:role.id,organizationId:org.id,teamId:team.id,actorUserId:agent.id});
+    const [incident]=await db.insert(incidents).values({
+      code:"gps-fence-"+suffix,category:"Synthetic",description:"GPS boundary",address:"Synthetic address",
+      latitude:"0.0000000",longitude:"0.0000000",createdByUserId:agent.id,assignedTeamId:team.id,
+      responsibleAgentId:agent.id,status:"aceita",statusRevision:1,
+    }).$returningId();
+    await db.insert(incidentTenantScopes).values({incidentId:incident.id,organizationId:org.id});
+    await db.insert(incidentAssignments).values({incidentId:incident.id,teamId:team.id,dispatchedByUserId:agent.id,status:"aceita",acceptedAt:new Date()});
+    const revoked=identity(agent.id),active=identity(agent.id);
+    await registerLocalAuthSession(revoked,syntheticHash);
+    await registerLocalAuthSession(active,syntheticHash);
+    const client=await createConnection(settings());
+    await client.query("SET SESSION time_zone = '+00:00'");
+    const boundaryDb=drizzle({client});
+    // No SQL mocks: pause after first successful real commit and execute the
+    // competing mutation through the independent fixture connection.
+    async function atBoundary(session:typeof active,mutate:()=>Promise<void>,code:string){
+      let committed=0;
+      const wrapped=new Proxy(boundaryDb,{
+        get(target,property){
+          if(property==="transaction")return async (...args:Parameters<typeof boundaryDb.transaction>)=>{
+            const result=await target.transaction(...args);
+            if(++committed===1)await mutate();
+            return result;
+          };
+          const value=Reflect.get(target,property,target);
+          return typeof value==="function"?value.bind(target):value;
+        },
+      });
+      setDbForTesting(wrapped);
+      try{
+        await expect(recordTeamLocation({
+          teamId:team.id,userId:agent.id,session,expectedTenantId:org.id,
+          expectedActor:{role:"user",operationalRole:"agente",teamId:team.id},
+          latitude:0,longitude:0,accuracyMeters:10,capturedAt:new Date(),
+          captureId:randomUUID(),sequence:1,deviceId:"synthetic-fence-device",
+        })).rejects.toMatchObject({code});
+        expect(committed).toBe(1);
+      }finally{setDbForTesting(db);}
+    }
+    try{
+      await atBoundary(revoked,async()=>{
+        await db.update(localAuthSessions).set({revokedAt:new Date()}).where(eq(localAuthSessions.sessionHash,hashLocalSessionId(revoked.jti)));
+      },"UNAUTHORIZED");
+      await atBoundary(active,async()=>{
+        // Two separate committed fixture updates model actual ownership
+        // redistribution (which increments statusRevision) A -> B -> A.
+        await db.update(incidents).set({responsibleAgentId:other.id,statusRevision:sql`${incidents.statusRevision}+1`}).where(eq(incidents.id,incident.id));
+        await db.update(incidents).set({responsibleAgentId:agent.id,statusRevision:sql`${incidents.statusRevision}+1`}).where(eq(incidents.id,incident.id));
+      },"CONFLICT");
+      const [quota]=await db.select().from(gpsActorRequestQuotas).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+      expect(quota.requestCount).toBe(2);
+      const [current]=await db.select().from(incidents).where(eq(incidents.id,incident.id));
+      expect(current).toMatchObject({responsibleAgentId:agent.id,statusRevision:3});
+      expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(0);
+      expect(await db.select().from(teamLocationSequenceReceipts).where(eq(teamLocationSequenceReceipts.teamId,team.id))).toHaveLength(0);
+      expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received")))).toHaveLength(0);
+      const [position]=await db.select().from(teams).where(eq(teams.id,team.id));
+      expect(position.lastLocationAt).toBeNull();
+      // Fresh admission after the ownership cycle succeeds in both supported
+      // modes: legacy without sequence first, then sequenced client.
+      const common={teamId:team.id,userId:agent.id,session:active,expectedTenantId:org.id,
+        expectedActor:{role:"user" as const,operationalRole:"agente" as const,teamId:team.id},
+        latitude:0,longitude:0,accuracyMeters:10,capturedAt:new Date()};
+      await recordTeamLocation(common);
+      await recordTeamLocation({...common,captureId:randomUUID(),sequence:1,deviceId:"synthetic-fence-device"});
+      expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(2);
+      const [after]=await db.select().from(gpsActorRequestQuotas).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+      expect(after.requestCount).toBe(4);
+      console.log("AXD_GPS_ADMISSION_REVISION_FENCE_PASS");
+    }finally{
+      setDbForTesting(db);
+      await client.end();
     }
   },30_000);
 });

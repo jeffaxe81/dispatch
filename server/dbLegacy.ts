@@ -1109,13 +1109,14 @@ export function teamLocationAdvancePredicate(teamId: number, capturedAt: Date) {
   );
 }
 
-type GpsIncidentAuthorization = { incidentId: number; assignmentId: number; organizationId: number };
+type GpsIncidentAuthorization = { incidentId: number; assignmentId: number; organizationId: number; statusRevision: number };
 
 function activeGpsIncidentRows(tx: any, teamId: number, actorUserId: number, expectedTenantId?: number) {
   return tx.select({
     incidentId: incidents.id,
     assignmentId: incidentAssignments.id,
     organizationId: incidentTenantScopes.organizationId,
+    statusRevision: incidents.statusRevision,
   }).from(incidents)
     .innerJoin(incidentAssignments, and(
       eq(incidentAssignments.incidentId, incidents.id),
@@ -1234,7 +1235,7 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     // including retries of a known capture after a role or unit changed.
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     const ownership = decideGpsIncidentAuthorization(await activeGpsIncidentRows(tx,input.teamId,input.userId,input.expectedTenantId));
-    if (ownership.incidentId !== preTeamOwnership.incidentId || ownership.assignmentId !== preTeamOwnership.assignmentId)
+    if (ownership.incidentId !== preTeamOwnership.incidentId || ownership.assignmentId !== preTeamOwnership.assignmentId || ownership.organizationId !== preTeamOwnership.organizationId || ownership.statusRevision !== preTeamOwnership.statusRevision)
       throw new TRPCError({code:"CONFLICT",message:"A ocorrência responsável foi alterada durante a captura GPS."});
     // A capture can become stale while waiting for a database lock.
     assertRecentTeamLocation(input.capturedAt);
@@ -1256,10 +1257,13 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
   await db.transaction(async tx=>{
     // Reacquire the full authorization boundary: logout, tenant/role/team
     // changes or redistribution between these transactions must deny writes.
+    // The monotonic incident revision detects ABA even if the same agent,
+    // incident and team assignment are restored before the write.
     const {scope,team,ownership}=await authorize(tx);
     if(ownership.incidentId!==admitted.incidentId ||
       ownership.assignmentId!==admitted.assignmentId ||
-      ownership.organizationId!==admitted.organizationId)
+      ownership.organizationId!==admitted.organizationId ||
+      ownership.statusRevision!==admitted.statusRevision)
       throw new TRPCError({code:"CONFLICT",message:"A ocorrência responsável foi alterada durante a captura GPS."});
     // Match the UUID payload and TIMESTAMP(3) for both history and the map.
     const capturedAt=new Date(input.capturedAt.getTime());
