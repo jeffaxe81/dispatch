@@ -167,6 +167,8 @@ jobs:
             grep -Fxq 'AXD_LOST_ACK_NO_REPLAY_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_SESSION_REVOCATION_LOOKUP_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             grep -Fxq 'AXD_SESSION_REVOCATION_PURGE_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+            grep -Fxq 'AXD_F284_RECEIPT_SCHEMA_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
+            grep -Fxq 'AXD_F284_DURABLE_REPLAY_PASS' "$RUNNER_TEMP/r004-vitest-markers.log"
             # Bind the real browser/MySQL proof to the exact checked-out pair.
             test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
             test "$(git -C .r004-mobile rev-parse HEAD)" = "$EXPECTED_MOBILE_SHA"

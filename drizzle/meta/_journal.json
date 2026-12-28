@@ -281,6 +281,13 @@
       "when": 1794031200000,
       "tag": "0039_incident_explicit_ownership",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "5",
+      "when": 1794034800000,
+      "tag": "0040_incident_transition_command_receipts",
+      "breakpoints": true
     }
   ]
 }

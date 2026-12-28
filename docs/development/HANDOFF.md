@@ -405,3 +405,7 @@ Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna
 
 ## 2026-12-28 UTC — Lote 1 #297 D4: quatro laboratórios MySQL
 [Relatório](runs/2026-12-28_225011_UTC_LOTE1_297_BROWSER_MYSQL_EPHEMERAL.md) · correção `07d209f13c9fa3a99fe5cd35db0e6920ad4c85d3`: GL-02–GL-05 credenciais efêmeras, loopback e cleanup; regressão estrutural Node 4/4, YAML/bash e preservação dos gates 4/4. Seis CIs disparadas, IN_PROGRESS. F284 D8–D11 aguardam aceite; #266 D1–D7 pendentes, não repetir testes aprovados; #273 roadmap sem IA. GLOBAL NO_GO.
+
+
+## 2026-12-28 UTC — Lote 1 F284 D8–D11 aprovadas (laboratório)
+[Registro](runs/2026-12-28_LOTE1_F284_LAB_ACCEPTANCE_AND_RECEIPT.md) · F281 inventário agregado NULL/0, CI 52403289787 SUCCESS; #297 quatro CIs dos workflows SUCCESS, scanners FAIL. F284 candidato 0040 + descritor/rollback/replay e backend estritamente de laboratório, 13/13 sintéticos locais; R004 e qualidade PENDING. Sem endpoint, fila cliente ou expurgo; #266/#297 abertas, #273 adiada, GLOBAL NO_GO.

@@ -1007,6 +1007,34 @@ async function pwaCase() {
       eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,occurrence.id),eq(auditLogs.action,"status_transition"),
     ))).toHaveLength(3);
 
+    // F284 laboratory backend: the same locked write, real receipt, lost ACK replay.
+    const { transitionIncidentDurableLab } = await import("./dbLegacy");
+    const durable = await createIncidentForTenant(orgA.id,{
+      actorUserId:agent.id,session:dispatchSession,category:"Synthetic F284",priority:"media",origin:"central",
+      description:"Synthetic F284 fixture",address:"Synthetic address",latitude:0,longitude:0,
+    });
+    const durableDispatch=await assignTeamToIncident({incidentId:durable.id,teamId:team.id,actorUserId:agent.id,session:dispatchSession});
+    expect((await centralRequest(a,"incidents.respondToAssignment",{
+      ...authorized,mutation:true,input:{incidentId:durable.id,accepted:true,expectedStatusRevision:durableDispatch.statusRevision},
+    })).status).toBe(200);
+    const [durableAccepted]=await db.select().from(incidents).where(eq(incidents.id,durable.id));
+    const durableCommand={
+      commandId:randomUUID(),incidentId:durable.id,actorUserId:agent.id,session:dispatchSession,
+      expectedTenantId:orgA.id,expectedAssignedTeamId:team.id,expectedStatus:"aceita" as const,
+      expectedStatusRevision:durableAccepted.statusRevision,nextStatus:"em_atendimento" as const,note:"Synthetic F284 start",
+    };
+    const durableApplied=await transitionIncidentDurableLab(durableCommand);
+    expect(durableApplied).toMatchObject({kind:"applied",ack:{id:durable.id,status:"em_atendimento",statusRevision:durableAccepted.statusRevision+1,replayed:false}});
+    // Later state must not replace the original ACK.
+    expect((await centralRequest(b,"incidents.transition",{
+      ...authorized,mutation:true,input:{incidentId:durable.id,expectedStatus:"em_atendimento",nextStatus:"pausada",expectedStatusRevision:durableAccepted.statusRevision+1,note:"Synthetic later pause"},
+    })).status).toBe(200);
+    expect(await transitionIncidentDurableLab(durableCommand)).toMatchObject({kind:"replay",ack:{id:durable.id,status:"em_atendimento",statusRevision:durableAccepted.statusRevision+1,replayed:true}});
+    expect(await transitionIncidentDurableLab({...durableCommand,note:"Changed payload"})).toEqual({kind:"conflict"});
+    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,durable.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(2);
+    expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,durable.id),eq(auditLogs.action,"status_transition")))).toHaveLength(2);
+    console.log("AXD_F284_DURABLE_REPLAY_PASS");
+
     const gps = { teamId: team.id, latitude: -27.0, longitude: -48.0, accuracyMeters: 10, capturedAt: new Date() };
     expect((await centralRequest(b, "teams.recordLocation", {
       ...authorized, mutation: true, input: gps, crossSite: true,
@@ -1646,6 +1674,7 @@ async function pwaCase() {
       expectedStatus:"em_atendimento",expectedStatusRevision:resumed.statusRevision,nextStatus:"pausada",
       note:"Synthetic delayed write after revocation",
     })).rejects.toThrow(/expirada ou revogada/);
+    await expect(transitionIncidentDurableLab(durableCommand)).rejects.toThrow(/expirada ou revogada/);
     const [afterReplay]=await db.select().from(incidents).where(eq(incidents.id,occurrence.id));
     expect(afterReplay).toMatchObject({status:"em_atendimento",statusRevision:resumed.statusRevision});
     expect(await db.select().from(incidentEvents).where(and(
@@ -3964,4 +3993,43 @@ describe("R004 #240 session registry lookup cost and purge policy", () => {
     expect(await auditCount(f.target.id)).toBe(auditBefore);
     console.log("AXD_SESSION_REVOCATION_PURGE_PASS");
   }, 20_000);
+});
+
+describe("F284 candidate migration, real MySQL storage constraints only", () => {
+  it("forces global command uniqueness, atomic rollback and cascade without a runtime writer", async () => {
+    const { incidentTransitionCommandReceipts: receipts } = await import("../drizzle/schema");
+    const f = await fixture();
+    const suffix = randomUUID().slice(0, 12);
+    const [org] = await db.insert(organizations).values({ code: "F284-" + suffix, name: "Synthetic" }).$returningId();
+    const [team] = await db.insert(teams).values({ code: "F284-" + suffix, name: "Synthetic", agency: "Synthetic", organizationId: org.id }).$returningId();
+    const create = async (code: string) => {
+      const [i] = await db.insert(incidents).values({
+        code, status: "aceita", statusRevision: 1, category: "Synthetic", description: "Synthetic",
+        address: "Synthetic", latitude: "0", longitude: "0", assignedTeamId: team.id, createdByUserId: f.target.id,
+      }).$returningId();
+      return i.id;
+    };
+    const first = await create("F284-A-" + suffix), second = await create("F284-B-" + suffix);
+    const commandId = randomUUID();
+    const stored = {
+      commandId, actorUserId: f.target.id, organizationId: org.id, teamId: team.id,
+      sessionHash: hashLocalSessionId(f.oldSession.jti), incidentId: first, payloadHash: "a".repeat(64),
+      resultStatus: "em_atendimento" as const, resultStatusRevision: 2, resultResponsibleAgentId: f.target.id,
+    };
+    await db.insert(receipts).values(stored);
+    await expect(db.transaction(async tx => {
+      // Test the rollback on global collision AFTER a losing write.
+      await tx.update(incidents).set({ status: "em_atendimento", statusRevision: 2 }).where(eq(incidents.id, second));
+      await tx.insert(receipts).values({ ...stored, actorUserId: f.other.id, incidentId: second });
+    })).rejects.toThrow();
+    expect((await db.select().from(incidents).where(eq(incidents.id, second)))[0]).toMatchObject({ status: "aceita", statusRevision: 1 });
+    const rows = await db.select().from(receipts).where(eq(receipts.commandId, commandId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject(stored);
+    expect(rows[0].appliedAt).toBeInstanceOf(Date);
+    // Model incident deletion only in this synthetic schema; no cleanup or TTL job.
+    await db.delete(incidents).where(eq(incidents.id, first));
+    expect(await db.select().from(receipts).where(eq(receipts.commandId, commandId))).toHaveLength(0);
+    console.log("AXD_F284_RECEIPT_SCHEMA_PASS");
+  }, 30_000);
 });

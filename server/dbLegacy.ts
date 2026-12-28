@@ -17,6 +17,7 @@ import {
   incidentAssignments,
   incidentEvidence,
   incidentEvents,
+  incidentTransitionCommandReceipts,
   incidents,
   type InsertUser,
   type User,
@@ -54,6 +55,7 @@ import { assertOperationalSessionAtWriteBoundary, hashLocalSessionId, type Local
 import { requirePriorityChangeJustification } from "./priorityChangeJustification";
 import { assertOwnershipRole, decideIncidentOwnership, incidentOwnershipInput, ownershipPermission, type IncidentOwnershipInput } from "./incidentOwnershipInput";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision, shouldRecordIncidentStart } from "./incidentTransitionConcurrency";
+import { prepareIncidentTransitionCommand, runDurableIncidentTransition } from "./incidentTransitionCommand";
 import { assertShiftHandoffRequest, assertShiftHandoffConfirmation, HANDOFF_WINDOW_MS } from "./shiftHandoff";
 import { withIncidentStageEntry } from "./incidentStageMetrics";
 import { assertRequiredIncidentClosureForms } from "./forms/incidentClosureFormGate";
@@ -806,9 +808,9 @@ export async function listOperationLogs(input: { page: number; pageSize: number;
   return { rows, total: Number(totalRows[0]?.total ?? 0) };
 }
 
-export async function transitionIncident(input: { incidentId: number; actorUserId: number; nextStatus: IncidentStatus; note: string; expectedStatus?: IncidentStatus; expectedStatusRevision?: number; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot; expectedAssignedTeamId?: number | null; session: LocalSessionIdentity }) {
-  const db = await requireDb();
-  return db.transaction(async tx => {
+type IncidentTransitionInput = { incidentId: number; actorUserId: number; nextStatus: IncidentStatus; note: string; expectedStatus?: IncidentStatus; expectedStatusRevision?: number; expectedTenantId?: number; expectedActor?: IncidentWriteActorSnapshot; expectedAssignedTeamId?: number | null; session: LocalSessionIdentity };
+
+async function lockIncidentTransition(tx: MutationTx, input: IncidentTransitionInput) {
     // Guard the actual write boundary, not just the earlier tRPC read.
     // User and session rows are locked in a consistent order until commit.
     const actor=(await tx.select({id:users.id,active:users.active,openId:users.openId,role:users.role,
@@ -836,6 +838,13 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
       await assertIncidentWriteTeam(tx,before.assignedTeamId,input.expectedTenantId,liveActor.operationalRole==="agente"):undefined;
     // Authorization is authoritative before stale-state diagnostics.
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
+    return { liveActor, scope, before, team };
+}
+
+async function applyIncidentTransition(
+  tx: MutationTx, input: IncidentTransitionInput,
+  { liveActor, scope, before, team }: Awaited<ReturnType<typeof lockIncidentTransition>>,
+) {
     if(input.expectedAssignedTeamId!==undefined && before.assignedTeamId!==input.expectedAssignedTeamId)
       throw new TRPCError({code:"CONFLICT",message:"Equipe da ocorrência alterada. Atualize os dados."});
     assertCurrentIncidentTransition(before.status, input.nextStatus, input.expectedStatus);
@@ -882,6 +891,90 @@ export async function transitionIncident(input: { incidentId: number; actorUserI
       afterData: snapshotIncident(after),
     });
     return after;
+}
+
+export async function transitionIncident(input: IncidentTransitionInput) {
+  const db = await requireDb();
+  return db.transaction(async tx => applyIncidentTransition(tx, input, await lockIncidentTransition(tx, input)));
+}
+
+/** F284 laboratory only. Not registered as an API or enabled by deployment configuration. */
+export async function transitionIncidentDurableLab(input: IncidentTransitionInput & {
+  commandId: string; expectedTenantId: number; expectedAssignedTeamId: number; expectedStatusRevision: number;
+}) {
+  if (process.env.NODE_ENV !== "test" || process.env.AXE_RUNTIME_ENV !== "homologation"
+      || process.env.AXE_R004_MYSQL_TESTS !== "true") {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Comando durável disponível apenas no laboratório isolado." });
+  }
+  const labUrl = process.env.AXE_R004_MYSQL_TEST_DATABASE_URL;
+  let isolated = false;
+  try {
+    const url = new URL(labUrl ?? "");
+    isolated = url.protocol === "mysql:" && url.hostname === "127.0.0.1"
+      && url.pathname === "/dispatch_r004_homologation" && url.username === "r004_test"
+      && Boolean(url.password) && !url.search && !url.hash
+      && process.env.DATABASE_URL === labUrl;
+  } catch { /* fail closed */ }
+  if (!isolated) throw new TRPCError({ code: "FORBIDDEN", message: "Banco de laboratório não confirmado." });
+  const db = await requireDb();
+  // Validate descriptor syntax before any transaction; scope below is still
+  // derived from the locked rows, never accepted from the caller as proof.
+  prepareIncidentTransitionCommand(input, {
+    actorUserId: input.actorUserId, organizationId: input.expectedTenantId,
+    teamId: input.expectedAssignedTeamId, sessionHash: hashLocalSessionId(input.session.jti),
+  });
+  return runDurableIncidentTransition({
+    async transaction(work) {
+      return db.transaction(async tx => {
+        let locked: Awaited<ReturnType<typeof lockIncidentTransition>> | undefined;
+        return work({
+          async authorizeAndLock() {
+            locked = await lockIncidentTransition(tx, input);
+            if (locked.liveActor.operationalRole !== "agente" || !locked.team
+                || locked.before.assignedTeamId !== input.expectedAssignedTeamId
+                || locked.liveActor.teamId !== input.expectedAssignedTeamId
+                || !["em_atendimento", "pausada", "concluida"].includes(input.nextStatus)) {
+              throw new TRPCError({ code: "FORBIDDEN", message: "Comando fora do escopo operacional autorizado." });
+            }
+            return prepareIncidentTransitionCommand(input, {
+              actorUserId: locked.liveActor.id,
+              organizationId: input.expectedTenantId,
+              teamId: locked.before.assignedTeamId,
+              sessionHash: hashLocalSessionId(input.session.jti),
+            });
+          },
+          async findReceipt(commandId) {
+            const [row] = await tx.select().from(incidentTransitionCommandReceipts)
+              .where(eq(incidentTransitionCommandReceipts.commandId, commandId)).limit(1);
+            return row ?? null;
+          },
+          async apply() {
+            if (!locked) throw new Error("Autorização não confirmada.");
+            const after = await applyIncidentTransition(tx, { ...input, note: input.note.trim() }, locked);
+            if (after.assignedTeamId === null) throw new Error("Equipe não confirmada.");
+            return { id: after.id, status: after.status, statusRevision: after.statusRevision,
+              assignedTeamId: after.assignedTeamId, responsibleAgentId: after.responsibleAgentId, replayed: false };
+          },
+          async insertReceipt(receipt) {
+            await tx.insert(incidentTransitionCommandReceipts).values({
+              ...receipt, resultStatus: receipt.resultStatus as IncidentStatus,
+            });
+          },
+        });
+      });
+    },
+    isCommandCollision(error) {
+      // Drizzle wraps driver errors as cause. Do not swallow other duplicate
+      // keys, SQL errors or lock timeouts, and never log the driver message.
+      for (let current = error, depth = 0; current && depth < 3; depth++) {
+        if (typeof current !== "object") return false;
+        const e = current as { code?: string; message?: string; cause?: unknown };
+        if (e.code === "ER_DUP_ENTRY" && typeof e.message === "string"
+            && /for key ['`][^'`]*incident_transition_receipt_command_uq['`]/.test(e.message)) return true;
+        current = e.cause;
+      }
+      return false;
+    },
   });
 }
 
