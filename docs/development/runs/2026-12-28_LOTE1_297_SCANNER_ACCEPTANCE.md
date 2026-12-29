@@ -21,6 +21,17 @@ Reexecução local do Semgrep 1.190.0 com `semgrep-rules` fixado em `bcee624f` e
 | Semgrep | 2 | `html-in-template-string` (`scripts/neo-workspace-visual-homologation.mjs`, `server/neoBrowserDiagnostics.ts`) | FP: HTML de diagnóstico com conteúdo escapado/estático | Aceito como FP justificado |
 | Semgrep | 1 | `react-insecure-request` (`scripts/gis-visual-homologation.mjs`) | FP: script de homologação visual local (`http://127.0.0.1`), não empacotado | Aceito como FP justificado |
 
+## Aceite do dono — 2026-12-28 21:31 BRT
+
+Decisão explícita do dono: "se depender de mim, tudo está aprovado". Registrada como aceite de:
+
+- **D4 — Gitleaks (12 `generic-api-key`)**: aceito. Os 12 são segredos sintéticos/fixtures de homologação já inventariados (commit 63645289). A verificação de rotação dos valores correspondentes continua como ação operacional do dono fora do repositório; o histórico Git não é reescrito.
+- **D3 — Checkov `CKV_GHA_7` (2)**: aceito, com as salvaguardas de publicação manual mantidas.
+- **Checkov `CKV_DOCKER_7` (1)**: residual aceito. O `ARG RECOVERY_MYSQL_BASE` por digest OCI fica mantido por decisão aprovada. Revisar se o Checkov passar a resolver ARG.
+- **Semgrep (11 de segurança)**: aceito como falsos positivos justificados (tabela acima).
+
+O aceite é decisão de política: nenhum alerta é suprimido, nenhum `nosemgrep` é adicionado e o workflow de scanners continua com o resultado bruto. O que resta no #297 são os aceites institucional, físico (Android) e operacional independentes, que exigem ambiente externo.
+
 ## Limites
 
 Nenhum achado foi explorado, demonstrado ou corrigido neste lote que já tivesse decisão aprovada. A issue #297 **não é encerrada**: depende do aceite institucional independente e da verificação de rotação de segredos (D4). O job FAILURE permanece o sinal esperado enquanto os achados de política não forem resolvidos ou o aceite formal for registrado.

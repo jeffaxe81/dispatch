@@ -401,3 +401,6 @@ Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna
 
 ## 2026-12-28 UTC — Lote 1 F284 endpoint + fila cliente (laboratório) e triagem #297/#266
 `ba1b1c88` · [F284](runs/2026-12-28_LOTE1_F284_ENDPOINT_AND_CLIENT_QUEUE.md): `incidents.transitionDurable` (gate lab), fila protegida cliente, R004 43/43 com colisão HTTP concorrente, Qualidade SUCCESS. [Scanners](runs/2026-12-28_LOTE1_297_SCANNER_ACCEPTANCE.md): Gitleaks 12, Checkov 3, Semgrep 1.566 (11 segurança) — classificação e aceite proposto. [#266](runs/2026-12-28_LOTE1_266_GPS_GAP_VALIDATION.md): lacunas cobertas em laboratório. #273 não implementada. Issues abertas; GLOBAL NO_GO.
+
+## 2026-12-28 UTC — Aceite do dono #297 scanners
+D4 Gitleaks (12, rotação verificada externamente), D3 CKV_GHA_7 (2) e residual CKV_DOCKER_7 (ARG por digest) aceitos pelo dono em 21:31 BRT; Semgrep 11 segurança como FP justificados. Sem supressão. Ver [aceite](runs/2026-12-28_LOTE1_297_SCANNER_ACCEPTANCE.md). Restam aceites institucional/físico/operacional. GLOBAL NO_GO.
