@@ -1,0 +1,64 @@
+name: Lote 1 migration preflight (isolated)
+on:
+  push:
+    branches: [release/lote1-migration-preflight]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  migration:
+    if: github.ref == 'refs/heads/release/lote1-migration-preflight'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [upgrade, clean]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 73a63aaa807c46d6805522ad0672c2fa7ac8a7f0
+          path: baseline
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+      - name: Check append-only migration contract
+        run: |
+          node --test scripts/release/lote1-migration-preflight.test.mjs
+          node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync("baseline/drizzle/meta/_journal.json"));for(const e of j.entries){const p="drizzle/"+e.tag+".sql";if(!fs.readFileSync(p).equals(fs.readFileSync("baseline/"+p)))throw Error("baseline migration modified: "+p)}'
+      - name: Install candidate and baseline dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          (cd baseline && pnpm install --frozen-lockfile)
+      - name: Exercise disposable MySQL 8.4 only
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          pass="$(openssl rand -hex 24)"
+          rootpass="$(openssl rand -hex 24)"
+          echo "::add-mask::$pass"
+          echo "::add-mask::$rootpass"
+          name="axe-lote1-$GITHUB_RUN_ID-$MODE"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" -p 127.0.0.1::3306 -e MYSQL_ROOT_PASSWORD="$rootpass" -e MYSQL_DATABASE=lote1_preflight -e MYSQL_USER=lab_preflight -e MYSQL_PASSWORD="$pass" mysql:8.4 >/dev/null
+          port="$(docker port "$name" 3306/tcp | sed -n 's/^127\.0\.0\.1://p')"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          export DATABASE_URL="mysql://lab_preflight:$pass@127.0.0.1:$port/lote1_preflight"
+          echo "::add-mask::$DATABASE_URL"
+          ready=0
+          for i in $(seq 1 90); do
+            if node --input-type=module -e 'import mysql from "mysql2/promise"; try{const db=await mysql.createConnection(process.env.DATABASE_URL);await db.end()}catch{process.exit(1)}' >/dev/null 2>&1; then ready=1; break; fi
+            sleep 2
+          done
+          [[ "$ready" == 1 ]]
+          if [[ "$MODE" == upgrade ]]; then
+            (cd baseline && pnpm db:migrate)
+            node scripts/release/lote1-migration-mysql.mjs baseline
+          fi
+          pnpm db:migrate
+          node scripts/release/lote1-migration-mysql.mjs candidate
+          pnpm db:migrate
+          node scripts/release/lote1-migration-mysql.mjs candidate

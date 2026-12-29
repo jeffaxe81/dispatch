@@ -274,6 +274,27 @@
       "when": 1798168971332,
       "tag": "0038_assignment_claim_ownership",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "5",
+      "when": 1798172571332,
+      "tag": "0039_incident_responsible_agent",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "5",
+      "when": 1798176171332,
+      "tag": "0040_incident_explicit_ownership",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "5",
+      "when": 1798179771332,
+      "tag": "0041_incident_transition_command_receipts",
+      "breakpoints": true
     }
   ]
 }
