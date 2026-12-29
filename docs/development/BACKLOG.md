@@ -398,3 +398,6 @@ Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna
 
 ## 2026-12-28 UTC — Lote 1 F284 D8–D11 aprovadas (laboratório)
 [Registro](runs/2026-12-28_LOTE1_F284_LAB_ACCEPTANCE_AND_RECEIPT.md) · F281 inventário agregado NULL/0, CI 52403289787 SUCCESS; #297 quatro CIs dos workflows SUCCESS, scanners FAIL. F284 candidato 0040 + descritor/rollback/replay e backend estritamente de laboratório, 13/13 sintéticos locais; R004 e qualidade PENDING. Sem endpoint, fila cliente ou expurgo; #266/#297 abertas, #273 adiada, GLOBAL NO_GO.
+
+## 2026-12-28 UTC — Lote 1 F284 endpoint + fila cliente (laboratório) e triagem #297/#266
+`ba1b1c88` · [F284](runs/2026-12-28_LOTE1_F284_ENDPOINT_AND_CLIENT_QUEUE.md): `incidents.transitionDurable` (gate lab), fila protegida cliente, R004 43/43 com colisão HTTP concorrente, Qualidade SUCCESS. [Scanners](runs/2026-12-28_LOTE1_297_SCANNER_ACCEPTANCE.md): Gitleaks 12, Checkov 3, Semgrep 1.566 (11 segurança) — classificação e aceite proposto. [#266](runs/2026-12-28_LOTE1_266_GPS_GAP_VALIDATION.md): lacunas cobertas em laboratório. #273 não implementada. Issues abertas; GLOBAL NO_GO.
