@@ -427,3 +427,6 @@ D4 Gitleaks (12, rotação verificada externamente), D3 CKV_GHA_7 (2) e residual
 
 ## 2026-12-29 — F284 par Mobile atual / MySQL real
 [Registro](runs/2026-12-29_LOTE1_F284_MOBILE_MYSQL_UI.md): cenário adicional R004 com PWA opt-in real, perda de ACK e replay, fixado em Mobile 3c2f2ba. Sintaxe e diff check PASS; execução do novo SHA PENDING. Preservados ensaios anteriores e GLOBAL NO_GO.
+
+## 2026-12-29 — F284 aceite técnico laboratorial registrado
+R004 52554738762 PASS 44/44, par Central 27e4c25 / Mobile 3c2f2ba; qualidade Central 52554738725 PASS, Mobile 2a626a5 qualidade 52555451298 PASS 3885 testes e regressão Chromium F284. [Evidência e residual](runs/2026-12-29_LOTE1_F284_MOBILE_MYSQL_UI.md). Ajuste mínimo de compatibilidade no teste tem CI própria pendente; não equivale a aceite institucional/físico/operacional. GLOBAL NO_GO.

@@ -613,7 +613,7 @@ async function centralRequest(probe: Probe, procedure: string, options: {
 // F284: real opt-in Mobile build + authenticated rootRouter + disposable MySQL.
 async function durableMobileBrowserCase() {
   if (!process.env.AXE_F284_BROWSER_DIST || !process.env.AXE_FIELD_BROWSER) throw new Error("F284 lab browser inputs missing");
-  const suffix = randomUUID().replaceAll("-", "").slice(0, 20);
+  const suffix = randomUUID().replace(/-/g, "").slice(0, 20);
   const username = "r004-f284-" + suffix;
   const password = "R004-only-" + randomBytes(18).toString("hex");
   const passwordHash = await hashLocalPassword(password);
