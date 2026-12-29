@@ -125,7 +125,7 @@ describe("F284 fila offline durável protegida (cliente)", () => {
       { id: 42, status: "em_atendimento", statusRevision: 3 },
     ];
     for (const ack of wrong) {
-      expect(() => queue.acknowledge(CMD, ack as never)).toThrow(DurableQueueError);
+      expect(() => queue.acknowledge(CMD, { ...ack, assignedTeamId: 7 } as never)).toThrow(DurableQueueError);
     }
     expect(queue.get(CMD)?.attempt).toBe("sent-unknown");
   });
@@ -149,6 +149,43 @@ describe("F284 fila offline durável protegida (cliente)", () => {
     DurableTransitionQueue.revoke(storage);
     expect(() => DurableTransitionQueue.open(storage, SCOPE)).toThrow(expect.objectContaining({ code: "epoch_revoked" }));
     expect(storage.getItem(DURABLE_QUEUE_KEY)).toBeNull();
+    expect(() => queue.enqueue(draft(CMD2))).toThrow(expect.objectContaining({ code: "epoch_revoked" }));
+    expect(() => queue.revalidate(SCOPE)).toThrow(expect.objectContaining({ code: "epoch_revoked" }));
+    const fresh = DurableTransitionQueue.open(storage, SCOPE);
+    fresh.enqueue(draft(CMD2));
+    expect(() => queue.confirmSend(CMD2, true)).toThrow(expect.objectContaining({ code: "epoch_revoked" }));
+    expect(fresh.get(CMD2)?.attempt).toBe("pending");
+  });
+
+  it("revogação invalida marcador mesmo quando a exclusão falha", () => {
+    const storage = memoryStorage();
+    const queue = DurableTransitionQueue.open(storage, SCOPE);
+    queue.enqueue(draft());
+    DurableTransitionQueue.revoke({ ...storage, removeItem: () => { throw new Error("blocked"); } });
+    expect(() => queue.confirmSend(CMD, true)).toThrow(expect.objectContaining({ code: "epoch_revoked" }));
+  });
+
+  it("descritor inclui a equipe exigida no endpoint e rejeita estados fora da política", () => {
+    const queue = DurableTransitionQueue.open(memoryStorage(), SCOPE);
+    expect(() => queue.enqueue(draft(CMD, { nextStatus: "cancelada" }))).toThrow(DurableQueueError);
+    queue.enqueue(draft());
+    expect(queue.confirmSend(CMD, true)).toEqual({
+      commandId: CMD, incidentId: 42, expectedStatus: "aceita", nextStatus: "em_atendimento",
+      expectedStatusRevision: 3, expectedAssignedTeamId: 7, note: "Chegada ao local",
+    });
+    const ack = { id: 42, status: "em_atendimento" as const, statusRevision: 4, assignedTeamId: 8 };
+    expect(() => queue.acknowledge(CMD, ack)).toThrow(expect.objectContaining({ code: "ack_mismatch" }));
+    expect(queue.acknowledge(CMD, { ...ack, assignedTeamId: 7 })).toBe(true);
+  });
+
+  it("rejeita entrada adulterada de outro escopo", () => {
+    const storage = memoryStorage();
+    const queue = DurableTransitionQueue.open(storage, SCOPE);
+    queue.enqueue(draft());
+    const parsed = JSON.parse(storage.getItem(DURABLE_QUEUE_KEY)!);
+    parsed.items[0].teamId = 8;
+    storage.setItem(DURABLE_QUEUE_KEY, JSON.stringify(parsed));
+    expect(() => queue.confirmSend(CMD, true)).toThrow(expect.objectContaining({ code: "invalid" }));
   });
 
   it("troca de usuário, empresa ou equipe descarta a fila (isolamento)", () => {
@@ -164,7 +201,7 @@ describe("F284 fila offline durável protegida (cliente)", () => {
       const live = DurableTransitionQueue.open(storage2, SCOPE);
       live.enqueue(draft());
       expect(() => live.revalidate(changed)).toThrow(expect.objectContaining({ code: "scope_changed" }));
-      expect(live.items()).toHaveLength(0);
+      expect(() => live.items()).toThrow(expect.objectContaining({ code: "epoch_revoked" }));
     }
   });
 
@@ -177,6 +214,17 @@ describe("F284 fila offline durável protegida (cliente)", () => {
     clock += 1;
     expect(queue.items()).toHaveLength(0);
     expect(() => queue.confirmSend(CMD, true)).toThrow(expect.objectContaining({ code: "not_found" }));
+  });
+
+  it("não aceita ACK antes de confirmação nem retém item após retrocesso do relógio", () => {
+    let clock = 1_000_000;
+    const queue = DurableTransitionQueue.open(memoryStorage(), SCOPE, { now: () => clock });
+    queue.enqueue(draft());
+    expect(() => queue.acknowledge(CMD, {
+      id: 42, status: "em_atendimento", statusRevision: 4, assignedTeamId: 7,
+    })).toThrow(expect.objectContaining({ code: "ack_mismatch" }));
+    clock--;
+    expect(queue.items()).toHaveLength(0);
   });
 
   it("limita a 10 operações pendentes", () => {
