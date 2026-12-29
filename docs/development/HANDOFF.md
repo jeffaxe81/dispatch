@@ -418,3 +418,6 @@ D4 Gitleaks (12, rotação verificada externamente), D3 CKV_GHA_7 (2) e residual
 
 ## 2026-12-29 — Lote 1 F284 replay HTTP
 [Registro](runs/2026-12-29_LOTE1_F284_HTTP_REPLAY_QUEUE.md): CI anterior qualidade PASS, scanners FAIL; correção pontual da ordem recibo/CAS nas duas rotas e limpeza local no logout. Ensaio R004 usa fila real e replay HTTP; CI nova PENDING. Não equivale a UI/Mobile integrados. GLOBAL NO_GO.
+
+## 2026-12-29 — Lote 1 F284 ajuste do ensaio R004
+[Registro](runs/2026-12-29_LOTE1_F284_R004_SESSION_FIXTURE.md): R004 anterior 42/43, 409 correto entre sessões; corrigida identidade do fixture e acrescentado teste negativo. Novo R004 PENDING. Qualidade, cursor PWA e auth anteriores PASS; scanners FAIL. GLOBAL NO_GO.

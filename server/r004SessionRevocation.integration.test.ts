@@ -1633,8 +1633,13 @@ async function pwaCase() {
       ...authorized,mutation:true,input:{incidentId:durable.id,accepted:true,expectedStatusRevision:durableDispatch.statusRevision},
     })).status).toBe(200);
     const [durableAccepted]=await db.select().from(incidents).where(eq(incidents.id,durable.id));
+    // Bind this receipt to the authenticated browser session used by the
+    // HTTP replay below, not to the distinct synthetic dispatch session.
+    const browserSession = await verifyLocalSessionToken(cookie.slice(COOKIE_NAME.length + 1));
+    if (!browserSession || browserSession.userId !== agent.id) throw new Error("PWA session identity missing");
+    expect(browserSession.jti).not.toBe(dispatchSession.jti);
     const durableCommand={
-      commandId:randomUUID(),incidentId:durable.id,actorUserId:agent.id,session:dispatchSession,
+      commandId:randomUUID(),incidentId:durable.id,actorUserId:agent.id,session:browserSession,
       expectedTenantId:orgA.id,expectedAssignedTeamId:team.id,expectedStatus:"aceita" as const,
       expectedStatusRevision:durableAccepted.statusRevision,nextStatus:"em_atendimento" as const,note:"Synthetic F284 start",
     };
@@ -1646,6 +1651,8 @@ async function pwaCase() {
     })).status).toBe(200);
     expect(await transitionIncidentDurableLab(durableCommand)).toMatchObject({kind:"replay",ack:{id:durable.id,status:"em_atendimento",statusRevision:durableAccepted.statusRevision+1,replayed:true}});
     expect(await transitionIncidentDurableLab({...durableCommand,note:"Changed payload"})).toEqual({kind:"conflict"});
+    // Even an active session of the same actor may not recover another session's receipt.
+    expect(await transitionIncidentDurableLab({...durableCommand,session:dispatchSession})).toEqual({kind:"conflict"});
     expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,durable.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(2);
     expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,durable.id),eq(auditLogs.action,"status_transition")))).toHaveLength(2);
     console.log("AXD_F284_DURABLE_REPLAY_PASS");
