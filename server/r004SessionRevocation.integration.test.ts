@@ -443,7 +443,7 @@ async function stopProbe(child: ChildProcess) {
   });
 }
 
-async function startProbe(delegation = false, invalid = false): Promise<Probe> {
+async function startProbe(delegation = false, invalid = false, browserDist = process.env.AXE_V8_BROWSER_DIST): Promise<Probe> {
   // Explicitly pass only the isolated test configuration. Never inherit the
   // application database, production credentials, or external integrations.
   settings();
@@ -461,7 +461,7 @@ async function startProbe(delegation = false, invalid = false): Promise<Probe> {
       DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
       JWT_SECRET: process.env.JWT_SECRET,
       ...(process.env.AXE_V8_TLS_DIR ? { AXE_V8_TLS_DIR: process.env.AXE_V8_TLS_DIR } : {}),
-      ...(process.env.AXE_V8_BROWSER_DIST ? { AXE_V8_BROWSER_DIST: process.env.AXE_V8_BROWSER_DIST } : {}),
+      ...(browserDist ? { AXE_V8_BROWSER_DIST: browserDist } : {}),
     },
   });
   try {
@@ -608,6 +608,101 @@ async function centralRequest(probe: Probe, procedure: string, options: {
     data: body.result?.data === undefined ? undefined : superjson.deserialize(body.result.data),
     setCookie: response.headers.get("set-cookie"),
   };
+}
+
+// F284: real opt-in Mobile build + authenticated rootRouter + disposable MySQL.
+async function durableMobileBrowserCase() {
+  if (!process.env.AXE_F284_BROWSER_DIST || !process.env.AXE_FIELD_BROWSER) throw new Error("F284 lab browser inputs missing");
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 20);
+  const username = "r004-f284-" + suffix;
+  const password = "R004-only-" + randomBytes(18).toString("hex");
+  const passwordHash = await hashLocalPassword(password);
+  const [org] = await db.insert(organizations).values({code:"f284-ui-"+suffix,name:"Synthetic F284 UI"}).$returningId();
+  const [team] = await db.insert(teams).values({code:"f284-ui-"+suffix,name:"Synthetic team",agency:"Test only",organizationId:org.id}).$returningId();
+  const [agent] = await db.insert(users).values({openId:username,username,passwordHash,operationalRole:"agente",teamId:team.id}).$returningId();
+  const [role] = await db.insert(accessRoles).values({code:"f284-ui-"+suffix,name:"Synthetic F284 role",defaultScope:"equipe"}).$returningId();
+  for(const code of ["occurrences.view","occurrences.transition"]){
+    const [existing]=await db.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,code)).limit(1);
+    const permission=existing??(await db.insert(accessPermissions).values({code,resource:"occurrences",action:code.split(".")[1]}).$returningId())[0];
+    await db.insert(rolePermissions).values({roleId:role.id,permissionId:permission.id});
+  }
+  await assignUserRole({userId:agent.id,organizationId:org.id,teamId:team.id,actorUserId:agent.id,roleId:role.id});
+  const fixtureSession=identity(agent.id);
+  await registerLocalAuthSession(fixtureSession,passwordHash);
+  const field=await createIncidentForTenant(org.id,{actorUserId:agent.id,session:fixtureSession,
+    category:"Synthetic F284 browser",priority:"media",origin:"central",description:"Synthetic isolated fixture",address:"Synthetic address",latitude:0,longitude:0});
+  const dispatched=await assignTeamToIncident({incidentId:field.id,teamId:team.id,actorUserId:agent.id,session:fixtureSession});
+  const probe=await startProbe(false,false,process.env.AXE_F284_BROWSER_DIST);
+  let stage="launch";let browser:any;
+  try{
+    const {chromium}=await import(process.env.AXE_FIELD_BROWSER);
+    browser=await chromium.launch({headless:true,executablePath:process.env.AXE_FIELD_CHROME});
+    const origin="http://127.0.0.1:"+probe.port;
+    const context=await browser.newContext({serviceWorkers:"block",viewport:{width:412,height:915}});
+    await context.route("**/*",(route:any)=>route.request().url().startsWith(origin+"/")?route.continue():route.abort());
+    const page=await context.newPage();page.setDefaultTimeout(12000);
+    const button=(name:string)=>page.getByRole("button",{name,exact:true});
+    const key="dispatch.offline.agent.v1.durable-transitions";
+    const items=()=>page.evaluate((k:string)=>JSON.parse(localStorage.getItem(k)??"null")?.items??[],key);
+    const posts:any[]=[];let delivered=0;
+    const routeUrl=origin+"/api/trpc/incidents.transitionDurable";
+    await page.route(routeUrl,async(route:any)=>{
+      if(route.request().method()!=="POST"){await route.continue();return;}
+      posts.push(superjson.deserialize(route.request().postDataJSON()));
+      const response=await route.fetch({maxRetries:0,maxRedirects:0});
+      delivered=response.status();
+      if(posts.length===1)await route.abort("failed");else await route.fulfill({response});
+    });
+    stage="login and accept";
+    await page.goto(origin+"/");
+    await page.locator('input[autocomplete="username"]').fill(username);
+    await page.locator('input[autocomplete="current-password"]').fill(password);
+    await button("Entrar").click();
+    await button("Despachos").click();
+    await page.locator("button.incident-card").filter({hasText:field.code}).click();
+    await button("Aceitar despacho").click();
+    await button("Abrir fila de laboratório").click();
+    stage="stage pending transition";
+    await button("Editar anotação (0 caracteres)").click();
+    await page.locator(".note-label textarea").fill("Synthetic F284 browser note");
+    await button("Voltar ao atendimento").click();
+    await button("Guardar: Em atendimento").click();
+    await button("Confirmar envio").waitFor();
+    const before=await items();expect(before).toHaveLength(1);
+    const uuid=before[0].command.commandId;expect(uuid).toMatch(/^[0-9a-f-]{36}$/);expect(posts).toHaveLength(0);
+    stage="offline then manually transmit and lose ACK";
+    await context.setOffline(true);
+    await page.waitForFunction(()=>navigator.onLine===false);
+    await page.waitForFunction(()=>[...document.querySelectorAll("button")].some(e=>e.textContent==="Confirmar envio"&&e.disabled));
+    expect((await items())[0].command.commandId).toBe(uuid);
+    await context.setOffline(false);
+    page.once("dialog",(dialog:any)=>dialog.accept());
+    await button("Confirmar envio").click();
+    await page.getByText("Resultado não confirmado. O UUID original será mantido enquanto válido.",{exact:true}).waitFor();
+    expect(delivered).toBe(200);expect(posts).toHaveLength(1);
+    expect((await items())[0].attempt).toBe("sent-unknown");
+    const [applied]=await db.select().from(incidents).where(eq(incidents.id,field.id));
+    expect(applied).toMatchObject({status:"em_atendimento",statusRevision:dispatched.statusRevision+2});
+    expect(await db.select().from(incidentTransitionCommandReceipts).where(eq(incidentTransitionCommandReceipts.commandId,uuid))).toHaveLength(1);
+    stage="reload and manually replay same UUID";
+    await page.reload();await button("Abrir atendimento").click();await button("Abrir fila de laboratório").click();
+    await button("Confirmar envio").waitFor();
+    expect((await items())[0].command.commandId).toBe(uuid);expect(posts).toHaveLength(1);
+    page.once("dialog",(dialog:any)=>dialog.accept());
+    await button("Confirmar envio").click();
+    await page.getByText("Recibo confirmado pela central.",{exact:true}).waitFor();
+    await page.waitForFunction((k:string)=>JSON.parse(localStorage.getItem(k)??"null")?.items?.length===0,key);
+    expect(delivered).toBe(200);expect(posts).toHaveLength(2);expect(posts[1]).toEqual(posts[0]);
+    const [after]=await db.select().from(incidents).where(eq(incidents.id,field.id));
+    expect(after).toMatchObject({status:"em_atendimento",statusRevision:applied.statusRevision});
+    expect(await db.select().from(incidentTransitionCommandReceipts).where(eq(incidentTransitionCommandReceipts.commandId,uuid))).toHaveLength(1);
+    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,field.id),eq(incidentEvents.nextStatus,"em_atendimento")))).toHaveLength(1);
+    console.log("AXD_F284_MOBILE_MYSQL_UI_PASS");
+  }catch{
+    throw new Error("AXD_F284_MOBILE_MYSQL_UI_FAIL stage="+stage);
+  }finally{
+    try{await browser?.close();}finally{await stopProbe(probe.child);}
+  }
 }
 
 async function pwaCase() {
@@ -3307,6 +3402,10 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
     expect(audits.map(row => row.action).sort()).toEqual(["create", "permanent_delete", "update"]);
   }, 30_000);
 
+
+  it.skipIf(!process.env.AXE_F284_BROWSER_DIST)("F284 real Mobile PWA, MySQL, network loss and manual durable replay", async () => {
+    await durableMobileBrowserCase();
+  }, 120_000);
 
   it("checks PWA real rootRouter login, tenant scope, revoked reconnect and GPS denial", async () => {
     await pwaCase();

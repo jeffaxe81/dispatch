@@ -13,3 +13,6 @@
 
 ## 2026-12-29 — F284 epoch de sessão autenticado
 [Registro](runs/2026-12-29_LOTE1_F284_AUTHENTICATED_EPOCH.md): R004 anterior 43/43 e qualidade PASS; marcador de igualdade laboratorial obrigatório no endpoint experimental, revalidação antes da escrita. 3/3 testes puros PASS, novo R004 PENDING. Persistência/UI/Android pendentes. GLOBAL NO_GO.
+
+## 2026-12-29 — F284 par Mobile atual / MySQL real
+[Registro](runs/2026-12-29_LOTE1_F284_MOBILE_MYSQL_UI.md): cenário adicional R004 com PWA opt-in real, perda de ACK e replay, fixado em Mobile 3c2f2ba. Sintaxe e diff check PASS; execução do novo SHA PENDING. Preservados ensaios anteriores e GLOBAL NO_GO.
