@@ -9,7 +9,8 @@ import {rootRouter} from "../../server/rootRouter";
 import {createContext} from "../../server/_core/context";
 import {requireSameOriginTrpcMutation} from "../../server/_core/trpcCsrf";
 import {COOKIE_NAME} from "../../shared/const";
-import {users,teams,organizations,teamLocations,auditLogs} from "../../drizzle/schema";
+import {users,teams,organizations,teamLocations,auditLogs,incidents,incidentAssignments} from "../../drizzle/schema";
+import {incidentTenantScopes} from "../../drizzle/tenantScopeSchema";
 import {getDb} from "../../server/dbLegacy";
 import {createLocalSessionToken,revokeLocalSessionFromRequest} from "../../server/localAuth";
 import {registerMobileHomologationRoutes} from "../../server/mobileHomologationRoutes";
@@ -33,6 +34,22 @@ async function main(){
   const [a]=await db.insert(users).values({openId:label+"agent",operationalRole:"agente",teamId,passwordHash:pw});
   const [b]=await db.insert(users).values({openId:label+"admin",role:"admin",operationalRole:"administrador",passwordHash:pw});
   const userId=a.insertId,adminId=b.insertId;
+  // Current GPS authorization requires a single accepted assignment, the
+  // individual responsible agent and the explicit organization scope.
+  // Seed only the disposable CI fixture; never weaken recordTeamLocation.
+  await db.transaction(async tx=>{
+    const acceptedAt=new Date();
+    const [incident]=await tx.insert(incidents).values({
+      code:label+"-gps",category:"Synthetic Android GPS",description:"CI fixture only",
+      address:"Synthetic address",latitude:"0.0000000",longitude:"0.0000000",
+      createdByUserId:adminId,assignedTeamId:teamId,responsibleAgentId:userId,
+      ownershipClaimRequired:false,status:"aceita",statusRevision:1,acceptedAt,
+    }).$returningId();
+    await tx.insert(incidentTenantScopes).values({incidentId:incident.id,organizationId});
+    await tx.insert(incidentAssignments).values({
+      incidentId:incident.id,teamId,dispatchedByUserId:adminId,status:"aceita",acceptedAt,
+    });
+  });
   const agent=await createLocalSessionToken(userId,pw),admin=await createLocalSessionToken(adminId,pw);
   const app=express();
   app.disable("x-powered-by");
