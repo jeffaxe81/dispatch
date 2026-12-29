@@ -5,6 +5,11 @@ import { INCIDENT_STATUSES } from "../shared/operations";
 import { incidentTenantScopes } from "../drizzle/tenantScopeSchema";
 import { getDb } from "./dbLegacy";
 import { F284_LAB_POLICY } from "./incidentTransitionCommand";
+import { durableSessionEpoch, DURABLE_SESSION_EPOCH_RE, isIncidentDurableLabEnabled } from "./incidentDurableSession";
+import { requireActiveTenant } from "./tenantOperational";
+import { assertPermission, assertTeamScope } from "./accessControl";
+import { requireOperationalSessionIdentity } from "./localAuth";
+import { isLocalAuthSessionActive } from "./localAuthSessions";
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -15,6 +20,7 @@ const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
  */
 export const durableTransitionInputSchema = z.object({
   commandId: z.string().regex(UUID_V4, "commandId deve ser UUID v4 minúsculo."),
+  sessionEpoch: z.string().regex(DURABLE_SESSION_EPOCH_RE),
   incidentId: z.number().int().positive().max(2147483647),
   nextStatus: z.enum([...INCIDENT_STATUSES] as [string, ...string[]]).refine(
     s => (F284_LAB_POLICY.allowedNextStatuses as readonly string[]).includes(s),
@@ -42,6 +48,26 @@ export type DurableAckView = {
   responsibleAgentId?: number | null; assignedTeamId?: number;
 };
 
+/** Read a current scoped equality marker only on the isolated lab route. */
+export async function getDurableQueueScope(ctx: {
+  user: Parameters<typeof requireActiveTenant>[0];
+  req: Parameters<typeof requireOperationalSessionIdentity>[0];
+}) {
+  if (!isIncidentDurableLabEnabled(process.env))
+    throw new TRPCError({code:"FORBIDDEN",message:"Fila durável disponível apenas no laboratório isolado."});
+  const user=ctx.user;
+  if (!user.active || user.operationalRole!=="agente" || !user.teamId)
+    throw new TRPCError({code:"FORBIDDEN",message:"Agente operacional sem equipe confirmada."});
+  const organizationId=await requireActiveTenant(user,ctx.req);
+  await assertPermission(user,"occurrences.transition");
+  await assertTeamScope(user,user.teamId,"occurrences.transition",organizationId);
+  const session=await requireOperationalSessionIdentity(ctx.req,user.id);
+  if (!(await isLocalAuthSessionActive(session)))
+    throw new TRPCError({code:"UNAUTHORIZED",message:"Sessão expirada ou revogada."});
+  const scope={actorUserId:user.id,organizationId,teamId:user.teamId};
+  return {...scope,sessionEpoch:durableSessionEpoch(session,scope)};
+}
+
 /** Tenant mapping read only for the pre-check; the write boundary re-validates under lock. */
 export async function getIncidentTenantId(incidentId: number): Promise<number | undefined> {
   const db = await getDb();
@@ -67,6 +93,10 @@ export async function executeDurableTransition(args: {
   const { ctx, input, tenantId, session } = args;
   if (!tenantId || !Number.isInteger(tenantId) || tenantId <= 0) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Ocorrência sem empresa operacional confirmada." });
+  }
+  if (ctx.user.operationalRole!=="agente" || ctx.user.teamId!==input.expectedAssignedTeamId ||
+      input.sessionEpoch!==durableSessionEpoch(session,{actorUserId:ctx.user.id,organizationId:tenantId,teamId:input.expectedAssignedTeamId})) {
+    throw new TRPCError({code:"FORBIDDEN",message:"Sessão ou escopo da pendência não corresponde à sessão atual."});
   }
   const result = await args.transitionIncidentDurableLab({
     commandId: input.commandId,

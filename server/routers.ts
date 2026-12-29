@@ -23,7 +23,7 @@ import {
 import { assertIntegrationApprovalAdministrator, assertGlobalPermission, assertOrganizationPermission, assertPermission, assertSuperAdministrator, assertTeamScope, getEffectiveAccess, resolveAuthorizedTeamFilter } from "./accessControl";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { AdministrativeDelegationDenied, delegationMode, isDelegationConcurrencyError } from "./administrativeDelegationMode";
-import { durableTransitionInputSchema, executeDurableTransition, getIncidentTenantId } from "./incidentTransitionDurableProcedure";
+import { durableTransitionInputSchema, executeDurableTransition, getDurableQueueScope, getIncidentTenantId } from "./incidentTransitionDurableProcedure";
 import { createLocalSessionToken, hashLocalPassword, loginWithLocalCredentials, normalizeUsername, requireOperationalSessionIdentity, revokeLocalSessionFromRequest } from "./localAuth";
 import { systemRouter } from "./_core/systemRouter";
 import { getSimulatedIntegrationsOverview } from "./integrations";
@@ -590,6 +590,7 @@ export const appRouter = router({
         }
         return transitionIncident({ ...input, actorUserId: ctx.user.id, expectedAssignedTeamId: incident.assignedTeamId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
+    durableQueueScope: operationalProcedure.query(({ctx}) => getDurableQueueScope(ctx)),
     // F284 — laboratory-only durable command (gate in transitionIncidentDurableLab).
     transitionDurable: operationalProcedure
       .input(durableTransitionInputSchema)

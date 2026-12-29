@@ -10,3 +10,6 @@
 
 ## 2026-12-29 — Lote 1 F284 ajuste do ensaio R004
 [Registro](runs/2026-12-29_LOTE1_F284_R004_SESSION_FIXTURE.md): R004 anterior 42/43, 409 correto entre sessões; corrigida identidade do fixture e acrescentado teste negativo. Novo R004 PENDING. Qualidade, cursor PWA e auth anteriores PASS; scanners FAIL. GLOBAL NO_GO.
+
+## 2026-12-29 — F284 epoch de sessão autenticado
+[Registro](runs/2026-12-29_LOTE1_F284_AUTHENTICATED_EPOCH.md): R004 anterior 43/43 e qualidade PASS; marcador de igualdade laboratorial obrigatório no endpoint experimental, revalidação antes da escrita. 3/3 testes puros PASS, novo R004 PENDING. Persistência/UI/Android pendentes. GLOBAL NO_GO.

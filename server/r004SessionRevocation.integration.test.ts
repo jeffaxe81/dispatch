@@ -1670,14 +1670,29 @@ async function pwaCase() {
       removeItem: (key:string) => { queueStorageMap.delete(key); },
     };
     const queueScope = { actorUserId:agent.id, organizationId:orgA.id, teamId:team.id };
+    const scoped = await centralRequest(a,"incidents.durableQueueScope",authorized);
+    expect(scoped.status).toBe(200);
+    expect(scoped.data).toMatchObject(queueScope);
+    const sessionEpoch=(scoped.data as {sessionEpoch:string}).sessionEpoch;
+    expect(sessionEpoch).toMatch(/^[a-f0-9]{64}$/);
+    expect(sessionEpoch).not.toBe(browserSession.jti);
+    expect(sessionEpoch).not.toBe(hashLocalSessionId(browserSession.jti));
+    expect(await centralRequest(b,"incidents.durableQueueScope",authorized)).toMatchObject({status:200,data:scoped.data});
+    expect((await centralRequest(b,"incidents.durableQueueScope",foreign)).status).toBe(403);
+    expect((await centralRequest(b,"incidents.durableQueueScope")).status).toBe(401);
     const browserQueue = DurableTransitionQueue.open(queueStorage, queueScope);
     browserQueue.enqueue({commandId:httpCommandId,incidentId:durable.id,nextStatus:"em_atendimento",expectedStatus:"pausada",
       expectedStatusRevision:httpPaused.statusRevision,note:"Synthetic F284 endpoint start"});
     const descriptor = browserQueue.confirmSend(httpCommandId,true);
     expect(descriptor.expectedAssignedTeamId).toBe(team.id);
     const durableHttp=(node:Probe,commandId:string,overrides:Record<string,unknown>={})=>centralRequest(node,"incidents.transitionDurable",{
-      ...authorized,mutation:true,input:{...descriptor,commandId,...overrides},
+      ...authorized,mutation:true,input:{...descriptor,commandId,sessionEpoch,...overrides},
     });
+    // Reconnected clients must present the original current session epoch,
+    // even on a command UUID which has never reached the server.
+    const mismatchedEpoch=sessionEpoch.replace(/^./,sessionEpoch[0]==="a"?"b":"a");
+    expect((await durableHttp(a,randomUUID(),{sessionEpoch:mismatchedEpoch})).status).toBe(403);
+    expect((await durableHttp(a,randomUUID(),{sessionEpoch:undefined})).status).toBe(400);
     // Real concurrent collision on the unique command_id across both instances.
     const [httpA,httpB]=await Promise.all([durableHttp(a,httpCommandId),durableHttp(b,httpCommandId)]);
     expect([httpA.status,httpB.status]).toEqual([200,200]);
@@ -1751,6 +1766,7 @@ async function pwaCase() {
     })).rejects.toThrow(/expirada ou revogada/);
     await expect(transitionIncidentDurableLab(durableCommand)).rejects.toThrow(/expirada ou revogada/);
     expect((await durableHttp(a,httpCommandId)).status).toBe(401);
+    expect((await centralRequest(a,"incidents.durableQueueScope",authorized)).status).toBe(401);
     const [afterReplay]=await db.select().from(incidents).where(eq(incidents.id,occurrence.id));
     expect(afterReplay).toMatchObject({status:"em_atendimento",statusRevision:resumed.statusRevision});
     expect(await db.select().from(incidentEvents).where(and(

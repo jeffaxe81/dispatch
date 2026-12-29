@@ -56,6 +56,7 @@ import { requirePriorityChangeJustification } from "./priorityChangeJustificatio
 import { assertOwnershipRole, decideIncidentOwnership, incidentOwnershipInput, ownershipPermission, type IncidentOwnershipInput } from "./incidentOwnershipInput";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision, shouldRecordIncidentStart } from "./incidentTransitionConcurrency";
 import { prepareIncidentTransitionCommand, runDurableIncidentTransition } from "./incidentTransitionCommand";
+import { isIncidentDurableLabEnabled } from "./incidentDurableSession";
 import { assertShiftHandoffRequest, assertShiftHandoffConfirmation, HANDOFF_WINDOW_MS } from "./shiftHandoff";
 import { withIncidentStageEntry } from "./incidentStageMetrics";
 import { assertRequiredIncidentClosureForms } from "./forms/incidentClosureFormGate";
@@ -902,20 +903,8 @@ export async function transitionIncident(input: IncidentTransitionInput) {
 export async function transitionIncidentDurableLab(input: IncidentTransitionInput & {
   commandId: string; expectedTenantId: number; expectedAssignedTeamId: number; expectedStatusRevision: number;
 }) {
-  if (process.env.NODE_ENV !== "test" || process.env.AXE_RUNTIME_ENV !== "homologation"
-      || process.env.AXE_R004_MYSQL_TESTS !== "true") {
+  if (!isIncidentDurableLabEnabled(process.env))
     throw new TRPCError({ code: "FORBIDDEN", message: "Comando durável disponível apenas no laboratório isolado." });
-  }
-  const labUrl = process.env.AXE_R004_MYSQL_TEST_DATABASE_URL;
-  let isolated = false;
-  try {
-    const url = new URL(labUrl ?? "");
-    isolated = url.protocol === "mysql:" && url.hostname === "127.0.0.1"
-      && url.pathname === "/dispatch_r004_homologation" && url.username === "r004_test"
-      && Boolean(url.password) && !url.search && !url.hash
-      && process.env.DATABASE_URL === labUrl;
-  } catch { /* fail closed */ }
-  if (!isolated) throw new TRPCError({ code: "FORBIDDEN", message: "Banco de laboratório não confirmado." });
   const db = await requireDb();
   // Validate descriptor syntax before any transaction; scope below is still
   // derived from the locked rows, never accepted from the caller as proof.

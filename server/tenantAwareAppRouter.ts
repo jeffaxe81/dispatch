@@ -1,4 +1,4 @@
-import { durableTransitionInputSchema, executeDurableTransition } from "./incidentTransitionDurableProcedure";
+import { durableTransitionInputSchema, executeDurableTransition, getDurableQueueScope } from "./incidentTransitionDurableProcedure";
 import { incidentListInputSchema } from "./incidentListValidation";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
 import { gpsCaptureAcknowledgement, GPS_CAPTURE_ID_RE } from "./teamLocationCapture";
@@ -234,6 +234,7 @@ const tenantOverrides = router({
         if (!INCIDENT_TRANSITIONS[incident.status].includes(input.nextStatus)) throw new TRPCError({ code: "BAD_REQUEST", message: "Transição de status inválida." });
         return transitionIncident({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedAssignedTeamId: incident.assignedTeamId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
+    durableQueueScope: operationalProcedure.query(({ctx}) => getDurableQueueScope(ctx)),
     // F284 — laboratory-only durable command (tenant scoped; gate in service).
     transitionDurable: operationalProcedure
       .input(durableTransitionInputSchema)

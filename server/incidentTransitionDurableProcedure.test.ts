@@ -4,8 +4,11 @@ import { describe, expect, it, vi, afterEach } from "vitest";
 import { TRPCError } from "@trpc/server";
 import { durableTransitionInputSchema, executeDurableTransition } from "./incidentTransitionDurableProcedure";
 import { transitionIncidentDurableLab } from "./dbLegacy";
+import { durableSessionEpoch } from "./incidentDurableSession";
 
+const session = { jti: "a".repeat(64), userId: 9, expiresAt: new Date("2030-01-01") };
 const base = {
+  sessionEpoch: durableSessionEpoch(session,{actorUserId:9,organizationId:5,teamId:7}),
   commandId: "3f2b8c1e-4d5a-4e6f-8a9b-0c1d2e3f4a5b",
   incidentId: 42,
   nextStatus: "em_atendimento",
@@ -19,7 +22,7 @@ const caller = {
   user: { id: 9, role: "user", operationalRole: "agente", teamId: 7 },
   req: {} as never,
 };
-const session = { jti: "sess", userId: 9 } as never;
+
 
 describe("F284 endpoint durável (laboratório)", () => {
   afterEach(() => vi.unstubAllEnvs());
@@ -67,6 +70,14 @@ describe("F284 endpoint durável (laboratório)", () => {
     expect(second).toMatchObject({ kind: "replay", ack: { replayed: true } });
   });
 
+  it("rejeita epoch de sessão diferente antes de executar uma mutação", async () => {
+    const lab=vi.fn();
+    await expect(executeDurableTransition({ctx:caller,input:base as never,tenantId:5,
+      transitionIncidentDurableLab:lab as never,session:{...session,jti:"b".repeat(64)}}))
+      .rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(lab).not.toHaveBeenCalled();
+  });
+
   it("converte colisão de UUID com conteúdo divergente em CONFLICT sem vazar detalhes", async () => {
     const lab = vi.fn().mockResolvedValue({ kind: "conflict" });
     await expect(executeDurableTransition({ ctx: caller, input: base as never, tenantId: 5, transitionIncidentDurableLab: lab as never, session }))
@@ -80,6 +91,7 @@ describe("F284 endpoint durável (laboratório)", () => {
       expect(source).toContain("transition: operationalProcedure");
       expect(source).toContain("return transitionIncident({ ...input,");
       expect(source).toContain("transitionDurable: operationalProcedure");
+      expect(source).toContain("durableQueueScope: operationalProcedure");
       expect(source).toContain(".input(durableTransitionInputSchema)");
       const durableRoute = source.slice(source.indexOf("transitionDurable: operationalProcedure"),
         source.indexOf("assign: operationalProcedure", source.indexOf("transitionDurable: operationalProcedure")));
