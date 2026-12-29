@@ -18,7 +18,7 @@ import { workflowTenantScopes } from "./workflow/workflowTenantScopeSchema";
 import { createSimulatedWorkflowForTenant, updateSimulatedWorkflowForTenant, deleteSimulatedWorkflowForTenant } from "./workflow/workflowTenantFacade";
 import { setSimulatedWorkflowActive } from "./workflow/workflowPersistence";
 import { executeSimulatedWorkflow, retrySimulatedWorkflowExecution } from "./workflow/workflowExecutionPersistence";
-import { accessPermissions, accessRoles, alrtIncomingEvents, externalIncidentReviews, workflows, workflowVersions, workflowExecutions, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, gpsActorRequestQuotas, gpsClusterIngressQuota, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
+import { accessPermissions, accessRoles, alrtIncomingEvents, externalIncidentReviews, workflows, workflowVersions, workflowExecutions, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, gpsActorRequestQuotas, gpsClusterIngressQuota, teams, userRoleAssignments, userProfiles, users, vehicles, incidentTransitionCommandReceipts } from "../drizzle/schema";
 import { localAuthSessions, teamLocationSequenceReceipts } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
@@ -1648,6 +1648,37 @@ async function pwaCase() {
     expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,durable.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(2);
     expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,durable.id),eq(auditLogs.action,"status_transition")))).toHaveLength(2);
     console.log("AXD_F284_DURABLE_REPLAY_PASS");
+
+    // F284 integrated authenticated endpoint (laboratory gate) through real HTTP.
+    const httpCommandId = randomUUID();
+    const [httpPaused] = await db.select().from(incidents).where(eq(incidents.id,durable.id));
+    expect(httpPaused.status).toBe("pausada");
+    const durableHttp=(node:Probe,commandId:string,overrides:Record<string,unknown>={})=>centralRequest(node,"incidents.transitionDurable",{
+      ...authorized,mutation:true,input:{commandId,incidentId:durable.id,nextStatus:"em_atendimento",expectedStatus:"pausada",
+        expectedStatusRevision:httpPaused.statusRevision,expectedAssignedTeamId:team.id,note:"Synthetic F284 endpoint start",...overrides},
+    });
+    // Real concurrent collision on the unique command_id across both instances.
+    const [httpA,httpB]=await Promise.all([durableHttp(a,httpCommandId),durableHttp(b,httpCommandId)]);
+    expect([httpA.status,httpB.status]).toEqual([200,200]);
+    for(const response of [httpA,httpB]) {
+      expect(response.data).toMatchObject({ack:{id:durable.id,status:"em_atendimento",statusRevision:httpPaused.statusRevision+1,assignedTeamId:team.id}});
+    }
+    expect([(httpA.data as {kind:string}).kind,(httpB.data as {kind:string}).kind].sort()).toEqual(["applied","replay"]);
+    expect((httpA.data as {ack:{replayed:boolean}}).ack.replayed||(httpB.data as {ack:{replayed:boolean}}).ack.replayed).toBe(true);
+    const [httpAfter]=await db.select().from(incidents).where(eq(incidents.id,durable.id));
+    expect(httpAfter).toMatchObject({status:"em_atendimento",statusRevision:httpPaused.statusRevision+1});
+    expect(await db.select().from(incidentTransitionCommandReceipts).where(eq(incidentTransitionCommandReceipts.commandId,httpCommandId))).toHaveLength(1);
+    // Same UUID with a different descriptor is refused, never replayed.
+    expect((await durableHttp(a,httpCommandId,{note:"Synthetic divergent payload"})).status).toBe(409);
+    // Scope and syntax are enforced before any write.
+    expect((await durableHttp(a,randomUUID(),{expectedAssignedTeamId:team.id+9999})).status).toBe(409);
+    expect((await durableHttp(a,randomUUID(),{nextStatus:"cancelada"})).status).toBe(400);
+    expect((await durableHttp(a,"not-a-uuid")).status).toBe(400);
+    expect((await durableHttp(a,httpCommandId,{expectedStatusRevision:httpPaused.statusRevision})).status).toBe(409);
+    const [httpUnchanged]=await db.select().from(incidents).where(eq(incidents.id,durable.id));
+    expect(httpUnchanged).toMatchObject({status:"em_atendimento",statusRevision:httpPaused.statusRevision+1});
+    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,durable.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(3);
+    console.log("AXD_F284_DURABLE_HTTP_ENDPOINT_PASS");
 
     await assignUserRole({ ...scope, roleId: replacement.id });
     // Simulated reconnect with the previously cached browser cookie.

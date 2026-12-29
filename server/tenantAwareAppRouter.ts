@@ -1,3 +1,4 @@
+import { durableTransitionInputSchema, executeDurableTransition } from "./incidentTransitionDurableProcedure";
 import { incidentListInputSchema } from "./incidentListValidation";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
 import { gpsCaptureAcknowledgement, GPS_CAPTURE_ID_RE } from "./teamLocationCapture";
@@ -21,6 +22,7 @@ import {
   recordTeamLocation,
   respondToAssignment,
   transitionIncident,
+  transitionIncidentDurableLab,
   updateIncident,
   updateTeamShift,
   updateTeamStatus,
@@ -231,6 +233,24 @@ const tenantOverrides = router({
           assertCurrentIncidentTransition(incident.status,input.nextStatus,input.expectedStatus);
         if (!INCIDENT_TRANSITIONS[incident.status].includes(input.nextStatus)) throw new TRPCError({ code: "BAD_REQUEST", message: "Transição de status inválida." });
         return transitionIncident({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedAssignedTeamId: incident.assignedTeamId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+      }),
+    // F284 — laboratory-only durable command (tenant scoped; gate in service).
+    transitionDurable: operationalProcedure
+      .input(durableTransitionInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const tenantId = await tenantFor(ctx);
+        const incident = requireIncident(await getIncidentForTenant(tenantId, input.incidentId));
+        const permission = "occurrences.transition";
+        await assertPermission(ctx.user, permission);
+        if (incident.assignedTeamId !== input.expectedAssignedTeamId) {
+          throw new TRPCError({ code: "CONFLICT", message: "Ocorrência não está mais vinculada à equipe informada." });
+        }
+        await assertTeamScope(ctx.user, incident.assignedTeamId, permission, tenantId);
+        assertExpectedIncidentStatusRevision(incident.statusRevision, input.expectedStatusRevision);
+        return executeDurableTransition({
+          ctx, input, tenantId, transitionIncidentDurableLab,
+          session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id),
+        });
       }),
     assign: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), teamId: z.number().int().positive(), vehicleId: z.number().int().positive().optional(), estimatedArrivalMinutes: z.number().int().min(1).max(720).optional(), expectedStatusRevision: z.number().int().positive().optional() }))

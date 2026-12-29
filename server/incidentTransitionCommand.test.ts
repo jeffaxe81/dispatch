@@ -16,7 +16,7 @@ const receipt = () => ({
 
 describe("F284 approved laboratory command contract", () => {
   it("retains approved limits without activating expiry or automatic dispatch", () => {
-    assert.deepEqual(F284_LAB_POLICY, { receiptWindowMs: 86400000, queueTtlMs: 900000, maxPending: 10, operation: "incidents.transition", manualConfirmation: true, purgeEnabled: false });
+    assert.deepEqual(F284_LAB_POLICY, { receiptWindowMs: 86400000, queueTtlMs: 900000, maxPending: 10, operation: "incidents.transition", manualConfirmation: true, purgeEnabled: false, allowedNextStatuses: ["em_atendimento", "pausada", "concluida"] });
   });
   it("canonicalizes trimmed note but never returns or stores the note", () => {
     const p = prepared();

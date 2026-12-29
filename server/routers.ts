@@ -23,6 +23,7 @@ import {
 import { assertIntegrationApprovalAdministrator, assertGlobalPermission, assertOrganizationPermission, assertPermission, assertSuperAdministrator, assertTeamScope, getEffectiveAccess, resolveAuthorizedTeamFilter } from "./accessControl";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { AdministrativeDelegationDenied, delegationMode, isDelegationConcurrencyError } from "./administrativeDelegationMode";
+import { durableTransitionInputSchema, executeDurableTransition, getIncidentTenantId } from "./incidentTransitionDurableProcedure";
 import { createLocalSessionToken, hashLocalPassword, loginWithLocalCredentials, normalizeUsername, requireOperationalSessionIdentity, revokeLocalSessionFromRequest } from "./localAuth";
 import { systemRouter } from "./_core/systemRouter";
 import { getSimulatedIntegrationsOverview } from "./integrations";
@@ -118,6 +119,7 @@ import {
   respondToAssignment,
   changeIncidentOwnership,
   transitionIncident,
+  transitionIncidentDurableLab,
   updateAccessRole,
   updateIncident,
   updateOperationalUser,
@@ -587,6 +589,23 @@ export const appRouter = router({
           throw new TRPCError({ code: "BAD_REQUEST", message: "Transição de status inválida." });
         }
         return transitionIncident({ ...input, actorUserId: ctx.user.id, expectedAssignedTeamId: incident.assignedTeamId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
+      }),
+    // F284 — laboratory-only durable command (gate in transitionIncidentDurableLab).
+    transitionDurable: operationalProcedure
+      .input(durableTransitionInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const incident = requireIncident(await getIncidentById(input.incidentId));
+        await assertPermission(ctx.user, "occurrences.transition");
+        if (incident.assignedTeamId !== input.expectedAssignedTeamId) {
+          throw new TRPCError({ code: "CONFLICT", message: "Ocorrência não está mais vinculada à equipe informada." });
+        }
+        await assertTeamScope(ctx.user, incident.assignedTeamId, "occurrences.transition");
+        assertExpectedIncidentStatusRevision(incident.statusRevision, input.expectedStatusRevision);
+        return executeDurableTransition({
+          ctx, input, tenantId: await getIncidentTenantId(input.incidentId),
+          transitionIncidentDurableLab,
+          session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id),
+        });
       }),
     assign: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), teamId: z.number().int().positive(), vehicleId: z.number().int().positive().optional(), estimatedArrivalMinutes: z.number().int().min(1).max(720).optional(), expectedStatusRevision: z.number().int().positive().optional() }))
