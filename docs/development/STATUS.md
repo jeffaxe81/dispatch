@@ -4,3 +4,6 @@
 
 ## 2026-12-28 UTC — #259: reconciliação dos P0
 [Relatório](runs/2026-12-28_P0_RECONCILIATION_259.md) · `9144e3d5`. 14 P0 avaliados um a um: 13 já atendidos, R081 ganhou `server/dbUnavailableWriteGate.test.ts`; R022/R092 dependem de homologação externa. Inventário 25 integrados / 75 pendentes. GLOBAL NO_GO.
+
+## 2026-12-29 — Lote 1 F284 replay HTTP
+[Registro](runs/2026-12-29_LOTE1_F284_HTTP_REPLAY_QUEUE.md): CI anterior qualidade PASS, scanners FAIL; correção pontual da ordem recibo/CAS nas duas rotas e limpeza local no logout. Ensaio R004 usa fila real e replay HTTP; CI nova PENDING. Não equivale a UI/Mobile integrados. GLOBAL NO_GO.

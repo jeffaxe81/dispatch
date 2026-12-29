@@ -81,6 +81,10 @@ describe("F284 endpoint durável (laboratório)", () => {
       expect(source).toContain("return transitionIncident({ ...input,");
       expect(source).toContain("transitionDurable: operationalProcedure");
       expect(source).toContain(".input(durableTransitionInputSchema)");
+      const durableRoute = source.slice(source.indexOf("transitionDurable: operationalProcedure"),
+        source.indexOf("assign: operationalProcedure", source.indexOf("transitionDurable: operationalProcedure")));
+      expect(durableRoute).not.toContain("assertExpectedIncidentStatusRevision");
+      expect(durableRoute).toContain('input.nextStatus === "concluida" ? "occurrences.close" : "occurrences.transition"');
     }
     expect(readFileSync(resolve(__dirname, "incidentTransitionDurableProcedure.ts"), "utf8")).not.toMatch(/purge|delete\(/);
   });

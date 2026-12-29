@@ -415,3 +415,6 @@ Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna
 
 ## 2026-12-28 UTC — Aceite do dono #297 scanners
 D4 Gitleaks (12, rotação verificada externamente), D3 CKV_GHA_7 (2) e residual CKV_DOCKER_7 (ARG por digest) aceitos pelo dono em 21:31 BRT; Semgrep 11 segurança como FP justificados. Sem supressão. Ver [aceite](runs/2026-12-28_LOTE1_297_SCANNER_ACCEPTANCE.md). Restam aceites institucional/físico/operacional. GLOBAL NO_GO.
+
+## 2026-12-29 — Lote 1 F284 replay HTTP
+[Registro](runs/2026-12-29_LOTE1_F284_HTTP_REPLAY_QUEUE.md): CI anterior qualidade PASS, scanners FAIL; correção pontual da ordem recibo/CAS nas duas rotas e limpeza local no logout. Ensaio R004 usa fila real e replay HTTP; CI nova PENDING. Não equivale a UI/Mobile integrados. GLOBAL NO_GO.

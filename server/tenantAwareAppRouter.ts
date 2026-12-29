@@ -240,13 +240,14 @@ const tenantOverrides = router({
       .mutation(async ({ ctx, input }) => {
         const tenantId = await tenantFor(ctx);
         const incident = requireIncident(await getIncidentForTenant(tenantId, input.incidentId));
-        const permission = "occurrences.transition";
+        const permission = input.nextStatus === "concluida" ? "occurrences.close" : "occurrences.transition";
         await assertPermission(ctx.user, permission);
         if (incident.assignedTeamId !== input.expectedAssignedTeamId) {
           throw new TRPCError({ code: "CONFLICT", message: "Ocorrência não está mais vinculada à equipe informada." });
         }
         await assertTeamScope(ctx.user, incident.assignedTeamId, permission, tenantId);
-        assertExpectedIncidentStatusRevision(incident.statusRevision, input.expectedStatusRevision);
+        // Receipt lookup precedes CAS inside the locked transaction. A committed
+        // command may be replayed even after its original revision has advanced.
         return executeDurableTransition({
           ctx, input, tenantId, transitionIncidentDurableLab,
           session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id),

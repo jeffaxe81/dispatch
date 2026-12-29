@@ -1,3 +1,4 @@
+import { DurableTransitionQueue, type DurableAck } from "../client/src/lib/durableTransitionQueue";
 import {formTemplates, formVersions, formBindings, formSubmissions} from "../drizzle/formsSchema";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -1653,9 +1654,22 @@ async function pwaCase() {
     const httpCommandId = randomUUID();
     const [httpPaused] = await db.select().from(incidents).where(eq(incidents.id,durable.id));
     expect(httpPaused.status).toBe("pausada");
+    // The actual PWA queue generates/persists the descriptor; use the real
+    // server response rather than an in-memory server double.
+    const queueStorageMap = new Map<string,string>();
+    const queueStorage = {
+      getItem: (key:string) => queueStorageMap.get(key) ?? null,
+      setItem: (key:string,value:string) => { queueStorageMap.set(key,value); },
+      removeItem: (key:string) => { queueStorageMap.delete(key); },
+    };
+    const queueScope = { actorUserId:agent.id, organizationId:orgA.id, teamId:team.id };
+    const browserQueue = DurableTransitionQueue.open(queueStorage, queueScope);
+    browserQueue.enqueue({commandId:httpCommandId,incidentId:durable.id,nextStatus:"em_atendimento",expectedStatus:"pausada",
+      expectedStatusRevision:httpPaused.statusRevision,note:"Synthetic F284 endpoint start"});
+    const descriptor = browserQueue.confirmSend(httpCommandId,true);
+    expect(descriptor.expectedAssignedTeamId).toBe(team.id);
     const durableHttp=(node:Probe,commandId:string,overrides:Record<string,unknown>={})=>centralRequest(node,"incidents.transitionDurable",{
-      ...authorized,mutation:true,input:{commandId,incidentId:durable.id,nextStatus:"em_atendimento",expectedStatus:"pausada",
-        expectedStatusRevision:httpPaused.statusRevision,expectedAssignedTeamId:team.id,note:"Synthetic F284 endpoint start",...overrides},
+      ...authorized,mutation:true,input:{...descriptor,commandId,...overrides},
     });
     // Real concurrent collision on the unique command_id across both instances.
     const [httpA,httpB]=await Promise.all([durableHttp(a,httpCommandId),durableHttp(b,httpCommandId)]);
@@ -1674,7 +1688,29 @@ async function pwaCase() {
     expect((await durableHttp(a,randomUUID(),{expectedAssignedTeamId:team.id+9999})).status).toBe(409);
     expect((await durableHttp(a,randomUUID(),{nextStatus:"cancelada"})).status).toBe(400);
     expect((await durableHttp(a,"not-a-uuid")).status).toBe(400);
-    expect((await durableHttp(a,httpCommandId,{expectedStatusRevision:httpPaused.statusRevision})).status).toBe(409);
+    // Response loss: reopen the actual persisted queue, confirm manually,
+    // and send the original UUID AFTER the revision has already committed.
+    const restartedQueue = DurableTransitionQueue.open(queueStorage, queueScope);
+    expect(restartedQueue.revalidate(queueScope)).toBe(true);
+    expect(restartedQueue.get(httpCommandId)?.attempt).toBe("sent-unknown");
+    const retryDescriptor = restartedQueue.confirmSend(httpCommandId,true);
+    expect(retryDescriptor).toEqual(descriptor);
+    const httpReplay = await durableHttp(b,httpCommandId,retryDescriptor);
+    expect(httpReplay.status).toBe(200);
+    expect(httpReplay.data).toMatchObject({kind:"replay",ack:{id:durable.id,status:"em_atendimento",
+      statusRevision:httpPaused.statusRevision+1,assignedTeamId:team.id,replayed:true}});
+    expect(restartedQueue.acknowledge(httpCommandId,(httpReplay.data as {ack:DurableAck}).ack)).toBe(true);
+    expect(restartedQueue.items()).toHaveLength(0);
+    // A NEW UUID with the same stale revision must still fail CAS.
+    expect((await durableHttp(a,randomUUID())).status).toBe(409);
+    // Earlier receipt remains replayable over HTTP even after two later transitions.
+    const originalReplay=await durableHttp(a,durableCommand.commandId,{
+      expectedStatus:durableCommand.expectedStatus,expectedStatusRevision:durableCommand.expectedStatusRevision,
+      nextStatus:durableCommand.nextStatus,note:durableCommand.note,
+    });
+    expect(originalReplay.status).toBe(200);
+    expect(originalReplay.data).toMatchObject({kind:"replay",ack:{id:durable.id,status:"em_atendimento",
+      statusRevision:durableAccepted.statusRevision+1,replayed:true}});
     const [httpUnchanged]=await db.select().from(incidents).where(eq(incidents.id,durable.id));
     expect(httpUnchanged).toMatchObject({status:"em_atendimento",statusRevision:httpPaused.statusRevision+1});
     expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,durable.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(3);
@@ -1707,6 +1743,7 @@ async function pwaCase() {
       note:"Synthetic delayed write after revocation",
     })).rejects.toThrow(/expirada ou revogada/);
     await expect(transitionIncidentDurableLab(durableCommand)).rejects.toThrow(/expirada ou revogada/);
+    expect((await durableHttp(a,httpCommandId)).status).toBe(401);
     const [afterReplay]=await db.select().from(incidents).where(eq(incidents.id,occurrence.id));
     expect(afterReplay).toMatchObject({status:"em_atendimento",statusRevision:resumed.statusRevision});
     expect(await db.select().from(incidentEvents).where(and(
