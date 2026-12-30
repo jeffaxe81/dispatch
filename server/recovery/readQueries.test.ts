@@ -1,6 +1,6 @@
 import type { Connection } from "mysql2/promise";
 import { describe, expect, it, vi } from "vitest";
-import { executeRecoveryReadQuery } from "./readQueries";
+import { CRITICAL_TABLES, criticalTableCountSql, executeRecoveryReadQuery } from "./readQueries";
 
 const knownReads = [
   "SELECT COUNT(*) AS count FROM users",
@@ -19,6 +19,12 @@ const knownReads = [
 ];
 
 describe("allowlist fechada das leituras SQL de recuperação", () => {
+  it("resolve apenas tabelas críticas literais e recusa propriedades herdadas", () => {
+    expect(CRITICAL_TABLES.map(criticalTableCountSql)).toEqual(knownReads.slice(0,7));
+    for (const value of ["users; SELECT 1", "__proto__", "constructor", "unknown_table"]) {
+      expect(() => criticalTableCountSql(value as typeof CRITICAL_TABLES[number])).toThrow("Recovery critical table not allowed");
+    }
+  });
   it.each(knownReads)("preserva a consulta existente %s", async sql => {
     const query = vi.fn(async () => [[{ count: 3 }], []]);
     const connection = { query } as unknown as Pick<Connection, "query">;
