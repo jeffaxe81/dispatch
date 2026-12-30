@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { INCIDENT_STATUSES, type IncidentStatus } from "./operations";
+import { compileSafeFormPattern, matchesSafeFormPattern } from "./formPatternSafety";
 
 export const FORM_FIELD_TYPES = [
   "short_text", "long_text", "number", "currency", "date", "time", "date_time",
@@ -30,82 +31,6 @@ const textLimits = {
   maxLength: z.number().int().positive().max(100_000).optional(),
   pattern: z.string().max(500).optional(),
 };
-
-function isSafePattern(pattern: string) {
-  try {
-    new RegExp(pattern);
-  } catch {
-    return false;
-  }
-
-  let inClass = false;
-  const groups: Array<{ quantified: boolean; hasAlternation: boolean }> = [];
-  let previousAtomQuantified = false;
-  let lastAtomHasAlternation = false;
-  for (let index = 0; index < pattern.length; index += 1) {
-    const character = pattern[index];
-    if (character === "\\") {
-      index += 1;
-      previousAtomQuantified = false;
-      lastAtomHasAlternation = false;
-      continue;
-    }
-    if (character === "[") {
-      inClass = true;
-      previousAtomQuantified = false;
-      lastAtomHasAlternation = false;
-      continue;
-    }
-    if (character === "]" && inClass) {
-      inClass = false;
-      previousAtomQuantified = false;
-      lastAtomHasAlternation = false;
-      continue;
-    }
-    if (inClass) continue;
-    if (character === "(") {
-      if (pattern[index + 1] === "?") return false;
-      groups.push({ quantified: false, hasAlternation: false });
-      previousAtomQuantified = false;
-      lastAtomHasAlternation = false;
-      continue;
-    }
-    if (character === ")") {
-      const group = groups.pop();
-      if (!group) return false;
-      if (groups.length > 0 && group.hasAlternation) groups[groups.length - 1].hasAlternation = true;
-      previousAtomQuantified = group.quantified;
-      lastAtomHasAlternation = group.hasAlternation;
-      continue;
-    }
-    if (character === "*" || character === "+" || character === "?") {
-      if (previousAtomQuantified || lastAtomHasAlternation) return false;
-      previousAtomQuantified = true;
-      if (groups.length > 0) groups[groups.length - 1].quantified = true;
-      lastAtomHasAlternation = false;
-      continue;
-    }
-    if (character === "{") {
-      const end = pattern.indexOf("}", index + 1);
-      if (end === -1 || !/^\d+(,\d*)?$/.test(pattern.slice(index + 1, end))) return false;
-      if (previousAtomQuantified || lastAtomHasAlternation) return false;
-      previousAtomQuantified = true;
-      if (groups.length > 0) groups[groups.length - 1].quantified = true;
-      lastAtomHasAlternation = false;
-      index = end;
-      continue;
-    }
-    if (character === "|") {
-      if (groups.length > 0) groups[groups.length - 1].hasAlternation = true;
-      previousAtomQuantified = false;
-      lastAtomHasAlternation = false;
-      continue;
-    }
-    previousAtomQuantified = false;
-    lastAtomHasAlternation = false;
-  }
-  return !inClass && groups.length === 0;
-}
 
 const numericLimits = {
   min: z.number().finite().optional(),
@@ -178,7 +103,7 @@ export const formSchemaDefinitionSchema = z.object({
       keys.add(field.key);
     }
 
-    if ((field.type === "short_text" || field.type === "long_text" || field.type === "address") && field.pattern !== undefined && !isSafePattern(field.pattern)) {
+    if ((field.type === "short_text" || field.type === "long_text" || field.type === "address") && field.pattern !== undefined && !compileSafeFormPattern(field.pattern)) {
       ctx.addIssue({ code: "custom", path: ["fields", index, "pattern"], message: "Padrão regex inválido ou potencialmente inseguro." });
     }
     if ((field.type === "short_text" || field.type === "long_text" || field.type === "address") && field.minLength !== undefined && field.maxLength !== undefined && field.minLength > field.maxLength) {
@@ -250,7 +175,7 @@ function validateText(field: Extract<FormFieldDefinition, { type: "short_text" |
   if (field.minLength !== undefined && value.length < field.minLength) return false;
   if (field.maxLength !== undefined && value.length > field.maxLength) return false;
   if (field.pattern !== undefined) {
-    if (!isSafePattern(field.pattern) || !new RegExp(field.pattern).test(value)) return false;
+    if (!matchesSafeFormPattern(field.pattern, value)) return false;
   }
   return true;
 }

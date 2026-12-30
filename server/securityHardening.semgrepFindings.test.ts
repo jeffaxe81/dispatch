@@ -20,6 +20,20 @@ describe("Semgrep F07 — prototype-pollution-loop (tenantAwareAppRouter)", () =
     }
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
+
+  it("recusa colisão de prefixo sem alterar o objeto do procedimento", () => {
+    const original = { marker: true };
+    expect(() => nestedRecordFromProcedures({ a: original, "a.b": 2 })).toThrow(/inválido/);
+    expect(original).toEqual({ marker: true });
+  });
+
+  it("não substitui um namespace já montado por procedimento", () => {
+    expect(() => nestedRecordFromProcedures({ "a.b": 2, a: 1 })).toThrow(/inválido/);
+  });
+
+  it.each(["", "a..b", ".a", "a."])("recusa segmento vazio no caminho %s", path => {
+    expect(() => nestedRecordFromProcedures({ [path]: 1 })).toThrow(/inválido/);
+  });
 });
 
 describe("Semgrep F07 — unsafe-dynamic-method (formsRouter)", () => {

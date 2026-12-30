@@ -164,4 +164,51 @@ describe("D-008 form schema contract", () => {
       fields: [{ ...base.fields[0], pattern: "^(yes|no)$" }],
     }).success).toBe(true);
   });
+
+  it.each([
+    ["nested quantified group", "^((a+))+$"],
+    ["numeric backreference", "^(a)\\1$"],
+    ["multiple variable repetitions", "^a*a*b$"],
+    ["unanchored variable repetition", "a+b"],
+    ["alternate bypassing anchor", "^a$|b+c"],
+    ["excessive fixed repetition", "^a{100001}$"],
+    ["overflowing bound", "^a{1," + "9".repeat(320) + "}$"],
+    ["too many alternatives", "^(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)$"],
+  ])("bloqueia padrão com custo inseguro (%s) na definição e na resposta", (_name, pattern) => {
+    const schema = {
+      schemaVersion: 1 as const,
+      title: "Padrão",
+      fields: [{ id: "code", key: "codigo", type: "short_text" as const, label: "Código", required: true, pattern }],
+    };
+    expect(formSchemaDefinitionSchema.safeParse(schema).success).toBe(false);
+    expect(validateFormAnswers(schema, { codigo: "ab" }).success).toBe(false);
+  });
+
+  it.each([
+    ["^[A-Z]{2}-[0-9]+$", "AB-123"],
+    ["^\\d{4}-\\d{2}-\\d{2}$", "2026-12-29"],
+    ["^(yes|no)$", "yes"],
+    ["ABC", "xABCx"],
+    ["^[a\\]]+$", "a]"],
+    ["^.{1,100000}$", "abc"],
+  ])("preserva padrões simples compatíveis (%s)", (pattern, value) => {
+    const schema = {
+      schemaVersion: 1 as const,
+      title: "Padrão",
+      fields: [{ id: "code", key: "codigo", type: "short_text" as const, label: "Código", required: true, pattern }],
+    };
+    expect(formSchemaDefinitionSchema.safeParse(schema).success).toBe(true);
+    expect(validateFormAnswers(schema, { codigo: value }).success).toBe(true);
+  });
+
+  it("limita o comprimento de respostas com regex mesmo sem maxLength", () => {
+    const schema = {
+      schemaVersion: 1 as const,
+      title: "Padrão",
+      fields: [{ id: "code", key: "codigo", type: "long_text" as const, label: "Código", required: true, pattern: "^a+$" }],
+    };
+    expect(validateFormAnswers(schema, { codigo: "a".repeat(100_000) }).success).toBe(true);
+    expect(validateFormAnswers(schema, { codigo: "a".repeat(100_001) }).success).toBe(false);
+    expect(validateFormAnswers(schema, { codigo: "ab" }).success).toBe(false);
+  });
 });

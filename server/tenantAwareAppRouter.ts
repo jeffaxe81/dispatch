@@ -413,19 +413,32 @@ const unsafeRouterKey = (key: string) => key === "__proto__" || key === "prototy
 
 export function nestedRecordFromProcedures(procedures: Record<string, unknown>) {
   const record: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  const namespaces = new WeakSet<object>();
   for (const [path, procedure] of Object.entries(procedures)) {
     const parts = path.split(".");
     // Router paths with prototype keys would let a nested write reach
     // Object.prototype; such procedures are rejected instead.
-    if (parts.some(unsafeRouterKey)) throw new Error(`Caminho de procedimento inválido: ${path}`);
+    if (parts.some(part => !part || unsafeRouterKey(part))) throw new Error(`Caminho de procedimento inválido: ${path}`);
     let cursor: Record<string, unknown> = record;
     for (let index = 0; index < parts.length - 1; index += 1) {
       const part = parts[index];
-      const existing = Object.prototype.hasOwnProperty.call(cursor, part) ? cursor[part] : undefined;
-      if (!existing || typeof existing !== "object") cursor[part] = Object.create(null) as Record<string, unknown>;
-      cursor = cursor[part] as Record<string, unknown>;
+      if (Object.hasOwn(cursor, part)) {
+        const existing = cursor[part];
+        // Never descend into a procedure object supplied by the router itself.
+        if (typeof existing !== "object" || existing === null || !namespaces.has(existing)) {
+          throw new Error(`Caminho de procedimento inválido: ${path}`);
+        }
+        cursor = existing as Record<string, unknown>;
+      } else {
+        const child = Object.create(null) as Record<string, unknown>;
+        namespaces.add(child);
+        cursor[part] = child;
+        cursor = child;
+      }
     }
-    cursor[parts.at(-1)!] = procedure;
+    const leaf = parts.at(-1)!;
+    if (Object.hasOwn(cursor, leaf)) throw new Error(`Caminho de procedimento inválido: ${path}`);
+    cursor[leaf] = procedure;
   }
   return record;
 }
