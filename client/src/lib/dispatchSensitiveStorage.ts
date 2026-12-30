@@ -1,12 +1,8 @@
-import { DURABLE_EPOCH_KEY, DURABLE_QUEUE_KEY } from "./durableTransitionQueue";
-
 type LocalKeys = Pick<Storage, "length" | "key" | "removeItem">;
 
 const SENSITIVE_EXACT_KEYS = new Set([
   "axe-dispatch-local-user",
   "dispatch.activeOrganizationId",
-  DURABLE_QUEUE_KEY,
-  DURABLE_EPOCH_KEY,
 ]);
 const SENSITIVE_PREFIXES = [
   "dispatch.offline.",

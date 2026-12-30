@@ -2,7 +2,7 @@
 import React from "react";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { filterSlaOperationalRows, normalizeSlaAlertsSettings, slaOperationalSeverity, SlaAlertsWidgetView, type SlaAlertRow } from "./SlaAlertsWidget";
+import { filterSlaOperationalRows, slaOperationalSeverity, SlaAlertsWidgetView, type SlaAlertRow } from "./SlaAlertsWidget";
 
 const base: SlaAlertRow = {
   intentId: 11,
@@ -49,20 +49,5 @@ describe("D-012J J2 SlaAlertsWidget", () => {
   it("mostra estado vazio seguro sem eventos SLA operacionais", () => {
     render(<SlaAlertsWidgetView rows={[]} />);
     expect(screen.getByText(/nenhum alerta SLA operacional/i)).toBeTruthy();
-  });
-});
-
-describe("D-012J #130 SlaAlertsWidget settings contract", () => {
-  it("uses the Workflow SLA defaults and drops the legacy occurrence-age threshold", () => {
-    expect(normalizeSlaAlertsSettings(undefined)).toEqual({ limit: 50, eventKinds: [], deliveryStatuses: [] });
-    expect(normalizeSlaAlertsSettings({ riskMinutes: 15 })).toEqual({ limit: 50, eventKinds: [], deliveryStatuses: [] });
-    expect(normalizeSlaAlertsSettings({ limit: 100, eventKinds: ["reminder"], taskId: 3, assigneeUserId: 9 }))
-      .toEqual({ limit: 100, eventKinds: ["reminder"], deliveryStatuses: [], taskId: 3, assigneeUserId: 9 });
-  });
-
-  it("falls back to safe defaults for invalid persisted settings", () => {
-    expect(normalizeSlaAlertsSettings({ limit: 0 })).toEqual({ limit: 50, eventKinds: [], deliveryStatuses: [] });
-    expect(normalizeSlaAlertsSettings({ limit: 101, unknownKey: "x" })).toEqual({ limit: 50, eventKinds: [], deliveryStatuses: [] });
-    expect(normalizeSlaAlertsSettings("not-an-object")).toEqual({ limit: 50, eventKinds: [], deliveryStatuses: [] });
   });
 });

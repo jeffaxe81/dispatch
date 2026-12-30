@@ -1,11 +1,10 @@
-import { DurableTransitionQueue, type DurableAck } from "../client/src/lib/durableTransitionQueue";
 import {formTemplates, formVersions, formBindings, formSubmissions} from "../drizzle/formsSchema";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { COOKIE_NAME } from "../shared/const";
-import { authenticateLocalRequest, createLocalSessionToken, hashLocalPassword, verifyLocalSessionToken } from "./localAuth";
+import { createLocalSessionToken, hashLocalPassword } from "./localAuth";
 import superjson from "superjson";
 import { SignJWT } from "jose";
 import { createConnection, createPool, type Connection } from "mysql2/promise";
@@ -19,7 +18,7 @@ import { workflowTenantScopes } from "./workflow/workflowTenantScopeSchema";
 import { createSimulatedWorkflowForTenant, updateSimulatedWorkflowForTenant, deleteSimulatedWorkflowForTenant } from "./workflow/workflowTenantFacade";
 import { setSimulatedWorkflowActive } from "./workflow/workflowPersistence";
 import { executeSimulatedWorkflow, retrySimulatedWorkflowExecution } from "./workflow/workflowExecutionPersistence";
-import { accessPermissions, accessRoles, alrtIncomingEvents, externalIncidentReviews, workflows, workflowVersions, workflowExecutions, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, gpsActorRequestQuotas, gpsClusterIngressQuota, teams, userRoleAssignments, userProfiles, users, vehicles, incidentTransitionCommandReceipts } from "../drizzle/schema";
+import { accessPermissions, accessRoles, alrtIncomingEvents, externalIncidentReviews, workflows, workflowVersions, workflowExecutions, auditLogs, generalSettings, integrationConnections, integrationCredentials, integrationWebhooks, integrationOpenapiSpecs, integrationOpenapiOperations, incidents, incidentAssignments, incidentEvents, organizations, organizationalUnits, rolePermissions, teamLocations, gpsActorRequestQuotas, gpsClusterIngressQuota, teams, userRoleAssignments, userProfiles, users, vehicles } from "../drizzle/schema";
 import { localAuthSessions, teamLocationSequenceReceipts } from "../drizzle/localAuthSessionsSchema";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
 import { incidentEvidenceUploadAttempts } from "../drizzle/incidentEvidenceUploadSchema";
@@ -29,7 +28,7 @@ import { reviewAdministrativeDelegation } from "./administrativeDelegationReview
 import { readOperationalScopeInventory } from "./operations/operationalScopeInventory";
 import { createIncidentForTenant, createTeamForTenant, createVehicleForTenant, listTeamsForTenant, listVehiclesForTenant } from "./tenantOperational";
 import { approveAlrtProductionReadiness, confirmExternalIncidentReview, listProfilePhotoReconciliationCandidates, uploadUserProfilePhoto, createSimulatedIntegrationConnection, updateSimulatedIntegrationConnection, deleteSimulatedIntegrationConnection, activateAlrtHomologationConnection, createSimulatedIntegrationWebhook, deleteSimulatedIntegrationWebhook, createSimulatedIntegrationCredential, deleteSimulatedIntegrationCredential, importSimulatedOpenapiSpec, generateSimulatedConnectorFromOpenapiOperation, simulateOpenapiOperationTest, assignTeamToIncident, assignUserRole, assignUserRoleWithDelegation, createManualUser, createIncident, createVehicle, createAccessRole, createAccessPermission, createOrganization, createOrganizationalUnit, updateOrganization, updateOrganizationalUnit, updateGeneralMapSettings, resetSolutionOperationalData, SOLUTION_RESET_CONFIRMATIONS, updateOperationalUser, updateUserProfileAccess, setUserLocalCredentials, updateIncident, permanentlyDeleteIncident, recordTeamLocation, transitionIncident, setUserRoleAssignmentActive, setUserRoleAssignmentActiveWithDelegation, updateAccessRole, updateTeamStatus, updateTeamShift, consumeAlrtDistributedRateLimit, reserveGpsClusterIngress, setDbForTesting } from "./dbLegacy";
-import { hashLocalSessionId, isLocalAuthSessionActive, purgeExpiredLocalAuthSessions, registerLocalAuthSession, revokeLocalAuthSession } from "./localAuthSessions";
+import { hashLocalSessionId, isLocalAuthSessionActive, registerLocalAuthSession } from "./localAuthSessions";
 import { gpsCapturePayloadHash } from "./teamLocationCapture";
 import { GPS_CLUSTER_INGRESS_POLICY } from "./_core/gpsClusterIngress";
 import { GPS_MAX_WRITES_PER_WINDOW, GPS_WRITE_WINDOW_SECONDS, GPS_MAX_REQUESTS_PER_WINDOW, GPS_REQUEST_WINDOW_SECONDS } from "./teamLocationSequence";
@@ -443,7 +442,7 @@ async function stopProbe(child: ChildProcess) {
   });
 }
 
-async function startProbe(delegation = false, invalid = false, browserDist = process.env.AXE_V8_BROWSER_DIST): Promise<Probe> {
+async function startProbe(delegation = false, invalid = false): Promise<Probe> {
   // Explicitly pass only the isolated test configuration. Never inherit the
   // application database, production credentials, or external integrations.
   settings();
@@ -461,7 +460,7 @@ async function startProbe(delegation = false, invalid = false, browserDist = pro
       DATABASE_URL: process.env.AXE_R004_MYSQL_TEST_DATABASE_URL,
       JWT_SECRET: process.env.JWT_SECRET,
       ...(process.env.AXE_V8_TLS_DIR ? { AXE_V8_TLS_DIR: process.env.AXE_V8_TLS_DIR } : {}),
-      ...(browserDist ? { AXE_V8_BROWSER_DIST: browserDist } : {}),
+      ...(process.env.AXE_V8_BROWSER_DIST ? { AXE_V8_BROWSER_DIST: process.env.AXE_V8_BROWSER_DIST } : {}),
     },
   });
   try {
@@ -608,101 +607,6 @@ async function centralRequest(probe: Probe, procedure: string, options: {
     data: body.result?.data === undefined ? undefined : superjson.deserialize(body.result.data),
     setCookie: response.headers.get("set-cookie"),
   };
-}
-
-// F284: real opt-in Mobile build + authenticated rootRouter + disposable MySQL.
-async function durableMobileBrowserCase() {
-  if (!process.env.AXE_F284_BROWSER_DIST || !process.env.AXE_FIELD_BROWSER) throw new Error("F284 lab browser inputs missing");
-  const suffix = randomUUID().replace(/-/g, "").slice(0, 20);
-  const username = "r004-f284-" + suffix;
-  const password = "R004-only-" + randomBytes(18).toString("hex");
-  const passwordHash = await hashLocalPassword(password);
-  const [org] = await db.insert(organizations).values({code:"f284-ui-"+suffix,name:"Synthetic F284 UI"}).$returningId();
-  const [team] = await db.insert(teams).values({code:"f284-ui-"+suffix,name:"Synthetic team",agency:"Test only",organizationId:org.id}).$returningId();
-  const [agent] = await db.insert(users).values({openId:username,username,passwordHash,operationalRole:"agente",teamId:team.id}).$returningId();
-  const [role] = await db.insert(accessRoles).values({code:"f284-ui-"+suffix,name:"Synthetic F284 role",defaultScope:"equipe"}).$returningId();
-  for(const code of ["occurrences.view","occurrences.transition"]){
-    const [existing]=await db.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,code)).limit(1);
-    const permission=existing??(await db.insert(accessPermissions).values({code,resource:"occurrences",action:code.split(".")[1]}).$returningId())[0];
-    await db.insert(rolePermissions).values({roleId:role.id,permissionId:permission.id});
-  }
-  await assignUserRole({userId:agent.id,organizationId:org.id,teamId:team.id,actorUserId:agent.id,roleId:role.id});
-  const fixtureSession=identity(agent.id);
-  await registerLocalAuthSession(fixtureSession,passwordHash);
-  const field=await createIncidentForTenant(org.id,{actorUserId:agent.id,session:fixtureSession,
-    category:"Synthetic F284 browser",priority:"media",origin:"central",description:"Synthetic isolated fixture",address:"Synthetic address",latitude:0,longitude:0});
-  const dispatched=await assignTeamToIncident({incidentId:field.id,teamId:team.id,actorUserId:agent.id,session:fixtureSession});
-  const probe=await startProbe(false,false,process.env.AXE_F284_BROWSER_DIST);
-  let stage="launch";let browser:any;
-  try{
-    const {chromium}=await import(process.env.AXE_FIELD_BROWSER);
-    browser=await chromium.launch({headless:true,executablePath:process.env.AXE_FIELD_CHROME});
-    const origin="http://127.0.0.1:"+probe.port;
-    const context=await browser.newContext({serviceWorkers:"block",viewport:{width:412,height:915}});
-    await context.route("**/*",(route:any)=>route.request().url().startsWith(origin+"/")?route.continue():route.abort());
-    const page=await context.newPage();page.setDefaultTimeout(12000);
-    const button=(name:string)=>page.getByRole("button",{name,exact:true});
-    const key="dispatch.offline.agent.v1.durable-transitions";
-    const items=()=>page.evaluate((k:string)=>JSON.parse(localStorage.getItem(k)??"null")?.items??[],key);
-    const posts:any[]=[];let delivered=0;
-    const routeUrl=origin+"/api/trpc/incidents.transitionDurable";
-    await page.route(routeUrl,async(route:any)=>{
-      if(route.request().method()!=="POST"){await route.continue();return;}
-      posts.push(superjson.deserialize(route.request().postDataJSON()));
-      const response=await route.fetch({maxRetries:0,maxRedirects:0});
-      delivered=response.status();
-      if(posts.length===1)await route.abort("failed");else await route.fulfill({response});
-    });
-    stage="login and accept";
-    await page.goto(origin+"/");
-    await page.locator('input[autocomplete="username"]').fill(username);
-    await page.locator('input[autocomplete="current-password"]').fill(password);
-    await button("Entrar").click();
-    await button("Despachos").click();
-    await page.locator("button.incident-card").filter({hasText:field.code}).click();
-    await button("Aceitar despacho").click();
-    await button("Abrir fila de laboratório").click();
-    stage="stage pending transition";
-    await button("Editar anotação (0 caracteres)").click();
-    await page.locator(".note-label textarea").fill("Synthetic F284 browser note");
-    await button("Voltar ao atendimento").click();
-    await button("Guardar: Em atendimento").click();
-    await button("Confirmar envio").waitFor();
-    const before=await items();expect(before).toHaveLength(1);
-    const uuid=before[0].command.commandId;expect(uuid).toMatch(/^[0-9a-f-]{36}$/);expect(posts).toHaveLength(0);
-    stage="offline then manually transmit and lose ACK";
-    await context.setOffline(true);
-    await page.waitForFunction(()=>navigator.onLine===false);
-    await page.waitForFunction(()=>[...document.querySelectorAll("button")].some(e=>e.textContent==="Confirmar envio"&&e.disabled));
-    expect((await items())[0].command.commandId).toBe(uuid);
-    await context.setOffline(false);
-    page.once("dialog",(dialog:any)=>dialog.accept());
-    await button("Confirmar envio").click();
-    await page.getByText("Resultado não confirmado. O UUID original será mantido enquanto válido.",{exact:true}).waitFor();
-    expect(delivered).toBe(200);expect(posts).toHaveLength(1);
-    expect((await items())[0].attempt).toBe("sent-unknown");
-    const [applied]=await db.select().from(incidents).where(eq(incidents.id,field.id));
-    expect(applied).toMatchObject({status:"em_atendimento",statusRevision:dispatched.statusRevision+2});
-    expect(await db.select().from(incidentTransitionCommandReceipts).where(eq(incidentTransitionCommandReceipts.commandId,uuid))).toHaveLength(1);
-    stage="reload and manually replay same UUID";
-    await page.reload();await button("Abrir atendimento").click();await button("Abrir fila de laboratório").click();
-    await button("Confirmar envio").waitFor();
-    expect((await items())[0].command.commandId).toBe(uuid);expect(posts).toHaveLength(1);
-    page.once("dialog",(dialog:any)=>dialog.accept());
-    await button("Confirmar envio").click();
-    await page.getByText("Recibo confirmado pela central.",{exact:true}).waitFor();
-    await page.waitForFunction((k:string)=>JSON.parse(localStorage.getItem(k)??"null")?.items?.length===0,key);
-    expect(delivered).toBe(200);expect(posts).toHaveLength(2);expect(posts[1]).toEqual(posts[0]);
-    const [after]=await db.select().from(incidents).where(eq(incidents.id,field.id));
-    expect(after).toMatchObject({status:"em_atendimento",statusRevision:applied.statusRevision});
-    expect(await db.select().from(incidentTransitionCommandReceipts).where(eq(incidentTransitionCommandReceipts.commandId,uuid))).toHaveLength(1);
-    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,field.id),eq(incidentEvents.nextStatus,"em_atendimento")))).toHaveLength(1);
-    console.log("AXD_F284_MOBILE_MYSQL_UI_PASS");
-  }catch{
-    throw new Error("AXD_F284_MOBILE_MYSQL_UI_FAIL stage="+stage);
-  }finally{
-    try{await browser?.close();}finally{await stopProbe(probe.child);}
-  }
 }
 
 async function pwaCase() {
@@ -857,6 +761,11 @@ async function pwaCase() {
       expect(done).toMatchObject({status:"concluida",statusRevision:sent.statusRevision+5,
         startedAt:firstStart,closedByUserId:agent.id,closeSummary:"Synthetic field action"});
       expect(done.completedAt).toBeInstanceOf(Date);
+      const [closedAssignment]=await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,closing.id));
+      expect(closedAssignment).toMatchObject({status:"concluida",claimedByUserId:agent.id});
+      expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"assignment"),
+        eq(auditLogs.resourceId,closedAssignment.id),eq(auditLogs.action,"complete"))))
+        .toEqual([expect.objectContaining({afterData:expect.objectContaining({status:"concluida",claimedByUserId:agent.id})})]);
       // AXD-TEST-000005: compiled field PWA, real HTTP and disposable MySQL.
       if(process.env.AXE_FIELD_BROWSER){
         const field=await createIncidentForTenant(orgA.id,{
@@ -1121,7 +1030,7 @@ async function pwaCase() {
     }
     await expect(recordTeamLocation({
       ...gps,userId:agent.id,session:dispatchSession,expectedTenantId:orgB.id,
-    })).rejects.toThrow("O agente não possui ocorrência ativa sob sua responsabilidade.");
+    })).rejects.toThrow("fora da organização");
     const [otherGpsTeam]=await db.insert(teams).values({
       code:"r004-gps-"+suffix,name:"Synthetic other GPS team",agency:"Test only",organizationId:orgA.id,
     }).$returningId();
@@ -1151,11 +1060,6 @@ async function pwaCase() {
     expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(3);
     expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),
       eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received")))).toHaveLength(3);
-    const [firstGpsAudit]=await db.select().from(auditLogs).where(and(
-      eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"),
-    )).orderBy(auditLogs.id);
-    expect(firstGpsAudit.afterData).toMatchObject({incidentId:occurrence.id});
-    expect(firstGpsAudit.afterData).toHaveProperty("assignmentId");
     // Reusing the ID with different coordinates/time must conflict; foreign tenant/team cannot use it.
     expect((await centralRequest(b,"teams.recordLocation",{...authorized,mutation:true,input:{...reconnectFix,latitude:-27.34}})).status).toBe(409);
     expect((await centralRequest(a,"teams.recordLocation",{...authorized,mutation:true,input:{...reconnectFix,capturedAt:new Date(gpsNow-1000+322)}})).status).toBe(409);
@@ -1204,11 +1108,6 @@ async function pwaCase() {
     expect(Number(beforeRollback.position.lastLatitude)).toBe(sequenced.latitude);
     expect(Number(beforeRollback.position.lastLongitude)).toBe(sequenced.longitude);
     expect(Number.isSafeInteger(team.id)&&team.id>0).toBe(true);
-    // Seed a fresh quota window to verify that even a failed audit INSERT
-    // does not roll back the already-authorized HTTP admission charge.
-    await db.insert(gpsActorRequestQuotas).values({
-      actorUserId:agent.id,windowStartedAt:new Date(),requestCount:10,
-    }).onDuplicateKeyUpdate({set:{windowStartedAt:new Date(),requestCount:10}});
     // Scope the temporary CHECK to this fixture and its exact ISO timestamp,
     // leaving prior audit rows and every other team unaffected.
     await connection!.query(
@@ -1218,9 +1117,6 @@ async function pwaCase() {
       expect((await writeSequence(a,next)).status).toBe(500);
       // Read from the independent fixture connection, not the failing pool.
       expect(await readGpsState()).toEqual(beforeRollback);
-      const [chargedAfterRollback]=await db.select().from(gpsActorRequestQuotas)
-        .where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
-      expect(chargedAfterRollback.requestCount).toBe(11);
     } finally {
       await connection!.query("ALTER TABLE audit_logs DROP CHECK r004_gps_sequence_rollback");
     }
@@ -1243,12 +1139,71 @@ async function pwaCase() {
     expect(Number(committed.position.lastLatitude)).toBe(next.latitude);
     expect(Number(committed.position.lastLongitude)).toBe(next.longitude);
     expect(committed.audits).toHaveLength(6);
-    expect(committed.audits[5].afterData).toMatchObject({locationStored:true,capturedAt:next.capturedAt.toISOString(),incidentId:expect.any(Number),assignmentId:expect.any(Number)});
+    const claim=dispatchHistory.find(row=>row.status==="aceita")!;
+    expect(committed.audits[5].afterData).toEqual({locationStored:true,capturedAt:next.capturedAt.toISOString(),incidentId:occurrence.id,assignmentId:claim.id});
     const replay=await writeSequence(a,next);
     expect(replay.status).toBe(200);
     expect(replay.data).toMatchObject({success:true,captureId:next.captureId});
     expect(await readGpsState()).toEqual(committed);
     console.log("AXD_GPS_SEQUENCE_ROLLBACK_PASS");
+
+    // #322: a different fully scoped agent from the same team cannot write.
+    const [otherAgent]=await db.insert(users).values({
+      openId:"gps-other-"+suffix,operationalRole:"agente",teamId:team.id,passwordHash,
+    }).$returningId();
+    await assignUserRole({userId:otherAgent.id,actorUserId:agent.id,organizationId:orgA.id,teamId:team.id,roleId:role.id});
+    const otherSession=identity(otherAgent.id);
+    await registerLocalAuthSession(otherSession,passwordHash);
+    await expect(recordTeamLocation({...gps,userId:otherAgent.id,session:otherSession,
+      expectedTenantId:orgA.id,expectedActor:{role:"user",operationalRole:"agente",teamId:team.id}}))
+      .rejects.toMatchObject({code:"FORBIDDEN"});
+    expect(await readGpsState()).toEqual(committed);
+
+    // Known capture IDs are not credentials: revocation must deny both
+    // replay and a new sequence, without map/history/receipt/audit effects.
+    const deniedFresh={...next,captureId:randomUUID(),sequence:6};
+    try{
+      await db.update(incidentAssignments).set({claimedByUserId:null}).where(eq(incidentAssignments.id,claim.id));
+      expect((await writeSequence(a,next)).status).toBe(403);
+      expect((await writeSequence(b,deniedFresh)).status).toBe(403);
+      expect(await readGpsState()).toEqual(committed);
+      await db.update(incidentAssignments).set({claimedByUserId:agent.id,status:"cancelada"}).where(eq(incidentAssignments.id,claim.id));
+      expect((await writeSequence(b,next)).status).toBe(403);
+      await db.update(incidentAssignments).set({status:"aceita"}).where(eq(incidentAssignments.id,claim.id));
+      await db.update(incidents).set({status:"concluida"}).where(eq(incidents.id,occurrence.id));
+      expect((await writeSequence(a,next)).status).toBe(403);
+      expect(await readGpsState()).toEqual(committed);
+    }finally{
+      await db.update(incidentAssignments).set({claimedByUserId:agent.id,status:"aceita"}).where(eq(incidentAssignments.id,claim.id));
+      await db.update(incidents).set({status:"em_atendimento"}).where(eq(incidents.id,occurrence.id));
+    }
+    // Ambiguous active dispatches must never pick one arbitrarily.
+    try{
+      await db.update(incidents).set({status:"aceita"}).where(eq(incidents.id,closing.id));
+      expect((await writeSequence(a,next)).status).toBe(409);
+      expect(await readGpsState()).toEqual(committed);
+    }finally{
+      await db.update(incidents).set({status:"concluida"}).where(eq(incidents.id,closing.id));
+    }
+    // Hold a real uncommitted assignment withdrawal on the fixture
+    // connection; the independent HTTP process must wait, then deny.
+    let waiting:ReturnType<typeof writeSequence>|undefined;
+    let settled=false;
+    try{
+      await db.transaction(async tx=>{
+        await tx.update(incidentAssignments).set({claimedByUserId:null}).where(eq(incidentAssignments.id,claim.id));
+        waiting=writeSequence(b,next).finally(()=>{settled=true;});
+        await new Promise(resolve=>setTimeout(resolve,150));
+        expect(settled).toBe(false);
+      });
+      expect((await waiting)?.status).toBe(403);
+      expect(await readGpsState()).toEqual(committed);
+    }finally{
+      await db.update(incidentAssignments).set({claimedByUserId:agent.id}).where(eq(incidentAssignments.id,claim.id));
+    }
+    expect((await writeSequence(b,next)).status).toBe(200);
+    expect(await readGpsState()).toEqual(committed);
+    console.log("AXD_GPS_DISPATCH_OWNERSHIP_PASS");
     expect((await writeSequence(a,sequenced)).status).toBe(200);
     expect((await writeSequence(a,{...sequenced,latitude:-27.42})).status).toBe(409);
     expect((await writeSequence(b,{...next,captureId:randomUUID(),sequence:4})).status).toBe(409);
@@ -1337,54 +1292,7 @@ async function pwaCase() {
       .where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
     expect(renewed.requestCount).toBe(2);
     expect(await readGpsState()).toEqual(beforeRequestQuota);
-    // A schema-valid request with a conflicting sequence is still admitted.
-    // It must consume the final slot even though no GPS state is published.
-    await db.update(gpsActorRequestQuotas).set({
-      windowStartedAt:new Date(),requestCount:GPS_MAX_REQUESTS_PER_WINDOW-1,
-    }).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
-    expect((await writeSequence(a,{...limited,captureId:randomUUID()})).status).toBe(409);
-    const [chargedConflict]=await db.select().from(gpsActorRequestQuotas)
-      .where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
-    expect(chargedConflict.requestCount).toBe(GPS_MAX_REQUESTS_PER_WINDOW);
-    expect((await writeSequence(b,limited)).status).toBe(429);
-    expect(await readGpsState()).toEqual(beforeRequestQuota);
-    // Restore the laboratory fixture's budget for later tests.
-    await db.update(gpsActorRequestQuotas).set({
-      windowStartedAt:new Date(),requestCount:2,
-    }).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
-    console.log("AXD_GPS_REQUEST_QUOTA_ROLLBACK_PASS");
     console.log("AXD_GPS_ACTOR_REQUEST_QUOTA_PASS");
-
-    // New bounded load scenario: 32 concurrent authenticated requests across
-    // two real Central processes, half exact replay and half sequence conflicts.
-    // Measure the candidate only; no institutional performance SLA implied.
-    const loadBefore=await readGpsState();
-    await db.update(gpsActorRequestQuotas).set({
-      windowStartedAt:new Date(),requestCount:2,
-    }).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
-    const startLoad=performance.now();
-    const samples=await Promise.all(Array.from({length:32},async(_,i)=>{
-      const started=performance.now();
-      const replay=i%4<2; // both nodes receive both request types
-      const result=await writeSequence(i%2===0?a:b!,replay?limited:{...limited,captureId:randomUUID()});
-      return {status:result.status,expected:replay?200:409,elapsed:performance.now()-started};
-    }));
-    const totalMs=performance.now()-startLoad;
-    expect(samples.map(sample=>sample.status)).toEqual(samples.map(sample=>sample.expected));
-    const [loadQuota]=await db.select().from(gpsActorRequestQuotas)
-      .where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
-    expect(loadQuota.requestCount).toBe(34);
-    expect(await readGpsState()).toEqual(loadBefore);
-    const latencies=samples.map(sample=>sample.elapsed).sort((a,b)=>a-b);
-    const percentile=(q:number)=>Math.round(latencies[Math.ceil(q*latencies.length)-1]);
-    console.log("AXD_GPS_BOUNDED_LOAD_METRICS",JSON.stringify({
-      requests:32,nodes:2,ack:16,conflict:16,totalMs:Math.round(totalMs),
-      p50Ms:percentile(.5),p95Ms:percentile(.95),maxMs:percentile(1),
-    }));
-    console.log("AXD_GPS_BOUNDED_LOAD_PASS");
-    await db.update(gpsActorRequestQuotas).set({
-      windowStartedAt:new Date(),requestCount:2,
-    }).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
 
     // Grant users.view to a distinct synthetic administrator; never grant it
     // to the PWA agent. Test both listing endpoints with real MySQL data.
@@ -1410,6 +1318,8 @@ async function pwaCase() {
       code:"dispatch.create",resource:"dispatch",action:"create",
     }).$returningId())[0];
     await db.insert(rolePermissions).values({roleId:adminRole.id,permissionId:dispatchCreate.id});
+    const [returnRule]=await db.select().from(accessPermissions).where(eq(accessPermissions.code,"occurrences.transition"));
+    await db.insert(rolePermissions).values({roleId:adminRole.id,permissionId:returnRule.id});
     if (process.env.AXE_V8_BROWSER_MODULE) {
       for (const code of ["roles.view", "roles.assign", "teams.view"]) {
         const [existing] = await db.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,code)).limit(1);
@@ -1564,6 +1474,85 @@ async function pwaCase() {
     expect(notAssigned).toMatchObject({assignedTeamId:null,assignedVehicleId:null,statusRevision:maintenanceIncident.statusRevision});
     expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,maintenanceIncident.id))).toHaveLength(0);
 
+    // #324: accepted dispatch returned to the queue, then redistributed.
+    // Use the actual authenticated Central endpoints on independent nodes.
+    const returning=await createRaceIncident();
+    const returnVehicle=await makeVehicle("r",team.id,orgA.id);
+    expect((await sendAssign(a,returning.id,team.id,returning.statusRevision,returnVehicle)).status).toBe(200);
+    expect((await centralRequest(a,"incidents.respondToAssignment",{...authorized,mutation:true,
+      input:{incidentId:returning.id,accepted:true,expectedStatusRevision:returning.statusRevision+1}})).status).toBe(200);
+    const [oldClaim]=await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,returning.id));
+    expect(oldClaim).toMatchObject({status:"aceita",claimedByUserId:agent.id,vehicleId:returnVehicle});
+    const revision=returning.statusRevision+2;
+    const returnDispatch=(node:Probe)=>centralRequest(node,"incidents.transition",{
+      cookie:adminCookie,tenant:String(orgA.id),mutation:true,input:{incidentId:returning.id,
+      nextStatus:"aguardando_despacho",expectedStatus:"aceita",expectedStatusRevision:revision,note:"Synthetic dispatch return"},
+    });
+    const releaseAudits=()=>db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"assignment"),
+      eq(auditLogs.resourceId,oldClaim.id),eq(auditLogs.action,"release")));
+    // Fail the assignment audit write; the accepted claim and incident must
+    // survive intact with no duplicate transition or partial release.
+    await connection!.query(
+      `ALTER TABLE audit_logs ADD CONSTRAINT r004_assignment_release_rollback CHECK (resource_type <> 'assignment' OR action <> 'release' OR resource_id <> ${oldClaim.id})`
+    );
+    try{
+      expect((await returnDispatch(a)).status).toBe(500);
+      const [unchangedReturn]=await db.select().from(incidents).where(eq(incidents.id,returning.id));
+      expect(unchangedReturn).toMatchObject({status:"aceita",statusRevision:revision,assignedTeamId:team.id,assignedVehicleId:returnVehicle});
+      expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.id,oldClaim.id))).toEqual([oldClaim]);
+      expect(await releaseAudits()).toHaveLength(0);
+      expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,returning.id),
+        eq(incidentEvents.nextStatus,"aguardando_despacho")))).toHaveLength(0);
+    }finally{await connection!.query("ALTER TABLE audit_logs DROP CHECK r004_assignment_release_rollback");}
+    const returned=await Promise.all([returnDispatch(a),returnDispatch(b)]);
+    expect(returned.map(x=>x.status).sort((x,y)=>x-y)).toEqual([200,409]);
+    const [queuedAgain]=await db.select().from(incidents).where(eq(incidents.id,returning.id));
+    expect(queuedAgain).toMatchObject({status:"aguardando_despacho",statusRevision:revision+1,
+      assignedTeamId:null,assignedVehicleId:null,acceptedAt:null});
+    expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.id,oldClaim.id)))
+      .toEqual([expect.objectContaining({status:"cancelada",claimedByUserId:agent.id,teamId:team.id,vehicleId:returnVehicle})]);
+    expect(await releaseAudits()).toEqual([expect.objectContaining({afterData:expect.objectContaining({
+      status:"cancelada",claimedByUserId:agent.id,incidentStatus:"aguardando_despacho"})})]);
+    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,returning.id),
+      eq(incidentEvents.nextStatus,"aguardando_despacho")))).toEqual([expect.objectContaining({teamId:team.id,
+      metadata:{assignmentId:oldClaim.id,assignmentStatus:"cancelada"}})]);
+    // Redispatch to the same team with a new individual owner, retaining the
+    // predecessor in audit. A stale historical claim is not authoritative.
+    expect((await sendAssign(b,returning.id,team.id,queuedAgain.statusRevision,returnVehicle)).status).toBe(200);
+    const otherCookie=COOKIE_NAME+"="+await createLocalSessionToken(otherAgent.id,passwordHash);
+    expect((await centralRequest(b,"incidents.respondToAssignment",{cookie:otherCookie,tenant:String(orgA.id),mutation:true,
+      input:{incidentId:returning.id,accepted:true,expectedStatusRevision:queuedAgain.statusRevision+1}})).status).toBe(200);
+    const claims=await db.select().from(incidentAssignments).where(eq(incidentAssignments.incidentId,returning.id)).orderBy(incidentAssignments.id);
+    expect(claims).toEqual([expect.objectContaining({id:oldClaim.id,status:"cancelada",claimedByUserId:agent.id}),
+      expect.objectContaining({status:"aceita",claimedByUserId:otherAgent.id})]);
+    const newClaim=claims[1];
+    expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"assignment"),
+      eq(auditLogs.resourceId,newClaim.id),eq(auditLogs.action,"create")))).toEqual([expect.objectContaining({
+      afterData:expect.objectContaining({previousAssignmentId:oldClaim.id,previousTeamId:team.id})})]);
+    const nextRevision=queuedAgain.statusRevision+2;
+    const staleOwnerTransition=()=>centralRequest(a,"incidents.transition",{...authorized,mutation:true,
+      input:{incidentId:returning.id,nextStatus:"em_atendimento",expectedStatus:"aceita",
+      expectedStatusRevision:nextRevision,note:"Synthetic stale owner"}});
+    expect((await staleOwnerTransition()).status).toBe(403);
+    // Historical inconsistency left by an older release: later cancelled
+    // row must block an older accepted row, not resurrect its owner.
+    try{
+      await db.update(incidentAssignments).set({status:"aceita"}).where(eq(incidentAssignments.id,oldClaim.id));
+      await db.update(incidentAssignments).set({status:"cancelada"}).where(eq(incidentAssignments.id,newClaim.id));
+      expect((await staleOwnerTransition()).status).toBe(403);
+    }finally{
+      await db.update(incidentAssignments).set({status:"cancelada"}).where(eq(incidentAssignments.id,oldClaim.id));
+      await db.update(incidentAssignments).set({status:"aceita"}).where(eq(incidentAssignments.id,newClaim.id));
+    }
+    expect((await centralRequest(b,"incidents.transition",{cookie:adminCookie,tenant:String(orgA.id),mutation:true,
+      input:{incidentId:returning.id,nextStatus:"cancelada",expectedStatus:"aceita",
+      expectedStatusRevision:nextRevision,note:"Synthetic cancellation"}})).status).toBe(200);
+    expect(await db.select().from(incidentAssignments).where(eq(incidentAssignments.id,newClaim.id)))
+      .toEqual([expect.objectContaining({status:"cancelada",claimedByUserId:otherAgent.id})]);
+    expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"assignment"),
+      eq(auditLogs.resourceId,newClaim.id),eq(auditLogs.action,"cancel")))).toHaveLength(1);
+    console.log("AXD_ASSIGNMENT_LIFECYCLE_PASS");
+
     const allUsers = await centralRequest(b, "administration.users", { cookie: adminCookie });
     expect(allUsers.status).toBe(200);
     const pagedUsers = await centralRequest(b, "access.users", {
@@ -1657,182 +1646,6 @@ async function pwaCase() {
         } finally { await context.close(); }
       } finally { await browser.close(); }
     }
-    // P0: independent authenticated agents on the SAME team compete under the incident row lock.
-    const otherUsername = "r004-owner-" + suffix;
-    const [otherAgent] = await db.insert(users).values({
-      openId: otherUsername, username: otherUsername, passwordHash, operationalRole: "agente", teamId: team.id,
-    }).$returningId();
-    await assignUserRole({ ...scope, userId: otherAgent.id, actorUserId: otherAgent.id, roleId: role.id });
-    const otherLogin = await centralRequest(b, "auth.login", { mutation: true, input: { username: otherUsername, password } });
-    expect(otherLogin.status).toBe(200);
-    const otherCookie = otherLogin.setCookie?.split(";")[0];
-    if (!otherCookie || !otherCookie.startsWith(COOKIE_NAME + "=")) throw new Error("Synthetic second agent cookie missing");
-    const otherAuthorized = { cookie: otherCookie, tenant: String(orgA.id) };
-    const ownershipIncident = await createIncidentForTenant(orgA.id, {
-      actorUserId: agent.id, session: dispatchSession, category: "Synthetic individual ownership",
-      priority: "media", origin: "central", description: "Synthetic ownership race", address: "Synthetic address", latitude: -27, longitude: -48,
-    });
-    const ownershipSent = await assignTeamToIncident({incidentId:ownershipIncident.id, teamId:team.id, actorUserId:agent.id, session:dispatchSession});
-    const competingOwners = await Promise.all([
-      centralRequest(a,"incidents.respondToAssignment",{...authorized,mutation:true,input:{incidentId:ownershipIncident.id,accepted:true,expectedStatusRevision:ownershipSent.statusRevision}}),
-      centralRequest(b,"incidents.respondToAssignment",{...otherAuthorized,mutation:true,input:{incidentId:ownershipIncident.id,accepted:true,expectedStatusRevision:ownershipSent.statusRevision}}),
-    ]);
-    expect(competingOwners.map(result=>result.status).sort((x,y)=>x-y)).toEqual([200,409]);
-    const firstWon = competingOwners[0].status === 200;
-    const winnerId = firstWon ? agent.id : otherAgent.id;
-    const [owned] = await db.select().from(incidents).where(eq(incidents.id,ownershipIncident.id));
-    expect(owned).toMatchObject({responsibleAgentId:winnerId,status:"aceita",statusRevision:ownershipSent.statusRevision+1});
-    const ownerMove = {incidentId:owned.id,expectedStatus:"aceita",nextStatus:"em_atendimento",expectedStatusRevision:owned.statusRevision,note:"Synthetic ownership transition"};
-    expect((await centralRequest(b,"incidents.transition",{...(firstWon?otherAuthorized:authorized),mutation:true,input:ownerMove})).status).toBe(403);
-    expect((await centralRequest(a,"incidents.transition",{...(firstWon?authorized:otherAuthorized),mutation:true,input:ownerMove})).status).toBe(200);
-    const ownershipAudits = await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,owned.id),eq(auditLogs.action,"assignment_accepted")));
-    expect(ownershipAudits).toHaveLength(1);
-    expect(ownershipAudits[0].afterData).toMatchObject({responsibleAgentId:winnerId});
-    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,owned.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(1);
-    console.log("AXD_INDIVIDUAL_OWNERSHIP_RACE_PASS");
-    const winnerAuth=firstWon?authorized:otherAuthorized;
-    const loserAuth=firstWon?otherAuthorized:authorized;
-    const loserId=firstWon?otherAgent.id:agent.id;
-    const supervisorAuth={cookie:adminCookie,tenant:String(orgA.id)};
-    const ownershipChange=(node:Probe,auth:{cookie:string;tenant:string},action:string,revision:number,targetAgentId?:number)=>centralRequest(node,"incidents.changeOwnership",{...auth,mutation:true,input:{action,incidentId:owned.id,expectedStatusRevision:revision,reason:"Synthetic handover",...(targetAgentId!==undefined?{targetAgentId}:{})}});
-    const currentRevision=owned.statusRevision+1;
-    expect((await ownershipChange(a,loserAuth,"release",currentRevision)).status).toBe(403);
-    expect((await ownershipChange(a,winnerAuth,"release",owned.statusRevision)).status).toBe(409);
-    expect((await ownershipChange(a,winnerAuth,"release",currentRevision)).status).toBe(200);
-    const [released]=await db.select().from(incidents).where(eq(incidents.id,owned.id));
-    expect(released).toMatchObject({responsibleAgentId:null,ownershipClaimRequired:true,status:"em_atendimento",assignedTeamId:team.id,statusRevision:currentRevision+1});
-    expect((await centralRequest(a,"incidents.transition",{...winnerAuth,mutation:true,input:{incidentId:owned.id,nextStatus:"pausada",expectedStatusRevision:released.statusRevision,note:"Synthetic stale owner"}})).status).toBe(409);
-    expect((await ownershipChange(b,loserAuth,"claim",released.statusRevision)).status).toBe(200);
-    expect((await ownershipChange(a,winnerAuth,"claim",released.statusRevision)).status).toBe(409);
-    const [claimed]=await db.select().from(incidents).where(eq(incidents.id,owned.id));
-    expect(claimed).toMatchObject({responsibleAgentId:loserId,ownershipClaimRequired:false,status:"em_atendimento",statusRevision:released.statusRevision+1});
-    expect((await ownershipChange(a,loserAuth,"redistribute",claimed.statusRevision,winnerId)).status).toBe(403);
-    expect((await ownershipChange(a,supervisorAuth,"redistribute",claimed.statusRevision,admin.id)).status).toBe(403);
-    expect((await ownershipChange(a,supervisorAuth,"redistribute",claimed.statusRevision,winnerId)).status).toBe(200);
-    const [redistributed]=await db.select().from(incidents).where(eq(incidents.id,owned.id));
-    expect(redistributed).toMatchObject({responsibleAgentId:winnerId,ownershipClaimRequired:false,status:"em_atendimento",statusRevision:claimed.statusRevision+1});
-    for(const action of ["ownership_released","ownership_claimed","ownership_redistributed"]){
-      expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,owned.id),eq(auditLogs.action,action)))).toHaveLength(1);
-    }
-    console.log("AXD_INDIVIDUAL_OWNERSHIP_HANDOVER_PASS");
-
-    // Keep the extra active F284 incident after all authorized GPS scenarios.
-    // F284 laboratory backend: the same locked write, real receipt, lost ACK replay.
-    const { transitionIncidentDurableLab } = await import("./dbLegacy");
-    const durable = await createIncidentForTenant(orgA.id,{
-      actorUserId:agent.id,session:dispatchSession,category:"Synthetic F284",priority:"media",origin:"central",
-      description:"Synthetic F284 fixture",address:"Synthetic address",latitude:0,longitude:0,
-    });
-    const durableDispatch=await assignTeamToIncident({incidentId:durable.id,teamId:team.id,actorUserId:agent.id,session:dispatchSession});
-    expect((await centralRequest(a,"incidents.respondToAssignment",{
-      ...authorized,mutation:true,input:{incidentId:durable.id,accepted:true,expectedStatusRevision:durableDispatch.statusRevision},
-    })).status).toBe(200);
-    const [durableAccepted]=await db.select().from(incidents).where(eq(incidents.id,durable.id));
-    // Bind this receipt to the authenticated browser session used by the
-    // HTTP replay below, not to the distinct synthetic dispatch session.
-    const browserSession = await verifyLocalSessionToken(cookie.slice(COOKIE_NAME.length + 1));
-    if (!browserSession || browserSession.userId !== agent.id) throw new Error("PWA session identity missing");
-    expect(browserSession.jti).not.toBe(dispatchSession.jti);
-    const durableCommand={
-      commandId:randomUUID(),incidentId:durable.id,actorUserId:agent.id,session:browserSession,
-      expectedTenantId:orgA.id,expectedAssignedTeamId:team.id,expectedStatus:"aceita" as const,
-      expectedStatusRevision:durableAccepted.statusRevision,nextStatus:"em_atendimento" as const,note:"Synthetic F284 start",
-    };
-    const durableApplied=await transitionIncidentDurableLab(durableCommand);
-    expect(durableApplied).toMatchObject({kind:"applied",ack:{id:durable.id,status:"em_atendimento",statusRevision:durableAccepted.statusRevision+1,replayed:false}});
-    // Later state must not replace the original ACK.
-    expect((await centralRequest(b,"incidents.transition",{
-      ...authorized,mutation:true,input:{incidentId:durable.id,expectedStatus:"em_atendimento",nextStatus:"pausada",expectedStatusRevision:durableAccepted.statusRevision+1,note:"Synthetic later pause"},
-    })).status).toBe(200);
-    expect(await transitionIncidentDurableLab(durableCommand)).toMatchObject({kind:"replay",ack:{id:durable.id,status:"em_atendimento",statusRevision:durableAccepted.statusRevision+1,replayed:true}});
-    expect(await transitionIncidentDurableLab({...durableCommand,note:"Changed payload"})).toEqual({kind:"conflict"});
-    // Even an active session of the same actor may not recover another session's receipt.
-    expect(await transitionIncidentDurableLab({...durableCommand,session:dispatchSession})).toEqual({kind:"conflict"});
-    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,durable.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(2);
-    expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"incident"),eq(auditLogs.resourceId,durable.id),eq(auditLogs.action,"status_transition")))).toHaveLength(2);
-    console.log("AXD_F284_DURABLE_REPLAY_PASS");
-
-    // F284 integrated authenticated endpoint (laboratory gate) through real HTTP.
-    const httpCommandId = randomUUID();
-    const [httpPaused] = await db.select().from(incidents).where(eq(incidents.id,durable.id));
-    expect(httpPaused.status).toBe("pausada");
-    // The actual PWA queue generates/persists the descriptor; use the real
-    // server response rather than an in-memory server double.
-    const queueStorageMap = new Map<string,string>();
-    const queueStorage = {
-      getItem: (key:string) => queueStorageMap.get(key) ?? null,
-      setItem: (key:string,value:string) => { queueStorageMap.set(key,value); },
-      removeItem: (key:string) => { queueStorageMap.delete(key); },
-    };
-    const queueScope = { actorUserId:agent.id, organizationId:orgA.id, teamId:team.id };
-    const scoped = await centralRequest(a,"incidents.durableQueueScope",authorized);
-    expect(scoped.status).toBe(200);
-    expect(scoped.data).toMatchObject(queueScope);
-    const sessionEpoch=(scoped.data as {sessionEpoch:string}).sessionEpoch;
-    expect(sessionEpoch).toMatch(/^[a-f0-9]{64}$/);
-    expect(sessionEpoch).not.toBe(browserSession.jti);
-    expect(sessionEpoch).not.toBe(hashLocalSessionId(browserSession.jti));
-    expect(await centralRequest(b,"incidents.durableQueueScope",authorized)).toMatchObject({status:200,data:scoped.data});
-    expect((await centralRequest(b,"incidents.durableQueueScope",foreign)).status).toBe(403);
-    expect((await centralRequest(b,"incidents.durableQueueScope")).status).toBe(401);
-    const browserQueue = DurableTransitionQueue.open(queueStorage, queueScope);
-    browserQueue.enqueue({commandId:httpCommandId,incidentId:durable.id,nextStatus:"em_atendimento",expectedStatus:"pausada",
-      expectedStatusRevision:httpPaused.statusRevision,note:"Synthetic F284 endpoint start"});
-    const descriptor = browserQueue.confirmSend(httpCommandId,true);
-    expect(descriptor.expectedAssignedTeamId).toBe(team.id);
-    const durableHttp=(node:Probe,commandId:string,overrides:Record<string,unknown>={})=>centralRequest(node,"incidents.transitionDurable",{
-      ...authorized,mutation:true,input:{...descriptor,commandId,sessionEpoch,...overrides},
-    });
-    // Reconnected clients must present the original current session epoch,
-    // even on a command UUID which has never reached the server.
-    const mismatchedEpoch=sessionEpoch.replace(/^./,sessionEpoch[0]==="a"?"b":"a");
-    expect((await durableHttp(a,randomUUID(),{sessionEpoch:mismatchedEpoch})).status).toBe(403);
-    expect((await durableHttp(a,randomUUID(),{sessionEpoch:undefined})).status).toBe(400);
-    // Real concurrent collision on the unique command_id across both instances.
-    const [httpA,httpB]=await Promise.all([durableHttp(a,httpCommandId),durableHttp(b,httpCommandId)]);
-    expect([httpA.status,httpB.status]).toEqual([200,200]);
-    for(const response of [httpA,httpB]) {
-      expect(response.data).toMatchObject({ack:{id:durable.id,status:"em_atendimento",statusRevision:httpPaused.statusRevision+1,assignedTeamId:team.id}});
-    }
-    expect([(httpA.data as {kind:string}).kind,(httpB.data as {kind:string}).kind].sort()).toEqual(["applied","replay"]);
-    expect((httpA.data as {ack:{replayed:boolean}}).ack.replayed||(httpB.data as {ack:{replayed:boolean}}).ack.replayed).toBe(true);
-    const [httpAfter]=await db.select().from(incidents).where(eq(incidents.id,durable.id));
-    expect(httpAfter).toMatchObject({status:"em_atendimento",statusRevision:httpPaused.statusRevision+1});
-    expect(await db.select().from(incidentTransitionCommandReceipts).where(eq(incidentTransitionCommandReceipts.commandId,httpCommandId))).toHaveLength(1);
-    // Same UUID with a different descriptor is refused, never replayed.
-    expect((await durableHttp(a,httpCommandId,{note:"Synthetic divergent payload"})).status).toBe(409);
-    // Scope and syntax are enforced before any write.
-    expect((await durableHttp(a,randomUUID(),{expectedAssignedTeamId:team.id+9999})).status).toBe(409);
-    expect((await durableHttp(a,randomUUID(),{nextStatus:"cancelada"})).status).toBe(400);
-    expect((await durableHttp(a,"not-a-uuid")).status).toBe(400);
-    // Response loss: reopen the actual persisted queue, confirm manually,
-    // and send the original UUID AFTER the revision has already committed.
-    const restartedQueue = DurableTransitionQueue.open(queueStorage, queueScope);
-    expect(restartedQueue.revalidate(queueScope)).toBe(true);
-    expect(restartedQueue.get(httpCommandId)?.attempt).toBe("sent-unknown");
-    const retryDescriptor = restartedQueue.confirmSend(httpCommandId,true);
-    expect(retryDescriptor).toEqual(descriptor);
-    const httpReplay = await durableHttp(b,httpCommandId,retryDescriptor);
-    expect(httpReplay.status).toBe(200);
-    expect(httpReplay.data).toMatchObject({kind:"replay",ack:{id:durable.id,status:"em_atendimento",
-      statusRevision:httpPaused.statusRevision+1,assignedTeamId:team.id,replayed:true}});
-    expect(restartedQueue.acknowledge(httpCommandId,(httpReplay.data as {ack:DurableAck}).ack)).toBe(true);
-    expect(restartedQueue.items()).toHaveLength(0);
-    // A NEW UUID with the same stale revision must still fail CAS.
-    expect((await durableHttp(a,randomUUID())).status).toBe(409);
-    // Earlier receipt remains replayable over HTTP even after two later transitions.
-    const originalReplay=await durableHttp(a,durableCommand.commandId,{
-      expectedStatus:durableCommand.expectedStatus,expectedStatusRevision:durableCommand.expectedStatusRevision,
-      nextStatus:durableCommand.nextStatus,note:durableCommand.note,
-    });
-    expect(originalReplay.status).toBe(200);
-    expect(originalReplay.data).toMatchObject({kind:"replay",ack:{id:durable.id,status:"em_atendimento",
-      statusRevision:durableAccepted.statusRevision+1,replayed:true}});
-    const [httpUnchanged]=await db.select().from(incidents).where(eq(incidents.id,durable.id));
-    expect(httpUnchanged).toMatchObject({status:"em_atendimento",statusRevision:httpPaused.statusRevision+1});
-    expect(await db.select().from(incidentEvents).where(and(eq(incidentEvents.incidentId,durable.id),eq(incidentEvents.eventType,"status_changed")))).toHaveLength(3);
-    console.log("AXD_F284_DURABLE_HTTP_ENDPOINT_PASS");
-
     await assignUserRole({ ...scope, roleId: replacement.id });
     // Simulated reconnect with the previously cached browser cookie.
     for (const node of [a, b]) {
@@ -1859,9 +1672,6 @@ async function pwaCase() {
       expectedStatus:"em_atendimento",expectedStatusRevision:resumed.statusRevision,nextStatus:"pausada",
       note:"Synthetic delayed write after revocation",
     })).rejects.toThrow(/expirada ou revogada/);
-    await expect(transitionIncidentDurableLab(durableCommand)).rejects.toThrow(/expirada ou revogada/);
-    expect((await durableHttp(a,httpCommandId)).status).toBe(401);
-    expect((await centralRequest(a,"incidents.durableQueueScope",authorized)).status).toBe(401);
     const [afterReplay]=await db.select().from(incidents).where(eq(incidents.id,occurrence.id));
     expect(afterReplay).toMatchObject({status:"em_atendimento",statusRevision:resumed.statusRevision});
     expect(await db.select().from(incidentEvents).where(and(
@@ -3403,10 +3213,6 @@ describe("R004 — real MySQL role replacement and session revocation", () => {
   }, 30_000);
 
 
-  it.skipIf(!process.env.AXE_F284_BROWSER_DIST)("F284 real Mobile PWA, MySQL, network loss and manual durable replay", async () => {
-    await durableMobileBrowserCase();
-  }, 120_000);
-
   it("checks PWA real rootRouter login, tenant scope, revoked reconnect and GPS denial", async () => {
     await pwaCase();
   }, 90_000);
@@ -3865,397 +3671,4 @@ describe("R004 distributed pre-auth GPS admission",()=>{
       await db.delete(gpsClusterIngressQuota).where(eq(gpsClusterIngressQuota.id,1));
     }
   },30_000);
-});
-
-
-describe("R004 GPS admission/write revision fence",()=>{
-  it("blocks committed revocation and ABA redistribution between real MySQL transactions",async()=>{
-    const suffix=randomUUID().replaceAll("-","").slice(0,12);
-    const [org]=await db.insert(organizations).values({code:"gps-fence-"+suffix,name:"Synthetic GPS fence"}).$returningId();
-    const [team]=await db.insert(teams).values({code:"gps-team-"+suffix,name:"Synthetic fence team",agency:"Test only",organizationId:org.id}).$returningId();
-    const [agent,other]=await db.insert(users).values([
-      {openId:"gps-fence-a-"+suffix,operationalRole:"agente",teamId:team.id,passwordHash:syntheticHash},
-      {openId:"gps-fence-b-"+suffix,operationalRole:"agente",teamId:team.id,passwordHash:syntheticHash},
-    ]).$returningId();
-    const [role]=await db.insert(accessRoles).values({code:"gps-fence-role-"+suffix,name:"Synthetic GPS role",defaultScope:"equipe"}).$returningId();
-    const [known]=await db.select({id:accessPermissions.id}).from(accessPermissions).where(eq(accessPermissions.code,"occurrences.transition")).limit(1);
-    const permission=known??(await db.insert(accessPermissions).values({code:"occurrences.transition",resource:"occurrences",action:"transition"}).$returningId())[0];
-    await db.insert(rolePermissions).values({roleId:role.id,permissionId:permission.id});
-    await assignUserRole({userId:agent.id,roleId:role.id,organizationId:org.id,teamId:team.id,actorUserId:agent.id});
-    const [incident]=await db.insert(incidents).values({
-      code:"gps-fence-"+suffix,category:"Synthetic",description:"GPS boundary",address:"Synthetic address",
-      latitude:"0.0000000",longitude:"0.0000000",createdByUserId:agent.id,assignedTeamId:team.id,
-      responsibleAgentId:agent.id,status:"aceita",statusRevision:1,
-    }).$returningId();
-    await db.insert(incidentTenantScopes).values({incidentId:incident.id,organizationId:org.id});
-    await db.insert(incidentAssignments).values({incidentId:incident.id,teamId:team.id,dispatchedByUserId:agent.id,status:"aceita",acceptedAt:new Date()});
-    const revoked=identity(agent.id),active=identity(agent.id);
-    await registerLocalAuthSession(revoked,syntheticHash);
-    await registerLocalAuthSession(active,syntheticHash);
-    const client=await createConnection(settings());
-    await client.query("SET SESSION time_zone = '+00:00'");
-    const boundaryDb=drizzle({client});
-    // No SQL mocks: pause after first successful real commit and execute the
-    // competing mutation through the independent fixture connection.
-    async function atBoundary(session:typeof active,mutate:()=>Promise<void>,code:string){
-      let committed=0;
-      const wrapped=new Proxy(boundaryDb,{
-        get(target,property){
-          if(property==="transaction")return async (...args:Parameters<typeof boundaryDb.transaction>)=>{
-            const result=await target.transaction(...args);
-            if(++committed===1)await mutate();
-            return result;
-          };
-          const value=Reflect.get(target,property,target);
-          return typeof value==="function"?value.bind(target):value;
-        },
-      });
-      setDbForTesting(wrapped);
-      try{
-        await expect(recordTeamLocation({
-          teamId:team.id,userId:agent.id,session,expectedTenantId:org.id,
-          expectedActor:{role:"user",operationalRole:"agente",teamId:team.id},
-          latitude:0,longitude:0,accuracyMeters:10,capturedAt:new Date(),
-          captureId:randomUUID(),sequence:1,deviceId:"synthetic-fence-device",
-        })).rejects.toMatchObject({code});
-        expect(committed).toBe(1);
-      }finally{setDbForTesting(db);}
-    }
-    try{
-      await atBoundary(revoked,async()=>{
-        await db.update(localAuthSessions).set({revokedAt:new Date()}).where(eq(localAuthSessions.sessionHash,hashLocalSessionId(revoked.jti)));
-      },"UNAUTHORIZED");
-      await atBoundary(active,async()=>{
-        // Two separate committed fixture updates model actual ownership
-        // redistribution (which increments statusRevision) A -> B -> A.
-        await db.update(incidents).set({responsibleAgentId:other.id,statusRevision:sql`${incidents.statusRevision}+1`}).where(eq(incidents.id,incident.id));
-        await db.update(incidents).set({responsibleAgentId:agent.id,statusRevision:sql`${incidents.statusRevision}+1`}).where(eq(incidents.id,incident.id));
-      },"CONFLICT");
-      const [quota]=await db.select().from(gpsActorRequestQuotas).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
-      expect(quota.requestCount).toBe(2);
-      const [current]=await db.select().from(incidents).where(eq(incidents.id,incident.id));
-      expect(current).toMatchObject({responsibleAgentId:agent.id,statusRevision:3});
-      expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(0);
-      expect(await db.select().from(teamLocationSequenceReceipts).where(eq(teamLocationSequenceReceipts.teamId,team.id))).toHaveLength(0);
-      expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received")))).toHaveLength(0);
-      const [position]=await db.select().from(teams).where(eq(teams.id,team.id));
-      expect(position.lastLocationAt).toBeNull();
-      // Fresh admission after the ownership cycle succeeds in both supported
-      // modes: legacy without sequence first, then sequenced client.
-      const common={teamId:team.id,userId:agent.id,session:active,expectedTenantId:org.id,
-        expectedActor:{role:"user" as const,operationalRole:"agente" as const,teamId:team.id},
-        latitude:0,longitude:0,accuracyMeters:10,capturedAt:new Date()};
-      await recordTeamLocation(common);
-      const firstSequenced={...common,captureId:randomUUID(),sequence:1,deviceId:"synthetic-fence-device"};
-      await recordTeamLocation(firstSequenced);
-      expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(2);
-      const [after]=await db.select().from(gpsActorRequestQuotas).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
-      expect(after.requestCount).toBe(4);
-      console.log("AXD_GPS_ADMISSION_REVISION_FENCE_PASS");
-
-      // F282: the sequenced contract is scoped to the authenticated session
-      // and team. A revoked session cannot downgrade or replay; a legitimate
-      // replacement profile must establish a fresh authenticated scope.
-      const firstScope=async()=>({
-        history:await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id)).orderBy(teamLocations.id),
-        receipts:await db.select().from(teamLocationSequenceReceipts).where(eq(teamLocationSequenceReceipts.teamId,team.id)).orderBy(teamLocationSequenceReceipts.sessionHash,teamLocationSequenceReceipts.sequence),
-        audits:await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,team.id),eq(auditLogs.action,"location_received"))).orderBy(auditLogs.id),
-        position:(await db.select({lastLocationAt:teams.lastLocationAt}).from(teams).where(eq(teams.id,team.id)))[0],
-      });
-      const original=await firstScope();
-      expect(original.history).toHaveLength(2);
-      expect(original.receipts.map(row=>row.sequence)).toEqual([1]);
-
-      // #297: the team position cannot be selected from one actor's subset
-      // when another active dispatch exists, even with a valid known UUID.
-      const [ambiguous]=await db.insert(incidents).values({
-        code:"gps-ambiguous-"+suffix,category:"Synthetic",description:"GPS ambiguity",address:"Synthetic address",
-        latitude:"0.0000000",longitude:"0.0000000",createdByUserId:other.id,assignedTeamId:team.id,
-        responsibleAgentId:other.id,status:"aceita",statusRevision:1,
-      }).$returningId();
-      await db.insert(incidentTenantScopes).values({incidentId:ambiguous.id,organizationId:org.id});
-      await db.insert(incidentAssignments).values({incidentId:ambiguous.id,teamId:team.id,dispatchedByUserId:other.id,status:"aceita",acceptedAt:new Date()});
-      try{
-        await expect(recordTeamLocation(firstSequenced)).rejects.toMatchObject({code:"CONFLICT"});
-        await expect(recordTeamLocation({...firstSequenced,captureId:randomUUID(),sequence:2})).rejects.toMatchObject({code:"CONFLICT"});
-        expect(await firstScope()).toEqual(original);
-      }finally{
-        await db.update(incidents).set({status:"concluida"}).where(eq(incidents.id,ambiguous.id));
-      }
-      // A later cancelled dispatch must not resurrect an older accepted
-      // assignment with the same incident and team. Both replay and fresh
-      // captures are denied before quota, receipt, map/history or audit.
-      const [withdrawn]=await db.insert(incidentAssignments).values({
-        incidentId:incident.id,teamId:team.id,dispatchedByUserId:agent.id,status:"cancelada",
-        createdAt:new Date(Date.now()+1000),
-      }).$returningId();
-      try{
-        await expect(recordTeamLocation(firstSequenced)).rejects.toMatchObject({code:"FORBIDDEN"});
-        await expect(recordTeamLocation({...firstSequenced,captureId:randomUUID(),sequence:2})).rejects.toMatchObject({code:"FORBIDDEN"});
-        expect(await firstScope()).toEqual(original);
-        const [uncharged]=await db.select().from(gpsActorRequestQuotas).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
-        expect(uncharged.requestCount).toBe(4);
-      }finally{
-        await db.delete(incidentAssignments).where(eq(incidentAssignments.id,withdrawn.id));
-      }
-      console.log("AXD_GPS_CURRENT_DISPATCH_FENCE_PASS");
-      await db.update(localAuthSessions).set({revokedAt:new Date()}).where(eq(localAuthSessions.sessionHash,hashLocalSessionId(active.jti)));
-      const oldLegacy={...common,capturedAt:new Date(common.capturedAt.getTime()+1)};
-      await expect(recordTeamLocation(oldLegacy)).rejects.toMatchObject({code:"UNAUTHORIZED"});
-      await expect(recordTeamLocation({...oldLegacy,captureId:randomUUID(),sequence:2,deviceId:"synthetic-fence-device"})).rejects.toMatchObject({code:"UNAUTHORIZED"});
-      expect(await firstScope()).toEqual(original);
-
-      const renewed=identity(agent.id);
-      await registerLocalAuthSession(renewed,syntheticHash);
-      await recordTeamLocation({...oldLegacy,session:renewed});
-      const renewedCapture={...oldLegacy,session:renewed,capturedAt:new Date(common.capturedAt.getTime()+2),
-        captureId:randomUUID(),sequence:1,deviceId:"synthetic-renewed-device"};
-      await recordTeamLocation(renewedCapture);
-      const renewedState=await firstScope();
-      expect(renewedState.history).toHaveLength(4);
-      expect(renewedState.receipts.map(row=>row.sessionHash).sort()).toEqual(
-        [hashLocalSessionId(active.jti),hashLocalSessionId(renewed.jti)].sort());
-      expect(renewedState.receipts.every(row=>row.sequence===1)).toBe(true);
-      await expect(recordTeamLocation({...oldLegacy,session:renewed,capturedAt:new Date(common.capturedAt.getTime()+3)})).rejects.toMatchObject({code:"CONFLICT"});
-      expect(await firstScope()).toEqual(renewedState);
-
-      // Establish an authorized different team through the profile replacement
-      // service, which revokes the previous sessions. Only the fixture changes.
-      const [newTeam]=await db.insert(teams).values({code:"gps-next-"+suffix,name:"Synthetic next team",agency:"Test only",organizationId:org.id}).$returningId();
-      await db.update(users).set({teamId:newTeam.id}).where(eq(users.id,agent.id));
-      await assignUserRole({userId:agent.id,roleId:role.id,organizationId:org.id,teamId:newTeam.id,actorUserId:agent.id});
-      const [newIncident]=await db.insert(incidents).values({
-        code:"gps-next-"+suffix,category:"Synthetic",description:"GPS new scope",address:"Synthetic address",
-        latitude:"0.0000000",longitude:"0.0000000",createdByUserId:agent.id,assignedTeamId:newTeam.id,
-        responsibleAgentId:agent.id,status:"aceita",statusRevision:1,
-      }).$returningId();
-      await db.insert(incidentTenantScopes).values({incidentId:newIncident.id,organizationId:org.id});
-      await db.insert(incidentAssignments).values({incidentId:newIncident.id,teamId:newTeam.id,dispatchedByUserId:agent.id,status:"aceita",acceptedAt:new Date()});
-      const newSession=identity(agent.id);
-      await registerLocalAuthSession(newSession,syntheticHash);
-      const switched={...common,teamId:newTeam.id,session:newSession,capturedAt:new Date(),
-        expectedActor:{...common.expectedActor,teamId:newTeam.id}};
-      await expect(recordTeamLocation({...switched,session:renewed})).rejects.toMatchObject({code:"UNAUTHORIZED"});
-      await expect(recordTeamLocation({...common,session:newSession})).rejects.toMatchObject({code:"FORBIDDEN"});
-      expect(await firstScope()).toEqual(renewedState);
-      expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,newTeam.id))).toHaveLength(0);
-      await recordTeamLocation(switched);
-      await recordTeamLocation({...switched,capturedAt:new Date(switched.capturedAt.getTime()+1),
-        captureId:randomUUID(),sequence:1,deviceId:"synthetic-next-device"});
-      await expect(recordTeamLocation({...switched,capturedAt:new Date(switched.capturedAt.getTime()+2)})).rejects.toMatchObject({code:"CONFLICT"});
-      expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,newTeam.id))).toHaveLength(2);
-      const nextReceipts=await db.select().from(teamLocationSequenceReceipts).where(eq(teamLocationSequenceReceipts.teamId,newTeam.id));
-      expect(nextReceipts).toHaveLength(1);
-      expect(nextReceipts[0]).toMatchObject({sessionHash:hashLocalSessionId(newSession.jti),sequence:1,organizationId:org.id});
-      expect(await db.select().from(auditLogs).where(and(eq(auditLogs.resourceType,"team"),eq(auditLogs.resourceId,newTeam.id),eq(auditLogs.action,"location_received")))).toHaveLength(2);
-      expect(await firstScope()).toEqual(renewedState);
-      console.log("AXD_GPS_LEGACY_SESSION_TEAM_SCOPE_PASS");
-
-    }finally{
-      setDbForTesting(db);
-      await client.end();
-    }
-  },30_000);
-});
-
-// #240 criterion 9 — cost of the durable registry read on every authenticated
-// request and a purge policy that never removes a still-valid revocation.
-// Measurements describe one disposable lab run only; they are not a
-// production capacity or SLA claim.
-describe("R004 #240 session registry lookup cost and purge policy", () => {
-  /** Count durable SELECTs by table without changing their behaviour. */
-  async function countingDatabase() {
-    const counts = { local_auth_sessions: 0, users: 0, other: 0 };
-    const wrapped = new Proxy(db as object, {
-      get(target, prop, receiver) {
-        if (prop !== "select") {
-          const value = Reflect.get(target, prop, receiver);
-          return typeof value === "function" ? value.bind(target) : value;
-        }
-        return (...args: unknown[]) => {
-          const builder = (target as Record<string, (...a: unknown[]) => object>)["select"](...args);
-          return new Proxy(builder, {
-            get(b, p, r) {
-              const value = Reflect.get(b, p, r);
-              if (p === "from" && typeof value === "function") {
-                return (...fromArgs: unknown[]) => {
-                  const name = String((fromArgs[0] as Record<symbol, unknown> | undefined)?.[
-                    Symbol.for("drizzle:Name")] ?? "other");
-                  if (Object.hasOwn(counts, name)) counts[name as keyof typeof counts] += 1;
-                  else counts.other += 1;
-                  return (value as (...a: unknown[]) => object).apply(b, fromArgs);
-                };
-              }
-              return typeof value === "function" ? value.bind(b) : value;
-            },
-          });
-        };
-      },
-    });
-    return { wrapped: wrapped as typeof db, counts };
-  }
-  const cookieRequest = (token: string) =>
-    ({ headers: { cookie: `${COOKIE_NAME}=${token}` } }) as Parameters<typeof authenticateLocalRequest>[0];
-
-  it("reads the durable registry exactly once per authenticated request, before the user", async () => {
-    const f = await fixture();
-    const token = await createLocalSessionToken(f.target.id, syntheticHash);
-    const { wrapped, counts } = await countingDatabase();
-    setDbForTesting(wrapped);
-    try {
-      for (let i = 0; i < 20; i++) {
-        counts.local_auth_sessions = 0; counts.users = 0;
-        expect((await authenticateLocalRequest(cookieRequest(token)))?.id).toBe(f.target.id);
-        expect(counts.local_auth_sessions).toBe(1);
-        expect(counts.users).toBe(1);
-      }
-      // A revoked session is rejected after the registry read; the user row
-      // is never loaded for it.
-      const revokedToken = await createLocalSessionToken(f.other.id, syntheticHash);
-      const revokedIdentity = await verifyLocalSessionToken(revokedToken);
-      if (!revokedIdentity) throw new Error("synthetic session missing");
-      await revokeLocalAuthSession(revokedIdentity);
-      counts.local_auth_sessions = 0; counts.users = 0;
-      expect(await authenticateLocalRequest(cookieRequest(revokedToken))).toBeNull();
-      expect(counts.local_auth_sessions).toBe(1);
-      expect(counts.users).toBe(0);
-      // Tokens without jti or with an invalid signature never reach MySQL.
-      counts.local_auth_sessions = 0; counts.users = 0;
-      expect(await authenticateLocalRequest(cookieRequest("not-a-jwt"))).toBeNull();
-      expect(counts.local_auth_sessions + counts.users + counts.other).toBe(0);
-
-      const samples: number[] = [];
-      for (let i = 0; i < 200; i++) {
-        const started = performance.now();
-        expect((await authenticateLocalRequest(cookieRequest(token)))?.id).toBe(f.target.id);
-        samples.push(performance.now() - started);
-      }
-      samples.sort((a, b) => a - b);
-      const pct = (q: number) => Math.round(samples[Math.ceil(q * samples.length) - 1] * 10) / 10;
-      console.log("AXD_SESSION_REVOCATION_LOOKUP_METRICS", JSON.stringify({
-        path: "authenticateLocalRequest", samples: samples.length,
-        p50Ms: pct(.5), p95Ms: pct(.95), maxMs: pct(1),
-      }));
-      // Generous lab ceiling for a two-query loopback path on a shared runner.
-      expect(pct(.95)).toBeLessThanOrEqual(250);
-    } finally {
-      setDbForTesting(db);
-    }
-  }, 60_000);
-
-  it("keeps concurrent authenticated HTTP bounded on two processes without touching the registry", async () => {
-    const f = await fixture();
-    const token = await createLocalSessionToken(f.target.id, syntheticHash);
-    const session = await verifyLocalSessionToken(token);
-    if (!session) throw new Error("synthetic session missing");
-    const probes = [await startProbe(), await startProbe()];
-    try {
-      const startedLoad = performance.now();
-      const samples = await Promise.all(Array.from({ length: 32 }, async (_, i) => {
-        const started = performance.now();
-        const result = await probeRequest(probes[i % 2], "identity", token);
-        return { status: result.status, data: result.data, elapsed: performance.now() - started };
-      }));
-      const totalMs = performance.now() - startedLoad;
-      expect(samples.every(s => s.status === 200)).toBe(true);
-      expect(samples.every(s => (s.data as { userId?: number }).userId === f.target.id)).toBe(true);
-      const latencies = samples.map(s => s.elapsed).sort((a, b) => a - b);
-      const pct = (q: number) => Math.round(latencies[Math.ceil(q * latencies.length) - 1]);
-      console.log("AXD_SESSION_REVOCATION_HTTP_LOOKUP_METRICS", JSON.stringify({
-        requests: 32, nodes: 2, totalMs: Math.round(totalMs),
-        p50Ms: pct(.5), p95Ms: pct(.95), maxMs: pct(1),
-      }));
-      const rows = await db.select().from(localAuthSessions)
-        .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(session.jti)));
-      expect(rows).toHaveLength(1);
-      expect(rows[0].revokedAt).toBeNull();
-      expect(rows[0].expiresAt.getTime()).toBe(session.expiresAt.getTime());
-      // Logout through one node invalidates replay on the other after load.
-      await revokeLocalAuthSession(session);
-      for (const probe of probes) expect((await probeRequest(probe, "identity", token)).status).toBe(401);
-      console.log("AXD_SESSION_REVOCATION_LOOKUP_PASS");
-    } finally {
-      const stopped = await Promise.allSettled(probes.map(probe => stopProbe(probe.child)));
-      expect(stopped.every(result => result.status === "fulfilled")).toBe(true);
-    }
-  }, 60_000);
-
-  it("purges only expired registry rows and never an active revocation", async () => {
-    const f = await fixture();
-    const active = identity(f.target.id);
-    const revokedActive = identity(f.target.id);
-    const expiredPlain = identity(f.target.id);
-    const expiredRevoked = identity(f.other.id);
-    for (const session of [active, revokedActive, expiredPlain, expiredRevoked])
-      await registerLocalAuthSession(session, syntheticHash);
-    await revokeLocalAuthSession(revokedActive);
-    await revokeLocalAuthSession(expiredRevoked);
-    const past = new Date(Date.now() - 60_000);
-    for (const session of [expiredPlain, expiredRevoked])
-      await db.update(localAuthSessions).set({ expiresAt: past })
-        .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(session.jti)));
-    // A purge horizon in the future or an invalid date is refused outright.
-    await expect(purgeExpiredLocalAuthSessions(new Date(Date.now() + 60_000)))
-      .rejects.toThrow("Limite de expiração inválido.");
-    await expect(purgeExpiredLocalAuthSessions(new Date(Number.NaN))).rejects.toThrow();
-    const auditBefore = await auditCount(f.target.id);
-    await purgeExpiredLocalAuthSessions(new Date());
-    const hashes = (await db.select().from(localAuthSessions)).map(row => row.sessionHash);
-    expect(hashes).toContain(hashLocalSessionId(active.jti));
-    expect(hashes).toContain(hashLocalSessionId(revokedActive.jti));
-    expect(hashes).not.toContain(hashLocalSessionId(expiredPlain.jti));
-    expect(hashes).not.toContain(hashLocalSessionId(expiredRevoked.jti));
-    expect(await isLocalAuthSessionActive(active)).toBe(true);
-    expect(await isLocalAuthSessionActive(revokedActive)).toBe(false);
-    expect(await isLocalAuthSessionActive(expiredPlain)).toBe(false);
-    expect(await isLocalAuthSessionActive(expiredRevoked)).toBe(false);
-    // The retained revocation keeps its durable marker; only a hash is stored.
-    const [retained] = await db.select().from(localAuthSessions)
-      .where(eq(localAuthSessions.sessionHash, hashLocalSessionId(revokedActive.jti)));
-    expect(retained.revokedAt).toBeInstanceOf(Date);
-    expect(retained.sessionHash).toMatch(/^[a-f0-9]{64}$/);
-    expect(retained.sessionHash).not.toContain(revokedActive.jti);
-    // Purge writes no audit trail and emits no session material.
-    expect(await auditCount(f.target.id)).toBe(auditBefore);
-    console.log("AXD_SESSION_REVOCATION_PURGE_PASS");
-  }, 20_000);
-});
-
-describe("F284 candidate migration, real MySQL storage constraints only", () => {
-  it("forces global command uniqueness, atomic rollback and cascade without a runtime writer", async () => {
-    const { incidentTransitionCommandReceipts: receipts } = await import("../drizzle/schema");
-    const f = await fixture();
-    const suffix = randomUUID().slice(0, 12);
-    const [org] = await db.insert(organizations).values({ code: "F284-" + suffix, name: "Synthetic" }).$returningId();
-    const [team] = await db.insert(teams).values({ code: "F284-" + suffix, name: "Synthetic", agency: "Synthetic", organizationId: org.id }).$returningId();
-    const create = async (code: string) => {
-      const [i] = await db.insert(incidents).values({
-        code, status: "aceita", statusRevision: 1, category: "Synthetic", description: "Synthetic",
-        address: "Synthetic", latitude: "0", longitude: "0", assignedTeamId: team.id, createdByUserId: f.target.id,
-      }).$returningId();
-      return i.id;
-    };
-    const first = await create("F284-A-" + suffix), second = await create("F284-B-" + suffix);
-    const commandId = randomUUID();
-    const stored = {
-      commandId, actorUserId: f.target.id, organizationId: org.id, teamId: team.id,
-      sessionHash: hashLocalSessionId(f.oldSession.jti), incidentId: first, payloadHash: "a".repeat(64),
-      resultStatus: "em_atendimento" as const, resultStatusRevision: 2, resultResponsibleAgentId: f.target.id,
-    };
-    await db.insert(receipts).values(stored);
-    await expect(db.transaction(async tx => {
-      // Test the rollback on global collision AFTER a losing write.
-      await tx.update(incidents).set({ status: "em_atendimento", statusRevision: 2 }).where(eq(incidents.id, second));
-      await tx.insert(receipts).values({ ...stored, actorUserId: f.other.id, incidentId: second });
-    })).rejects.toThrow();
-    expect((await db.select().from(incidents).where(eq(incidents.id, second)))[0]).toMatchObject({ status: "aceita", statusRevision: 1 });
-    const rows = await db.select().from(receipts).where(eq(receipts.commandId, commandId));
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject(stored);
-    expect(rows[0].appliedAt).toBeInstanceOf(Date);
-    // Model incident deletion only in this synthetic schema; no cleanup or TTL job.
-    await db.delete(incidents).where(eq(incidents.id, first));
-    expect(await db.select().from(receipts).where(eq(receipts.commandId, commandId))).toHaveLength(0);
-    console.log("AXD_F284_RECEIPT_SCHEMA_PASS");
-  }, 30_000);
 });

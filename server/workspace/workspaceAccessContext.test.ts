@@ -33,18 +33,10 @@ describe("workspace access context", () => {
       "kanban",
       "incident-detail",
       "resources",
+      "sla-alerts",
       "operational-timeline",
       "configurable-dashboard",
     ]));
-  });
-
-  it("maps the SLA widget only to the workflow_tasks.view permission of its read model", async () => {
-    const resolve = createWorkspaceAccessContextResolver({
-      findTeamOrganizationId: vi.fn(async () => 42),
-      getEffectiveAccess: vi.fn(async () => ({ permissions: ["workflow_tasks.view"], assignments: [] })),
-    });
-    const result = await resolve({ user: baseUser } as never);
-    expect(result.allowedWidgetTypes).toEqual(new Set(["sla-alerts"]));
   });
 
   it("maps embedded app and forms permissions only to their D-010C widgets", async () => {

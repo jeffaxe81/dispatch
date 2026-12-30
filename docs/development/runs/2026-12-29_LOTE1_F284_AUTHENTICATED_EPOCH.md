@@ -1,9 +1,0 @@
-# Lote 1 — F284: epoch autenticado para o vínculo da fila
-
-Base Central 9e7bd463274e51fca3d9712e45e59c9e3fd4d649; Mobile 2829b3caba32e0e49f2858d0399e465db8c6f151. Branch integration/master-30-frentes. Central R004 52491511505 (43/43), qualidade 52491511464 SUCCESS após reteste de imagem; scanners 52491511486 FAILURE conhecido. Mobile qualidade 52492339416 SUCCESS; Android 52492339414 em execução na consulta.
-
-## Lacuna e mudança
-A fila local conhecia ator/empresa/equipe, mas não distinguia novo login do mesmo agente. A nova consulta incidents.durableQueueScope, exclusivamente no mesmo gate test/homologation/R004/MySQL descartável, retorna ator/empresa/equipe e igualdade de sessão SHA-256 com separação de domínio. Não retorna JWT, JTI, segredo ou hash do registro de sessão. Exige sessão ativa, equipe e permissão. O endpoint experimental incidents.transitionDurable agora exige sessionEpoch original e rejeita divergência antes de executar o serviço. O lock de autorização e CAS continuam obrigatórios; o marcador nunca autentica. Rota legada inalterada. Gate compartilhado mantém condições exatas anteriores. Inventário tRPC 129.
-
-## Verificação
-3/3 testes puros locais (Node 24 com adaptação temporária Vitest/node:test); inventário regenerado, diff check PASS. R004 ampliado para escopo válido em duas instâncias, sem dados de autenticação, tenant divergente/sem sessão, epoch divergente e ausente, replay e revogação. CI MySQL/qualidade do novo SHA pendente. Alteração de contrato apenas laboratorial: Mobile deve enviar marcador original e revalidá-lo, jamais substituir. Não declarar UI ou Android integrados. Persistência com vínculo de epoch, UI, homologação física/institucional e operacional ainda pendentes. #266/#297 abertas; #273 sem gateway IA. GLOBAL NO_GO. Sem merge/deploy.

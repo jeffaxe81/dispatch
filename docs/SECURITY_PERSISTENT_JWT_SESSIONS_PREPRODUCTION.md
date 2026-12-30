@@ -50,9 +50,3 @@ Novos testes de regressão exercitam ordem de lock e escrita, troca de senha con
 - `updateAccessRole`, quando altera `permissionIds`, `defaultScope` ou `active`, revoga somente os usuários com **atribuição ativa** do papel afetado. O bloqueio das linhas `users` é ordenado e processado em lotes de até 200 para reduzir travamentos prolongados. Edições de nome/descrição não encerram sessões.
 - O smoke com MySQL 8.4 passa a exercitar substituição de papel, alteração somente de apresentação, alteração de escopo e preservação da sessão de um usuário sem vínculo com o papel alterado.
 - **Limite:** ainda não se provou atomicidade de revogação com uma mutação operacional que já tenha passado pela autenticação; o servidor deve revalidar a autorização no ponto de uso e a homologação de concorrência permanece necessária.
-
-## Confirmação do item 5 — 28/12/2026
-
-- `server/r004SessionRevocation.integration.test.ts` (describe "R004 #240 session registry lookup cost and purge policy") conta as leituras duráveis por requisição: `authenticateLocalRequest` faz **exatamente uma** leitura em `local_auth_sessions` e só então uma leitura de `users`; sessão revogada é recusada após a leitura do registro, sem carregar o usuário; token sem `jti` ou com assinatura inválida não toca o MySQL. Mede p50/p95 de 200 autenticações reais e 32 requisições HTTP concorrentes em dois processos.
-- Política de expurgo: `purgeExpiredLocalAuthSessions(now)` recusa horizonte futuro ou data inválida, remove apenas linhas com `expires_at < now` e preserva revogações ainda válidas (`expires_at` futuro). O expurgo é **manual/operacional**, não agendado no código; execução real em produção depende de autorização. Nenhuma trilha ou log recebe token, jti ou hash.
-- Marcadores exigidos pelo workflow: `AXD_SESSION_REVOCATION_LOOKUP_PASS` e `AXD_SESSION_REVOCATION_PURGE_PASS`.

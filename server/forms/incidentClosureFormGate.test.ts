@@ -28,7 +28,7 @@ describe("AXED-F030 — gate transacional explícito para encerramento",()=>{
   });
   it("é executado sob lock antes do UPDATE e de qualquer auditoria no mesmo commit",()=>{
     const db=readFileSync(resolve(import.meta.dirname,"../dbLegacy.ts"),"utf8");
-    const transition=db.slice(db.indexOf("async function lockIncidentTransition("),db.indexOf("export async function assignTeamToIncident("));
+    const transition=db.slice(db.indexOf("export async function transitionIncident("),db.indexOf("export async function assignTeamToIncident("));
     expect(transition.indexOf('.for("update")')).toBeGreaterThan(-1);
     expect(transition.indexOf("assertRequiredIncidentClosureForms(")).toBeGreaterThan(transition.indexOf("assertCurrentIncidentTransition("));
     expect(transition.indexOf("assertRequiredIncidentClosureForms(")).toBeLessThan(transition.indexOf("tx.update(incidents)"));

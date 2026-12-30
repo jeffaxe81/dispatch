@@ -27,7 +27,7 @@ describe("AXED-F020 — primeira barreira contra transição concorrente", () =>
   });
   it("revalida status sob bloqueio do banco antes de gravar evento e auditoria", () => {
     const db = fs.readFileSync(path.resolve(import.meta.dirname, "dbLegacy.ts"), "utf8");
-    const fragment = db.slice(db.indexOf("async function lockIncidentTransition("), db.indexOf("export async function assignTeamToIncident("));
+    const fragment = db.slice(db.indexOf("export async function transitionIncident("), db.indexOf("export async function assignTeamToIncident("));
     const lock = fragment.indexOf('.for("update")');
     const validate = fragment.indexOf("assertCurrentIncidentTransition(");
     const update = fragment.indexOf("tx.update(incidents)");
@@ -62,8 +62,7 @@ describe("AXED-F020 — CAS monotônico contra ABA",()=>{
   });
   it("incrementa em todas as três rotas de status e valida CAS antes do encerramento",()=>{
     const src=fs.readFileSync(path.resolve(import.meta.dirname,"dbLegacy.ts"),"utf8");
-    // F284 moved the transition body into lockIncidentTransition/applyIncidentTransition.
-    const a=src.indexOf("async function lockIncidentTransition(");
+    const a=src.indexOf("export async function transitionIncident(");
     const b=src.indexOf("export async function assignTeamToIncident(");
     const c=src.indexOf("export async function respondToAssignment(");
     const d=src.indexOf("export async function ",c+20);

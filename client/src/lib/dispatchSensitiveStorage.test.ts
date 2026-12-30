@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import { DURABLE_EPOCH_KEY, DURABLE_QUEUE_KEY, DurableTransitionQueue } from "./durableTransitionQueue";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { clearBrowserDispatchDataOnLogout, clearDispatchDataOnLogout, clearSensitiveDispatchStorage } from "./dispatchSensitiveStorage";
@@ -10,8 +9,6 @@ function storage(items: Record<string, string>) {
     get length() { return map.size; },
     key(index: number) { return Array.from(map.keys())[index] ?? null; },
     removeItem(key: string) { map.delete(key); },
-    getItem(key: string) { return map.get(key) ?? null; },
-    setItem(key: string, value: string) { map.set(key, value); },
     has(key: string) { return map.has(key); },
     entries() { return Array.from(map.keys()); },
   };
@@ -40,21 +37,6 @@ describe("AXED-F050 — limpeza de dados locais sensíveis", () => {
     });
     expect(local.entries()).toEqual(["foreign.key"]);
     expect(session.entries()).toEqual(["foreign-session"]);
-  });
-  it("limpa fila F284 e marcador nos dois storages, impedindo reuso da instância antiga", () => {
-    const scope = { actorUserId: 9, organizationId: 5, teamId: 7 };
-    const local = storage({ "dispatch.theme": "dark" });
-    const session = storage({ unrelated: "keep" });
-    const a = DurableTransitionQueue.open(local, scope);
-    const b = DurableTransitionQueue.open(session, scope);
-    const cleared = clearDispatchDataOnLogout(local, session);
-    for (const keys of [cleared.local, cleared.session]) {
-      expect(keys).toEqual(expect.arrayContaining([DURABLE_QUEUE_KEY, DURABLE_EPOCH_KEY]));
-    }
-    expect(() => a.revalidate(scope)).toThrow(expect.objectContaining({ code: "epoch_revoked" }));
-    expect(() => b.revalidate(scope)).toThrow(expect.objectContaining({ code: "epoch_revoked" }));
-    expect(local.entries()).toEqual(["dispatch.theme"]);
-    expect(session.entries()).toEqual(["unrelated"]);
   });
   it("remoção é idempotente e não altera entradas durante a enumeração", () => {
     const s = storage({"dispatch.offline.a": "a", "dispatch.offline.b": "b", "dispatch.offline.c": "c"});

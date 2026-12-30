@@ -85,10 +85,10 @@ export const workspaceWidgetRegistry: Record<WorkspaceWidgetType, WorkspaceWidge
   "sla-alerts": {
     type: "sla-alerts",
     title: "Alertas e SLA",
-    requiredPermissions: ["workflow_tasks.view"],
+    requiredPermissions: ["occurrences.view"],
     defaultSize: { w: 4, h: 4 },
     minSize: { w: 3, h: 3 },
-    defaultSettings: { limit: 50 },
+    defaultSettings: { riskMinutes: 15 },
   },
   "neo-communication": {
     type: "neo-communication",

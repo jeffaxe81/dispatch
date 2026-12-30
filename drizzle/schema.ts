@@ -121,10 +121,6 @@ export const incidents = mysqlTable(
     longitude: decimal("longitude", { precision: 10, scale: 7 }).notNull(),
     assignedTeamId: int("assigned_team_id").references(() => teams.id, { onDelete: "set null" }),
     assignedVehicleId: int("assigned_vehicle_id").references(() => vehicles.id, { onDelete: "set null" }),
-    // Null preserves legacy incidents; the authenticated agent takes possession on acceptance.
-    responsibleAgentId: int("responsible_agent_id").references(() => users.id),
-    // A returned attendance must be explicitly claimed before field writes resume.
-    ownershipClaimRequired: boolean("ownership_claim_required").notNull().default(false),
     createdByUserId: int("created_by_user_id").notNull().references(() => users.id),
     closedByUserId: int("closed_by_user_id").references(() => users.id, { onDelete: "set null" }),
     dispatchedAt: timestamp("dispatched_at"),
@@ -144,30 +140,6 @@ export const incidents = mysqlTable(
   ],
 );
 
-// F284 candidate for isolated homologation. No runtime writer or purge registered.
-export const incidentTransitionCommandReceipts = mysqlTable(
-  "incident_transition_command_receipts",
-  {
-    id: int("id").autoincrement().primaryKey(),
-    commandId: varchar("command_id", { length: 36 }).notNull(),
-    actorUserId: int("actor_user_id").references(() => users.id, { onDelete: "set null" }),
-    organizationId: int("organization_id").notNull(),
-    teamId: int("team_id").notNull(),
-    sessionHash: varchar("session_hash", { length: 64 }).notNull(),
-    incidentId: int("incident_id").notNull().references(() => incidents.id, { onDelete: "cascade" }),
-    payloadHash: varchar("payload_hash", { length: 64 }).notNull(),
-    resultStatus: mysqlEnum("result_status", incidentStatusValues).notNull(),
-    resultStatusRevision: int("result_status_revision").notNull(),
-    resultResponsibleAgentId: int("result_responsible_agent_id"),
-    appliedAt: timestamp("applied_at", { fsp: 3 }).default(sql`CURRENT_TIMESTAMP(3)`).notNull(),
-  },
-  table => [
-    uniqueIndex("incident_transition_receipt_command_uq").on(table.commandId),
-    index("incident_transition_receipt_incident_idx").on(table.incidentId),
-    index("incident_transition_receipt_applied_idx").on(table.appliedAt),
-  ],
-);
-
 export const incidentAssignments = mysqlTable(
   "incident_assignments",
   {
@@ -176,6 +148,7 @@ export const incidentAssignments = mysqlTable(
     teamId: int("team_id").notNull().references(() => teams.id),
     vehicleId: int("vehicle_id").references(() => vehicles.id, { onDelete: "set null" }),
     dispatchedByUserId: int("dispatched_by_user_id").notNull().references(() => users.id),
+    claimedByUserId: int("claimed_by_user_id").references(() => users.id, { onDelete: "set null" }),
     status: assignmentStatusEnum.notNull().default("pendente"),
     estimatedArrivalMinutes: int("estimated_arrival_minutes"),
     dispatchedAt: timestamp("dispatched_at").defaultNow().notNull(),
@@ -185,7 +158,7 @@ export const incidentAssignments = mysqlTable(
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
   },
-  table => [index("assignments_incident_idx").on(table.incidentId), index("assignments_team_status_idx").on(table.teamId, table.status)],
+  table => [index("assignments_incident_idx").on(table.incidentId), index("assignments_team_status_idx").on(table.teamId, table.status), index("assignments_claimed_user_idx").on(table.claimedByUserId)],
 );
 
 export const incidentEvidence = mysqlTable(
