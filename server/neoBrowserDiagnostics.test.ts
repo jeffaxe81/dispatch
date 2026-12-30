@@ -17,6 +17,15 @@ describe("sanitizeBrowserDiagnosticUrl", () => {
     ).toBe("https://gscprj.saas.digitro.cloud/neo/auth");
   });
 
+  it("redige credenciais embutidas antes de publicar o diagnóstico", () => {
+    expect(sanitizeBrowserDiagnosticUrl("https://fixture-user:fixture-pass@example.test/neo/auth?value=fixture#state"))
+      .toBe("https://example.test/neo/auth");
+  });
+
+  it("não registra esquemas arbitrários fornecidos externamente", () => {
+    expect(sanitizeBrowserDiagnosticUrl("private-fixture:opaque-value")).toBe("<redacted-url>");
+  });
+
   it("não persiste conteúdo de data/blob URLs", () => {
     expect(sanitizeBrowserDiagnosticUrl("data:text/html,secret-value")).toBe("data:<redacted>");
     expect(sanitizeBrowserDiagnosticUrl("blob:https://example.com/private-token")).toBe("blob:<redacted>");

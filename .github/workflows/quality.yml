@@ -187,7 +187,7 @@ jobs:
           node scripts/quality/phase-handoff-audit.mjs
 
       - name: Testar proteção offline da homologação externa
-        run: node --test scripts/inventory-external-preflight.test.mjs
+        run: node --test scripts/inventory-external-preflight.test.mjs scripts/inventory-workflow-safety.test.mjs scripts/visual-homologation-safety.test.mjs
 
       - name: Testar prévia não destrutiva da retenção GPS (F281)
         run: node --test scripts/gps-retention-preview.test.mjs

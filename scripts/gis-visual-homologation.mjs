@@ -1,45 +1,12 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { findChrome, waitForVisualReady, visualChildEnv } from "./visual-homologation-safety.mjs";
 
 const HOST = "127.0.0.1";
 const PORT = 4173;
 const URL = `http://${HOST}:${PORT}/`;
 const outputDir = resolve("artifacts/gis-homologation");
-
-function findChrome() {
-  const candidates = [
-    process.env.CHROME_BIN,
-    "google-chrome",
-    "google-chrome-stable",
-    "chromium",
-    "chromium-browser",
-  ].filter(Boolean);
-
-  for (const candidate of candidates) {
-    const check = spawnSync("bash", ["-lc", `command -v ${candidate}`], {
-      encoding: "utf8",
-    });
-    if (check.status === 0) return check.stdout.trim();
-  }
-
-  throw new Error("Chrome/Chromium não encontrado no executor.");
-}
-
-async function waitForServer() {
-  let lastError;
-  for (let attempt = 0; attempt < 80; attempt += 1) {
-    try {
-      const response = await fetch(URL);
-      if (response.ok) return;
-      lastError = new Error(`HTTP ${response.status}`);
-    } catch (error) {
-      lastError = error;
-    }
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 250));
-  }
-  throw new Error(`Servidor visual não iniciou: ${String(lastError)}`);
-}
 
 function chromeArgs(width, height) {
   return [
@@ -59,6 +26,8 @@ function runChrome(chrome, args) {
   const result = spawnSync(chrome, args, {
     encoding: "utf8",
     maxBuffer: 20 * 1024 * 1024,
+    timeout: 60_000,
+    env: visualChildEnv(),
   });
   if (result.status !== 0) {
     throw new Error(
@@ -123,7 +92,7 @@ const server = spawn(
   ],
   {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, NODE_ENV: "development" },
+    env: { ...visualChildEnv(), NODE_ENV: "development" },
   },
 );
 
@@ -136,7 +105,7 @@ server.stderr.on("data", chunk => {
 });
 
 try {
-  await waitForServer();
+  await waitForVisualReady(URL, "Servidor visual GIS", 20_000);
   const chrome = findChrome();
   const results = [
     await capture(chrome, "desktop-1440x900", 1440, 900),
