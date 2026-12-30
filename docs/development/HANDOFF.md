@@ -442,3 +442,7 @@ R004 52554738762 PASS 44/44, par Central 27e4c25 / Mobile 3c2f2ba; qualidade Cen
 
 ## 2026-12-30 UTC — Lote 1: PR #328 merge e SQL recovery
 [Registro](runs/2026-12-30_104726_UTC_LOTE1_CENTRAL_RECOVERY_SQL_PR328.md): merge isolado autorizado PR328 → main ce9ca9d7; 12/12 CIs pré-merge PASS. Semgrep Central 52730173884 1562/7 segurança, scanner bruto FAIL. Recovery leitura por 13 queries literais e tabela fechada; testes locais PASS, CI nova PENDING. Mobile ec244ce corrige quatro locais scanner e diagnostica API34. Nenhum deploy; GLOBAL NO_GO integral.
+
+
+## 2026-12-30 — Lote 1: tratamento residual e PR
+[Registro](runs/2026-12-30_LOTE1_RESIDUAL_TRIAGE_PR.md): correção de custo de regex d7489c4; Node local 4/4 após 2 falhas esperadas; CI canônica pendente. Scanner bruto FAILURE, sem supressão. PR draft, gates externos e reconciliação main pendentes. GLOBAL NO_GO.

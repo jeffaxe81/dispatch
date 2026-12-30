@@ -407,3 +407,7 @@ D4 Gitleaks (12, rotação verificada externamente), D3 CKV_GHA_7 (2) e residual
 
 ## 2026-12-29 UTC — Lote 1: liberação técnica de laboratório
 [Deliberação](runs/2026-12-29_204355_UTC_LOTE1_LIBERACAO_TECNICA_LAB.md): Central 1ed595f qualidade 5231/5231 e auth MySQL PASS; Mobile b54be0e qualidade 3885/3885, Android [52594047774](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/52594047774) tentativa 2 SUCCESS (APK + API34/35/36). Reteste exclusivo API34 162794321583 confirmou GPS permission_loss/force_stop e isolamento F284; primeira falha intermitente preservada, causa não comprovada. F284 R004 44/44 no par registrado, PWA lab apenas. GO laboratório no candidato testado; #266/#297 abertas, #273 adiada; scanner bruto FAILURE/aceite anterior, D1–D7, rotação D4, físico/institucional/operacional pendentes. GLOBAL NO_GO produtivo. Nenhum merge/deploy.
+
+
+## 2026-12-30 — Lote 1: tratamento residual e PR
+[Registro](runs/2026-12-30_LOTE1_RESIDUAL_TRIAGE_PR.md): correção de custo de regex d7489c4; Node local 4/4 após 2 falhas esperadas; CI canônica pendente. Scanner bruto FAILURE, sem supressão. PR draft, gates externos e reconciliação main pendentes. GLOBAL NO_GO.
