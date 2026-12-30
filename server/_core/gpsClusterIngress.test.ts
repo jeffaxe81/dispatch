@@ -31,6 +31,7 @@ describe("shared GPS pre-auth admission",()=>{
     const admit=createGpsClusterAdmission(reserve,()=>0);
     const requests=Array.from({length:GPS_CLUSTER_INGRESS_POLICY.maxWaiters},()=>admit(1));
     expect((await admit(1)).status).toBe(429);
+    await Promise.resolve(); // reservation starts in a microtask
     expect(reserve).toHaveBeenCalledTimes(1);
     finish({granted:64,remainingMs:60_000});
     const decisions=await Promise.all(requests);
@@ -52,5 +53,21 @@ describe("shared GPS pre-auth admission",()=>{
     now+=1000;
     reserve.mockResolvedValueOnce({granted:64,remainingMs:5000});
     expect((await admit(1)).status).toBe(200);
+  });
+  it("times out attached requests, never overlaps a stalled reservation, and forfeits a late grant",async()=>{
+    let now=0;
+    let finish!:(value:{granted:number;remainingMs:number})=>void;
+    const reserve=vi.fn((requested:number)=>Promise.resolve({granted:requested,remainingMs:60_000}));
+    reserve.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve;}));
+    const admit=createGpsClusterAdmission(reserve,()=>now,20);
+    const decisions=await Promise.all([admit(1),admit(1)]);
+    expect(decisions.map(d=>d.status)).toEqual([503,503]);
+    now=2000; // even after backoff, an unresolved DB call cannot be replaced
+    expect((await admit(1)).status).toBe(503);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    finish({granted:64,remainingMs:60_000});
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    expect((await admit(1)).status).toBe(200);
+    expect(reserve).toHaveBeenCalledTimes(2); // old grant was never used
   });
 });
