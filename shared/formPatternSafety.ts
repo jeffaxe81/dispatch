@@ -175,7 +175,7 @@ class PatternParser {
 
     this.index += 1;
     const min = this.readBound();
-    if (min === null) throw new Error("Invalid form pattern bound.");
+    if (min === null || min > MAX_PATTERN_REPETITION) throw new Error("Invalid form pattern bound.");
     if (this.pattern[this.index] === "}") {
       this.index += 1;
       return { min, max: min, variable: false };
@@ -187,7 +187,7 @@ class PatternParser {
       return { min, max: Number.POSITIVE_INFINITY, variable: true };
     }
     const max = this.readBound();
-    if (max === null || this.pattern[this.index] !== "}") throw new Error("Invalid form pattern range.");
+    if (max === null || max > MAX_PATTERN_REPETITION || this.pattern[this.index] !== "}") throw new Error("Invalid form pattern range.");
     this.index += 1;
     if (min > max) throw new Error("Reversed form pattern range.");
     return { min, max, variable: min !== max };
