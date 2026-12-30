@@ -1192,35 +1192,43 @@ export function teamLocationAdvancePredicate(teamId: number, capturedAt: Date) {
 }
 
 type GpsIncidentAuthorization = { incidentId: number; assignmentId: number; organizationId: number; statusRevision: number };
+type ActiveGpsIncident = {
+  incidentId: number; organizationId: number | null; statusRevision: number;
+  responsibleAgentId: number | null; ownershipClaimRequired: boolean;
+};
 
-function activeGpsIncidentRows(tx: any, teamId: number, actorUserId: number, expectedTenantId?: number) {
+// Lock every candidate for the team before applying owner/tenant filters.
+// Filtering first would hide competing dispatches or missing tenant scopes.
+function activeGpsIncidentRows(tx: MutationTx, teamId: number) {
   return tx.select({
     incidentId: incidents.id,
-    assignmentId: incidentAssignments.id,
     organizationId: incidentTenantScopes.organizationId,
     statusRevision: incidents.statusRevision,
+    responsibleAgentId: incidents.responsibleAgentId,
+    ownershipClaimRequired: incidents.ownershipClaimRequired,
   }).from(incidents)
-    .innerJoin(incidentAssignments, and(
-      eq(incidentAssignments.incidentId, incidents.id),
-      eq(incidentAssignments.teamId, teamId),
-      eq(incidentAssignments.status, "aceita"),
-    ))
-    .innerJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
+    .leftJoin(incidentTenantScopes, eq(incidentTenantScopes.incidentId, incidents.id))
     .where(and(
       eq(incidents.assignedTeamId, teamId),
-      eq(incidents.responsibleAgentId, actorUserId),
-      eq(incidents.ownershipClaimRequired, false),
       inArray(incidents.status, ["aceita", "em_atendimento", "pausada"]),
-      expectedTenantId !== undefined ? eq(incidentTenantScopes.organizationId, expectedTenantId) : undefined,
     ))
-    .orderBy(desc(incidentAssignments.acceptedAt), desc(incidentAssignments.id))
-    .for("update");
+    .orderBy(incidents.id).limit(2).for("update");
 }
 
-export function decideGpsIncidentAuthorization(rows: GpsIncidentAuthorization[]): GpsIncidentAuthorization {
+export function decideGpsIncidentAuthorization(rows: ActiveGpsIncident[], actorUserId: number, expectedTenantId?: number) {
   if (rows.length === 0) throw new TRPCError({ code: "FORBIDDEN", message: "O agente não possui ocorrência ativa sob sua responsabilidade." });
-  if (rows.length !== 1) throw new TRPCError({ code: "CONFLICT", message: "Há mais de uma ocorrência ativa para o agente. Atualize a posse antes de registrar a localização." });
-  return rows[0];
+  if (rows.length !== 1) throw new TRPCError({ code: "CONFLICT", message: "Há mais de uma ocorrência ativa para a equipe. Atualize a posse antes de registrar a localização." });
+  const row=rows[0];
+  if (row.responsibleAgentId!==actorUserId || row.ownershipClaimRequired!==false ||
+      row.organizationId===null || (expectedTenantId!==undefined && row.organizationId!==expectedTenantId))
+    throw new TRPCError({code:"FORBIDDEN",message:"O agente não possui ocorrência ativa sob sua responsabilidade."});
+  return {...row,organizationId:row.organizationId};
+}
+
+export function decideLatestGpsAssignment(latest: {id:number;status:string} | undefined): number {
+  if (!latest || latest.status!=="aceita")
+    throw new TRPCError({code:"FORBIDDEN",message:"Despacho sem atribuição aceita."});
+  return latest.id;
 }
 
 /** Update the actor request quota using an already-open transaction. */
@@ -1308,7 +1316,7 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     const scope=await lockMutationPermission(tx,actor,"occurrences.transition",input);
     // Resolve the current individual dispatch before quota, replay lookup or
     // any GPS write. Team membership alone is not an authorization boundary.
-    const preTeamOwnership = decideGpsIncidentAuthorization(await activeGpsIncidentRows(tx,input.teamId,input.userId,input.expectedTenantId));
+    const preTeamDispatch = decideGpsIncidentAuthorization(await activeGpsIncidentRows(tx,input.teamId),input.userId,input.expectedTenantId);
     const team = (await tx.select({id:teams.id,active:teams.active,organizationId:teams.organizationId,organizationalUnitId:teams.organizationalUnitId})
       .from(teams).where(eq(teams.id,input.teamId)).limit(1).for("update"))[0];
     if (!team?.active || (input.expectedTenantId !== undefined && team.organizationId !== input.expectedTenantId))
@@ -1316,9 +1324,22 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
     // Scope and expiration must be checked before any idempotency lookup,
     // including retries of a known capture after a role or unit changed.
     await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
-    const ownership = decideGpsIncidentAuthorization(await activeGpsIncidentRows(tx,input.teamId,input.userId,input.expectedTenantId));
-    if (ownership.incidentId !== preTeamOwnership.incidentId || ownership.assignmentId !== preTeamOwnership.assignmentId || ownership.organizationId !== preTeamOwnership.organizationId || ownership.statusRevision !== preTeamOwnership.statusRevision)
+    const dispatch = decideGpsIncidentAuthorization(await activeGpsIncidentRows(tx,input.teamId),input.userId,input.expectedTenantId);
+    if (dispatch.incidentId !== preTeamDispatch.incidentId || dispatch.organizationId !== preTeamDispatch.organizationId || dispatch.statusRevision !== preTeamDispatch.statusRevision)
       throw new TRPCError({code:"CONFLICT",message:"A ocorrência responsável foi alterada durante a captura GPS."});
+    if (team.organizationId!==dispatch.organizationId)
+      throw new TRPCError({code:"FORBIDDEN",message:"O agente não possui ocorrência ativa sob sua responsabilidade."});
+    // The latest assignment is authoritative regardless of status. An old
+    // accepted row must never resurrect a withdrawn/superseded dispatch.
+    const [latestAssignment]=await tx.select({id:incidentAssignments.id,status:incidentAssignments.status})
+      .from(incidentAssignments).where(and(eq(incidentAssignments.incidentId,dispatch.incidentId),
+        eq(incidentAssignments.teamId,input.teamId)))
+      .orderBy(desc(incidentAssignments.createdAt),desc(incidentAssignments.id)).limit(1).for("update");
+    const ownership: GpsIncidentAuthorization={
+      incidentId:dispatch.incidentId,assignmentId:decideLatestGpsAssignment(latestAssignment),
+      organizationId:dispatch.organizationId,statusRevision:dispatch.statusRevision,
+    };
+    await assertMutationTarget(tx,scope,team,input.expectedTenantId,input.session);
     // A capture can become stale while waiting for a database lock.
     assertRecentTeamLocation(input.capturedAt);
     assertAcceptableTeamLocationAccuracy(input.accuracyMeters);
@@ -1368,7 +1389,7 @@ export async function recordTeamLocation(input: { teamId: number; userId: number
       headingDegrees:input.headingDegrees?.toFixed(2)??null,capturedAt,
     };
     // A server-verified session, not a request-selected session or device, owns
-    // the stream. Lock order remains actor -> session -> scope -> team -> receipts.
+    // the stream. Lock order remains actor -> session -> scope -> incident -> team -> latest assignment -> receipts.
     const stream={sessionHash:hashLocalSessionId(input.session.jti),organizationId:captureScopeOrgId,teamId:input.teamId};
     const receiptScope=and(eq(teamLocationSequenceReceipts.sessionHash,stream.sessionHash),
       eq(teamLocationSequenceReceipts.organizationId,stream.organizationId),

@@ -3946,7 +3946,8 @@ describe("R004 GPS admission/write revision fence",()=>{
         expectedActor:{role:"user" as const,operationalRole:"agente" as const,teamId:team.id},
         latitude:0,longitude:0,accuracyMeters:10,capturedAt:new Date()};
       await recordTeamLocation(common);
-      await recordTeamLocation({...common,captureId:randomUUID(),sequence:1,deviceId:"synthetic-fence-device"});
+      const firstSequenced={...common,captureId:randomUUID(),sequence:1,deviceId:"synthetic-fence-device"};
+      await recordTeamLocation(firstSequenced);
       expect(await db.select().from(teamLocations).where(eq(teamLocations.teamId,team.id))).toHaveLength(2);
       const [after]=await db.select().from(gpsActorRequestQuotas).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
       expect(after.requestCount).toBe(4);
@@ -3964,6 +3965,40 @@ describe("R004 GPS admission/write revision fence",()=>{
       const original=await firstScope();
       expect(original.history).toHaveLength(2);
       expect(original.receipts.map(row=>row.sequence)).toEqual([1]);
+
+      // #297: the team position cannot be selected from one actor's subset
+      // when another active dispatch exists, even with a valid known UUID.
+      const [ambiguous]=await db.insert(incidents).values({
+        code:"gps-ambiguous-"+suffix,category:"Synthetic",description:"GPS ambiguity",address:"Synthetic address",
+        latitude:"0.0000000",longitude:"0.0000000",createdByUserId:other.id,assignedTeamId:team.id,
+        responsibleAgentId:other.id,status:"aceita",statusRevision:1,
+      }).$returningId();
+      await db.insert(incidentTenantScopes).values({incidentId:ambiguous.id,organizationId:org.id});
+      await db.insert(incidentAssignments).values({incidentId:ambiguous.id,teamId:team.id,dispatchedByUserId:other.id,status:"aceita",acceptedAt:new Date()});
+      try{
+        await expect(recordTeamLocation(firstSequenced)).rejects.toMatchObject({code:"CONFLICT"});
+        await expect(recordTeamLocation({...firstSequenced,captureId:randomUUID(),sequence:2})).rejects.toMatchObject({code:"CONFLICT"});
+        expect(await firstScope()).toEqual(original);
+      }finally{
+        await db.update(incidents).set({status:"concluida"}).where(eq(incidents.id,ambiguous.id));
+      }
+      // A later cancelled dispatch must not resurrect an older accepted
+      // assignment with the same incident and team. Both replay and fresh
+      // captures are denied before quota, receipt, map/history or audit.
+      const [withdrawn]=await db.insert(incidentAssignments).values({
+        incidentId:incident.id,teamId:team.id,dispatchedByUserId:agent.id,status:"cancelada",
+        createdAt:new Date(Date.now()+1000),
+      }).$returningId();
+      try{
+        await expect(recordTeamLocation(firstSequenced)).rejects.toMatchObject({code:"FORBIDDEN"});
+        await expect(recordTeamLocation({...firstSequenced,captureId:randomUUID(),sequence:2})).rejects.toMatchObject({code:"FORBIDDEN"});
+        expect(await firstScope()).toEqual(original);
+        const [uncharged]=await db.select().from(gpsActorRequestQuotas).where(eq(gpsActorRequestQuotas.actorUserId,agent.id));
+        expect(uncharged.requestCount).toBe(4);
+      }finally{
+        await db.delete(incidentAssignments).where(eq(incidentAssignments.id,withdrawn.id));
+      }
+      console.log("AXD_GPS_CURRENT_DISPATCH_FENCE_PASS");
       await db.update(localAuthSessions).set({revokedAt:new Date()}).where(eq(localAuthSessions.sessionHash,hashLocalSessionId(active.jti)));
       const oldLegacy={...common,capturedAt:new Date(common.capturedAt.getTime()+1)};
       await expect(recordTeamLocation(oldLegacy)).rejects.toMatchObject({code:"UNAUTHORIZED"});
