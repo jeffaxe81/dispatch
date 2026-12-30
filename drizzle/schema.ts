@@ -121,6 +121,10 @@ export const incidents = mysqlTable(
     longitude: decimal("longitude", { precision: 10, scale: 7 }).notNull(),
     assignedTeamId: int("assigned_team_id").references(() => teams.id, { onDelete: "set null" }),
     assignedVehicleId: int("assigned_vehicle_id").references(() => vehicles.id, { onDelete: "set null" }),
+    // Null preserves legacy/unassigned incidents; reconciled from main's 0038 claimed_by_user_id in 0042.
+    responsibleAgentId: int("responsible_agent_id").references(() => users.id),
+    // A returned, revoked, or ambiguous active attendance must be explicitly claimed before field writes resume.
+    ownershipClaimRequired: boolean("ownership_claim_required").notNull().default(false),
     createdByUserId: int("created_by_user_id").notNull().references(() => users.id),
     closedByUserId: int("closed_by_user_id").references(() => users.id, { onDelete: "set null" }),
     dispatchedAt: timestamp("dispatched_at"),
@@ -137,6 +141,30 @@ export const incidents = mysqlTable(
     index("incidents_status_priority_idx").on(table.status, table.priority),
     index("incidents_team_idx").on(table.assignedTeamId),
     index("incidents_created_at_idx").on(table.createdAt),
+  ],
+);
+
+// F284 candidate for isolated homologation. No runtime writer or purge registered outside the lab gate.
+export const incidentTransitionCommandReceipts = mysqlTable(
+  "incident_transition_command_receipts",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    commandId: varchar("command_id", { length: 36 }).notNull(),
+    actorUserId: int("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+    organizationId: int("organization_id").notNull(),
+    teamId: int("team_id").notNull(),
+    sessionHash: varchar("session_hash", { length: 64 }).notNull(),
+    incidentId: int("incident_id").notNull().references(() => incidents.id, { onDelete: "cascade" }),
+    payloadHash: varchar("payload_hash", { length: 64 }).notNull(),
+    resultStatus: mysqlEnum("result_status", incidentStatusValues).notNull(),
+    resultStatusRevision: int("result_status_revision").notNull(),
+    resultResponsibleAgentId: int("result_responsible_agent_id"),
+    appliedAt: timestamp("applied_at", { fsp: 3 }).default(sql`CURRENT_TIMESTAMP(3)`).notNull(),
+  },
+  table => [
+    uniqueIndex("incident_transition_receipt_command_uq").on(table.commandId),
+    index("incident_transition_receipt_incident_idx").on(table.incidentId),
+    index("incident_transition_receipt_applied_idx").on(table.appliedAt),
   ],
 );
 

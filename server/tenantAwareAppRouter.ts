@@ -1,3 +1,4 @@
+import { durableTransitionInputSchema, executeDurableTransition, getDurableQueueScope } from "./incidentTransitionDurableProcedure";
 import { incidentListInputSchema } from "./incidentListValidation";
 import { assertCurrentIncidentTransition, assertExpectedIncidentStatusRevision } from "./incidentTransitionConcurrency";
 import { gpsCaptureAcknowledgement, GPS_CAPTURE_ID_RE } from "./teamLocationCapture";
@@ -19,9 +20,9 @@ import {
   listIncidentEvidence,
   permanentlyDeleteIncident,
   recordTeamLocation,
-  assertGpsRequestQuota,
   respondToAssignment,
   transitionIncident,
+  transitionIncidentDurableLab,
   updateIncident,
   updateTeamShift,
   updateTeamStatus,
@@ -226,6 +227,26 @@ const tenantOverrides = router({
         if (!INCIDENT_TRANSITIONS[incident.status].includes(input.nextStatus)) throw new TRPCError({ code: "BAD_REQUEST", message: "Transição de status inválida." });
         return transitionIncident({ ...input, actorUserId: ctx.user.id, expectedTenantId: tenantId, expectedAssignedTeamId: incident.assignedTeamId, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
       }),
+    durableQueueScope: operationalProcedure.query(({ctx}) => getDurableQueueScope(ctx)),
+    // F284 — laboratory-only durable command (tenant scoped; gate in service).
+    transitionDurable: operationalProcedure
+      .input(durableTransitionInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const tenantId = await tenantFor(ctx);
+        const incident = requireIncident(await getIncidentForTenant(tenantId, input.incidentId));
+        const permission = input.nextStatus === "concluida" ? "occurrences.close" : "occurrences.transition";
+        await assertPermission(ctx.user, permission);
+        if (incident.assignedTeamId !== input.expectedAssignedTeamId) {
+          throw new TRPCError({ code: "CONFLICT", message: "Ocorrência não está mais vinculada à equipe informada." });
+        }
+        await assertTeamScope(ctx.user, incident.assignedTeamId, permission, tenantId);
+        // Receipt lookup precedes CAS inside the locked transaction. A committed
+        // command may be replayed even after its original revision has advanced.
+        return executeDurableTransition({
+          ctx, input, tenantId, transitionIncidentDurableLab,
+          session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id),
+        });
+      }),
     assign: operationalProcedure
       .input(z.object({ incidentId: z.number().int().positive(), teamId: z.number().int().positive(), vehicleId: z.number().int().positive().optional(), estimatedArrivalMinutes: z.number().int().min(1).max(720).optional(), expectedStatusRevision: z.number().int().positive().optional() }))
       .mutation(async ({ ctx, input }) => {
@@ -334,7 +355,6 @@ const tenantOverrides = router({
       return { success: true };
     }),
     recordLocation: operationalProcedure.input(z.object({ teamId: z.number().int().positive(), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), accuracyMeters: z.number().min(0).max(10000).optional(), speedMetersPerSecond: z.number().min(0).max(150).optional(), headingDegrees: z.number().min(0).max(360).optional(), captureId: z.string().regex(GPS_CAPTURE_ID_RE).optional(), sequence: z.number().int().min(1).max(GPS_MAX_SEQUENCE).optional(), deviceId: z.string().regex(GPS_SEQUENCE_DEVICE_ID_RE).optional(), capturedAt: z.date() })).mutation(async ({ ctx, input }) => {
-      await assertGpsRequestQuota(ctx.user.id);
       const tenantId = await tenantFor(ctx);
       await assertTeamTenant(tenantId, input.teamId);
       await assertTeamScope(ctx.user, input.teamId, "occurrences.transition", tenantId);

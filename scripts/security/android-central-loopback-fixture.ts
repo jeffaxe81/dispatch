@@ -34,14 +34,23 @@ async function main(){
   const [a]=await db.insert(users).values({openId:label+"agent",operationalRole:"agente",teamId,passwordHash:pw});
   const [b]=await db.insert(users).values({openId:label+"admin",role:"admin",operationalRole:"administrador",passwordHash:pw});
   const userId=a.insertId,adminId=b.insertId;
-  const [incident]=await db.insert(incidents).values({
-    code:label+"GPS",category:"Synthetic Android GPS",description:"Disposable GPS assignment",
-    address:"Synthetic",latitude:"-27.6",longitude:"-48.6",createdByUserId:adminId,
-    assignedTeamId:teamId,status:"aceita",acceptedAt:new Date(),
+  // Current GPS authorization requires a single accepted assignment with
+  // matching claimedByUserId, responsibleAgentId and explicit organization scope.
+  // Seed only the disposable CI fixture; never weaken recordTeamLocation.
+  await db.transaction(async tx=>{
+    const acceptedAt=new Date();
+    const [incident]=await tx.insert(incidents).values({
+      code:label+"-gps",category:"Synthetic Android GPS",description:"CI fixture only",
+      address:"Synthetic address",latitude:"-27.6000000",longitude:"-48.6000000",
+      createdByUserId:adminId,assignedTeamId:teamId,responsibleAgentId:userId,
+      ownershipClaimRequired:false,status:"aceita",statusRevision:1,acceptedAt,
+    }).$returningId();
+    await tx.insert(incidentTenantScopes).values({incidentId:incident.id,organizationId});
+    await tx.insert(incidentAssignments).values({
+      incidentId:incident.id,teamId,dispatchedByUserId:adminId,claimedByUserId:userId,
+      status:"aceita",acceptedAt,
+    });
   });
-  await db.insert(incidentTenantScopes).values({incidentId:incident.insertId,organizationId});
-  await db.insert(incidentAssignments).values({incidentId:incident.insertId,teamId,
-    dispatchedByUserId:adminId,claimedByUserId:userId,status:"aceita",acceptedAt:new Date()});
   const agent=await createLocalSessionToken(userId,pw),admin=await createLocalSessionToken(adminId,pw);
   const app=express();
   app.disable("x-powered-by");
