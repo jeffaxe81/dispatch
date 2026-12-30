@@ -29,14 +29,24 @@ jobs:
       HOMOLOGATION_USER_ID: ${{ vars.HOMOLOGATION_USER_ID }}
       HOMOLOGATION_INCIDENT_REFERENCE: ${{ vars.HOMOLOGATION_INCIDENT_REFERENCE }}
       HOMOLOGATION_TIMEOUT_MS: ${{ vars.HOMOLOGATION_TIMEOUT_MS }}
-      HOMOLOGATION_AUTH_TOKEN: ${{ secrets.HOMOLOGATION_AUTH_TOKEN }}
       HOMOLOGATION_ALLOWED_HOSTS: ${{ vars.HOMOLOGATION_ALLOWED_HOSTS }}
       HOMOLOGATION_EXECUTION_APPROVAL: ${{ inputs.confirm }}
       HOMOLOGATION_REPORT_DIR: artifacts/homologation
 
     steps:
+      - name: Validar confirmação explícita
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$HOMOLOGATION_EXECUTION_APPROVAL" != "AUTHORIZE_INVENTORY_HOMOLOGATION" ]]; then
+            echo "Confirmação explícita ausente." >&2
+            exit 1
+          fi
+
       - name: Obter código
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Preparar Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -51,6 +61,8 @@ jobs:
         run: corepack pnpm install --frozen-lockfile
 
       - name: Validar configuração de homologação
+        env:
+          HOMOLOGATION_AUTH_TOKEN: ${{ secrets.HOMOLOGATION_AUTH_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
@@ -77,9 +89,13 @@ jobs:
           esac
 
       - name: Validar destinos e aprovação offline
+        env:
+          HOMOLOGATION_AUTH_TOKEN: ${{ secrets.HOMOLOGATION_AUTH_TOKEN }}
         run: node scripts/inventory-external-preflight.mjs
 
       - name: Executar homologação externa
+        env:
+          HOMOLOGATION_AUTH_TOKEN: ${{ secrets.HOMOLOGATION_AUTH_TOKEN }}
         run: corepack pnpm homologation:inventory
 
       - name: Publicar evidências

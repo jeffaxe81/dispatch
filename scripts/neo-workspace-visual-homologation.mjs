@@ -1,6 +1,8 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { sanitizeBrowserDiagnosticUrl as sanitizeDiagnosticUrl } from "../server/neoBrowserDiagnostics.ts";
+import { findChrome, fetchVisualLoopback, waitForVisualReady, validateDevToolsWebSocket, visualChildEnv } from "./visual-homologation-safety.mjs";
 
 const HOST = "127.0.0.1";
 const PORT = 4174;
@@ -22,23 +24,6 @@ const ALLOWED_NETWORK_ERRORS = new Set([
   "net::ERR_NAME_NOT_RESOLVED",
   "net::ERR_TIMED_OUT",
 ]);
-
-function sanitizeDiagnosticUrl(value) {
-  if (value === "about:blank") return value;
-  if (value.startsWith("data:")) return "data:<redacted>";
-  if (value.startsWith("blob:")) return "blob:<redacted>";
-  try {
-    const url = new URL(value);
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
-      return `${url.protocol}<redacted>`;
-    }
-    url.search = "";
-    url.hash = "";
-    return url.toString();
-  } catch {
-    return "<redacted-url>";
-  }
-}
 
 function belongsToNeo(value) {
   try {
@@ -131,43 +116,11 @@ function getNeoAuthConfig() {
   return { username, password };
 }
 
-function findChrome() {
-  const candidates = [
-    process.env.CHROME_BIN,
-    "google-chrome",
-    "google-chrome-stable",
-    "chromium",
-    "chromium-browser",
-  ].filter(Boolean);
-
-  for (const candidate of candidates) {
-    const check = spawnSync("bash", ["-lc", `command -v ${candidate}`], { encoding: "utf8" });
-    if (check.status === 0) return check.stdout.trim();
-  }
-
-  throw new Error("Chrome/Chromium não encontrado no executor.");
-}
-
-async function waitForHttp(url, label) {
-  let lastError;
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    try {
-      const response = await fetch(url);
-      if (response.ok) return;
-      lastError = new Error(`HTTP ${response.status}`);
-    } catch (error) {
-      lastError = error;
-    }
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 150));
-  }
-  throw new Error(`${label} não iniciou: ${String(lastError)}`);
-}
-
 async function waitForDevTools(profilePath, chromeProcess, getChromeOutput) {
   const activePortFile = resolve(profilePath, "DevToolsActivePort");
-  let lastError;
+  const deadline = performance.now() + 30_000;
 
-  for (let attempt = 0; attempt < 120; attempt += 1) {
+  while (performance.now() < deadline) {
     if (chromeProcess.exitCode !== null) {
       throw new Error(
         `Chrome encerrou antes do DevTools iniciar (exit=${chromeProcess.exitCode}). ${getChromeOutput()}`,
@@ -178,19 +131,21 @@ async function waitForDevTools(profilePath, chromeProcess, getChromeOutput) {
       const value = await readFile(activePortFile, "utf8");
       const [portLine] = value.trim().split(/\r?\n/);
       const port = Number(portLine);
-      if (Number.isInteger(port) && port > 0) {
-        await waitForHttp(`http://127.0.0.1:${port}/json/version`, "Chrome DevTools");
-        return port;
+      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
+        const response = await fetchVisualLoopback(`http://127.0.0.1:${port}/json/version`, {}, Math.min(2000, remaining));
+        const ready = response.ok;
+        await response.body?.cancel();
+        if (ready) return port;
       }
-      lastError = new Error(`Porta inválida em DevToolsActivePort: ${portLine}`);
-    } catch (error) {
-      lastError = error;
+    } catch {
+      // Retry only the local DevTools endpoint until the deadline.
     }
 
     await new Promise(resolvePromise => setTimeout(resolvePromise, 150));
   }
 
-  throw new Error(`Chrome DevTools não iniciou: ${String(lastError)}. ${getChromeOutput()}`);
+  throw new Error("Chrome DevTools não iniciou no limite de tempo.");
 }
 
 function createCdpClient(socket) {
@@ -409,7 +364,7 @@ const vite = spawn(
   ],
   {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, NODE_ENV: "development" },
+    env: { ...visualChildEnv(), NODE_ENV: "development" },
   },
 );
 
@@ -421,7 +376,7 @@ let chrome;
 let socket;
 
 try {
-  await waitForHttp(URL, "Servidor visual NEO");
+  await waitForVisualReady(URL, "Servidor visual NEO", 20_000);
 
   const chromeBin = findChrome();
   let chromeOutput = "";
@@ -430,23 +385,24 @@ try {
     "--no-sandbox",
     "--disable-dev-shm-usage",
     "--disable-gpu",
+    "--remote-debugging-address=127.0.0.1",
     "--remote-debugging-port=0",
     `--user-data-dir=${chromeProfile}`,
     "about:blank",
-  ], { stdio: ["ignore", "pipe", "pipe"] });
+  ], { stdio: ["ignore", "pipe", "pipe"], env: visualChildEnv() });
   chrome.stdout.on("data", chunk => { chromeOutput += chunk.toString(); });
   chrome.stderr.on("data", chunk => { chromeOutput += chunk.toString(); });
 
   const debugPort = await waitForDevTools(chromeProfile, chrome, () => chromeOutput.slice(-4000));
 
-  const created = await fetch(
+  const created = await fetchVisualLoopback(
     `http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(URL)}`,
     { method: "PUT" },
   );
   if (!created.ok) throw new Error("Não foi possível abrir a página de homologação NEO.");
   const target = await created.json();
 
-  socket = new WebSocket(target.webSocketDebuggerUrl);
+  socket = new WebSocket(validateDevToolsWebSocket(target.webSocketDebuggerUrl, debugPort));
   await new Promise((resolvePromise, reject) => {
     socket.onopen = resolvePromise;
     socket.onerror = reject;

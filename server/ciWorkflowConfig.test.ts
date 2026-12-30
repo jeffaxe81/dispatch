@@ -72,7 +72,7 @@ describe("workflow de qualidade do GitHub", () => {
       .filter((step: { run?: string }) => step.run)
       .map((step: { run: string }) => step.run);
 
-    expect(commands).toHaveLength(11);
+    expect(commands).toHaveLength(12);
     expect(commands.slice(0, 7)).toEqual([
       "corepack enable",
       "corepack pnpm install --frozen-lockfile",
@@ -84,12 +84,13 @@ describe("workflow de qualidade do GitHub", () => {
     ]);
     expect(commands[7]).toContain("node --test scripts/quality/phase-handoff-audit.nodecheck.mjs");
     expect(commands[7]).toContain("node scripts/quality/phase-handoff-audit.mjs");
-    expect(commands.slice(8, 10)).toEqual([
-      "node --test scripts/inventory-external-preflight.test.mjs",
+    expect(commands.slice(8, 11)).toEqual([
+      "node --test scripts/inventory-external-preflight.test.mjs scripts/inventory-workflow-safety.test.mjs scripts/visual-homologation-safety.test.mjs",
+      "node --test scripts/gps-retention-preview.test.mjs",
       "corepack pnpm build",
     ]);
-    expect(commands[10]).toContain("docker compose config");
-    expect(commands[10]).toContain("docker compose build app migrate");
+    expect(commands[11]).toContain("docker compose config");
+    expect(commands[11]).toContain("docker compose build app migrate");
   });
 
   it("não usa segredos, integração, escrita ou entrega", () => {

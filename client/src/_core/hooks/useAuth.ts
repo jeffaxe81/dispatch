@@ -8,6 +8,18 @@ type UseAuthOptions = {
   redirectPath?: string;
 };
 
+/**
+ * Only same-origin, absolute paths are accepted for post-logout redirects.
+ * Anything else (scheme, protocol-relative "//host", backslashes or control
+ * characters) falls back to /login, preventing an open redirect.
+ */
+export function safeRedirectPath(path: string | undefined): string {
+  if (typeof path !== "string" || path.length === 0 || path.length > 2048) return "/login";
+  if (!path.startsWith("/") || path.startsWith("//")) return "/login";
+  if (path.includes("\\") || /[\u0000-\u001f\u007f]/.test(path)) return "/login";
+  return path;
+}
+
 export function useAuth(options?: UseAuthOptions) {
   const { redirectOnUnauthenticated = false, redirectPath } = options ?? {};
   const utils = trpc.useUtils();
@@ -70,7 +82,7 @@ export function useAuth(options?: UseAuthOptions) {
     if (typeof window === "undefined") return;
     if (redirectPath && window.location.pathname === redirectPath) return;
 
-    window.location.href = redirectPath ?? "/login";
+    window.location.assign(safeRedirectPath(redirectPath));
   }, [
     redirectOnUnauthenticated,
     redirectPath,

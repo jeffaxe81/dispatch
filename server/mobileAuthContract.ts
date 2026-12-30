@@ -57,13 +57,16 @@ function deny(): never {
 
 // Match the native Java raw URI contract. Do not let WHATWG URL
 // canonicalization accept an alternate port, host case, dot segment or key.
-const HOST = "[a-z0-9]+(?:[.-][a-z0-9]+)*";
-const ENDPOINT = new RegExp("^https://("+HOST+")(/[^?#]*)?$");
+const ENDPOINT = /^https:\/\/([a-z0-9]+(?:[.-][a-z0-9]+)*)(\/[^?#]*)?$/;
+function isIpv4Hostname(hostname: string) {
+  const parts = hostname.split(".");
+  return parts.length === 4 && parts.every(part => /^\d+$/.test(part) && Number(part) <= 255);
+}
 function secureEndpoint(uri:string,issuer:boolean):URL {
   if(typeof uri!=="string"||uri.length>512) return deny();
   const match=ENDPOINT.exec(uri);
   if(!match||match[0]!==uri||!match[1].includes(".")||match[1].startsWith("127.")||
-     /^\d+(?:\.\d+)+$/.test(match[1])) return deny();
+     isIpv4Hostname(match[1])) return deny();
   const path=match[2]??"";
   if(issuer ? path!=="" : !/^\/[A-Za-z0-9/_-]+$/.test(path)||path.includes("//")) return deny();
   let url:URL;

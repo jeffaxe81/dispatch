@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { INCIDENT_STATUSES, type IncidentStatus } from "./operations";
+import { compileSafeFormPattern, matchesSafeFormPattern } from "./formPatternSafety";
 
 export const FORM_FIELD_TYPES = [
   "short_text", "long_text", "number", "currency", "date", "time", "date_time",
@@ -102,6 +103,9 @@ export const formSchemaDefinitionSchema = z.object({
       keys.add(field.key);
     }
 
+    if ((field.type === "short_text" || field.type === "long_text" || field.type === "address") && field.pattern !== undefined && !compileSafeFormPattern(field.pattern)) {
+      ctx.addIssue({ code: "custom", path: ["fields", index, "pattern"], message: "Padrão regex inválido ou potencialmente inseguro." });
+    }
     if ((field.type === "short_text" || field.type === "long_text" || field.type === "address") && field.minLength !== undefined && field.maxLength !== undefined && field.minLength > field.maxLength) {
       ctx.addIssue({ code: "custom", path: ["fields", index], message: "minLength não pode ser maior que maxLength." });
     }
@@ -171,11 +175,7 @@ function validateText(field: Extract<FormFieldDefinition, { type: "short_text" |
   if (field.minLength !== undefined && value.length < field.minLength) return false;
   if (field.maxLength !== undefined && value.length > field.maxLength) return false;
   if (field.pattern !== undefined) {
-    try {
-      if (!new RegExp(field.pattern).test(value)) return false;
-    } catch {
-      return false;
-    }
+    if (!matchesSafeFormPattern(field.pattern, value)) return false;
   }
   return true;
 }

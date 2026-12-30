@@ -27,20 +27,6 @@ jobs:
   gps-pwa-https:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: r004-ci-disposable-root
-          MYSQL_DATABASE: dispatch_r004_homologation
-          MYSQL_USER: r004_test
-          MYSQL_PASSWORD: r004-ci-disposable-user
-        ports: [3306/tcp]
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=20
     env:
       CI: 'true'
       NODE_ENV: test
@@ -109,11 +95,41 @@ jobs:
           echo "AXE_V8_TLS_DIR=$tls" >> "$GITHUB_ENV"
           echo "NODE_EXTRA_CA_CERTS=$tls/ca.pem" >> "$GITHUB_ENV"
       - name: GPS real HTTPS browser and MySQL 8.4
-        env:
-          AXE_R004_MYSQL_TEST_DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
-          DATABASE_URL: mysql://r004_test:r004-ci-disposable-user@127.0.0.1:${{ job.services.mysql.ports[3306] }}/dispatch_r004_homologation
+        shell: bash
         run: |
           set -euo pipefail
+          # No fixed credentials, no runner-wide MySQL port, no persisted configuration.
+          root_password="$(openssl rand -hex 32)"
+          lab_password="$(openssl rand -hex 32)"
+          printf '::add-mask::%s\n' "$root_password" "$lab_password"
+          container=""
+          cleanup() { if [[ -n "$container" ]]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi; }
+          trap cleanup EXIT
+          container="$(MYSQL_ROOT_PASSWORD="$root_password" MYSQL_PASSWORD="$lab_password" \
+            docker run --rm --detach \
+              --publish 127.0.0.1::3306 \
+              --env MYSQL_ROOT_PASSWORD --env MYSQL_PASSWORD \
+              --env MYSQL_DATABASE=dispatch_r004_homologation --env MYSQL_USER=r004_test \
+              mysql:8.4)"
+          unset root_password
+          binding="$(docker port "$container" 3306/tcp)"
+          [[ "$binding" =~ ^127\.0\.0\.1:([0-9]+)$ ]]
+          port="${BASH_REMATCH[1]}"
+          ready=false
+          for ((attempt=0; attempt<60; attempt++)); do
+            if MYSQL_PWD="$lab_password" docker exec --env MYSQL_PWD "$container" \
+              mysql --protocol=TCP -h 127.0.0.1 -u r004_test -D dispatch_r004_homologation \
+              -Nse "SELECT 1" >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          export AXE_R004_MYSQL_TEST_DATABASE_URL="mysql://r004_test:${lab_password}@127.0.0.1:${port}/dispatch_r004_homologation"
+          printf '::add-mask::%s\n' "$AXE_R004_MYSQL_TEST_DATABASE_URL"
+          export DATABASE_URL="$AXE_R004_MYSQL_TEST_DATABASE_URL"
+          unset lab_password
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$GITHUB_SHA" = "$EXPECTED_CENTRAL_SHA"
           corepack pnpm exec vitest run --config vitest.integration.config.ts server/gpsPwaHttps.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/gps-pwa-https.log"
