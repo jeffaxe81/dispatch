@@ -22,6 +22,7 @@ vi.mock("@/lib/trpc", () => ({
       list: { useQuery: () => ({ data: { rows: mocks.rows.length ? mocks.rows : defaultRows }, isLoading: false, isFetching: false, error: null, refetch: mocks.refetch }) },
       respondToAssignment: { useMutation: () => ({ mutate: vi.fn(), isPending: false }) },
       transition: { useMutation: () => ({ mutate: vi.fn(), isPending: false, error: null }) },
+      changeOwnership: { useMutation: () => ({ mutate: vi.fn(), isPending: false, error: null }) },
       evidence: {
         list: { useQuery: () => ({ data: [], isLoading: false, error: null }) },
         upload: { useMutation: () => ({ mutateAsync: mocks.upload, isPending: false, error: mocks.uploadError }) },

@@ -43,11 +43,22 @@ export function assertCanEditIncident(user: CurrentUser, incident: Incident) {
   }
 }
 
+/** An assigned agent is authoritative; explicit claim is required when returned/unreconciled. */
+export function assertIncidentAgentOwnership(user: CurrentUser, incident: Pick<Incident, "responsibleAgentId"> & Partial<Pick<Incident, "ownershipClaimRequired">>) {
+  if (user.operationalRole === "agente" && incident.responsibleAgentId == null && incident.ownershipClaimRequired === true) {
+    throw new TRPCError({ code: "CONFLICT", message: "Atendimento devolvido. Assuma o atendimento antes de registrar ações." });
+  }
+  if (user.operationalRole === "agente" && incident.responsibleAgentId != null && incident.responsibleAgentId !== user.id) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Outro agente já assumiu este atendimento. Solicite a redistribuição à supervisão." });
+  }
+}
+
 export function assertCanTransitionIncident(user: CurrentUser, incident: Incident, nextStatus: IncidentStatus) {
   assertCanReadIncident(user, incident);
   if (user.operationalRole === "agente") {
     const allowed = new Set<IncidentStatus>(["aceita", "em_atendimento", "pausada", "concluida"]);
     if (!allowed.has(nextStatus)) throw new TRPCError({ code: "FORBIDDEN", message: "O agente só atualiza o atendimento da própria equipe." });
+    assertIncidentAgentOwnership(user, incident);
   }
   if (user.operationalRole === "operador" && nextStatus !== "aguardando_despacho" && nextStatus !== "cancelada") {
     throw new TRPCError({ code: "FORBIDDEN", message: "O operador só encaminha ou cancela ocorrências em triagem." });
@@ -63,6 +74,7 @@ export function assertCanAddIncidentEvidence(user: CurrentUser, incident: Incide
     throw new TRPCError({ code: "FORBIDDEN", message: "Somente agentes vinculados a uma equipe podem registrar evidências." });
   }
   assertOwnTeam(user, user.teamId);
+  assertIncidentAgentOwnership(user, incident);
   if (incident.status !== "aceita" && incident.status !== "em_atendimento" && incident.status !== "pausada") {
     throw new TRPCError({ code: "BAD_REQUEST", message: "Evidências só podem ser adicionadas após o aceite e antes da conclusão do atendimento." });
   }
