@@ -42,10 +42,10 @@ describe("workspace widget registry", () => {
       "kanban",
       "incident-detail",
       "resources",
-      "sla-alerts",
       "operational-timeline",
       "configurable-dashboard",
     ]));
+    expect(widgets.some(widget => widget.type === "sla-alerts")).toBe(false);
     expect(widgets.some(widget => widget.type === "work-shift")).toBe(false);
     expect(widgets.some(widget => widget.type === "neo-communication")).toBe(false);
     expect(widgets.some(widget => widget.type === "authorized-iframe")).toBe(false);
@@ -59,6 +59,10 @@ describe("workspace widget registry", () => {
     expect(listAllowedWorkspaceWidgets(new Set()).map(widget => widget.type)).not.toEqual(
       expect.arrayContaining(["neo-communication", "authorized-iframe"]),
     );
+  });
+
+  it("requires workflow_tasks.view for the Workflow SLA widget", () => {
+    expect(listAllowedWorkspaceWidgets(new Set(["workflow_tasks.view"])).map(widget => widget.type)).toEqual(["sla-alerts"]);
   });
 
   it("requires forms.view for dynamic forms", () => {

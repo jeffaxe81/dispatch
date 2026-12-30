@@ -12,6 +12,10 @@ export type WorkflowSlaOperationalRow = {
   scheduledAt: string;
   correlationId: string;
   attempts: number;
+  // Epoch ms from the ledger; needed to prove expired leases and waiting
+  // retries without loading the full list (D-012J J3).
+  leaseExpiresAtMs: number | null;
+  nextAttemptAtMs: number | null;
 };
 
 export type WorkflowSlaOperationalItem = WorkflowSlaOperationalRow & {
@@ -19,8 +23,21 @@ export type WorkflowSlaOperationalItem = WorkflowSlaOperationalRow & {
   timing: "future" | "due";
 };
 
+export type WorkflowSlaOperationalSnapshotRow = {
+  pending: number;
+  leased: number;
+  deadLetter: number;
+  expiredLeases: number;
+  waitingRetries: number;
+  overdue: number;
+  maxLagMinutes: number;
+};
+
+export type WorkflowSlaOperationalSnapshot = WorkflowSlaOperationalSnapshotRow & { generatedAt: string };
+
 export type WorkflowSlaOperationalReadStore = {
   list(input: { organizationId: number; limit: number; now: string }): Promise<WorkflowSlaOperationalRow[]>;
+  snapshot(input: { organizationId: number; now: string }): Promise<WorkflowSlaOperationalSnapshotRow>;
 };
 
 function positiveId(value: number, label: string) {
@@ -51,7 +68,19 @@ function validateRow(row: WorkflowSlaOperationalRow, organizationId: number) {
     throw new Error("Correlação SLA inválida.");
   }
   strictUtc(row.scheduledAt, "scheduledAt");
+  optionalTimestampMs(row.leaseExpiresAtMs, "leaseExpiresAtMs");
+  optionalTimestampMs(row.nextAttemptAtMs, "nextAttemptAtMs");
 }
+
+function optionalTimestampMs(value: number | null, label: string): number | null {
+  if (value === null) return null;
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${label} inválido.`);
+  return value;
+}
+
+const snapshotFields = [
+  "pending", "leased", "deadLetter", "expiredLeases", "waitingRetries", "overdue", "maxLagMinutes",
+] as const;
 
 export function createWorkflowSlaOperationalReadModel(store: WorkflowSlaOperationalReadStore) {
   return {
@@ -71,6 +100,29 @@ export function createWorkflowSlaOperationalReadModel(store: WorkflowSlaOperatio
           timing: scheduledMs <= nowMs ? "due" as const : "future" as const,
         };
       });
+    },
+    /**
+     * Tenant-wide operational counters computed by the store over every SLA
+     * row, independent of the bounded list page. Fail-closed on invalid input.
+     */
+    async snapshot(input: { organizationId: number; now: string }): Promise<WorkflowSlaOperationalSnapshot> {
+      positiveId(input.organizationId, "organizationId");
+      strictUtc(input.now, "now");
+      const row = await store.snapshot({ organizationId: input.organizationId, now: input.now });
+      for (const field of snapshotFields) {
+        const value = row?.[field];
+        if (!Number.isSafeInteger(value) || value < 0) throw new Error(`Métrica SLA inválida: ${field}.`);
+      }
+      return {
+        pending: row.pending,
+        leased: row.leased,
+        deadLetter: row.deadLetter,
+        expiredLeases: row.expiredLeases,
+        waitingRetries: row.waitingRetries,
+        overdue: row.overdue,
+        maxLagMinutes: row.maxLagMinutes,
+        generatedAt: input.now,
+      };
     },
   };
 }

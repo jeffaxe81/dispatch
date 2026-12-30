@@ -49,7 +49,7 @@ describe("D-010C workspace widget contract", () => {
     expect(parseWorkspaceWidgetSettings("kanban", {})).toEqual({ statuses: [], priorities: [] });
     expect(parseWorkspaceWidgetSettings("incident-detail", {})).toEqual({ compact: false });
     expect(parseWorkspaceWidgetSettings("resources", {})).toEqual({ includeVehicles: true });
-    expect(parseWorkspaceWidgetSettings("sla-alerts", {})).toEqual({ riskMinutes: 15 });
+    expect(parseWorkspaceWidgetSettings("sla-alerts", {})).toEqual({ limit: 50, eventKinds: [], deliveryStatuses: [] });
     expect(parseWorkspaceWidgetSettings("neo-communication", {})).toEqual({ applicationId: "neo-interact" });
     expect(parseWorkspaceWidgetSettings("operational-timeline", {})).toEqual({ mode: "summary" });
     expect(parseWorkspaceWidgetSettings("dynamic-form", {})).toEqual({});
@@ -58,7 +58,16 @@ describe("D-010C workspace widget contract", () => {
   });
 
   it("validates bounded D-010C settings", () => {
-    expect(parseWorkspaceWidgetSettings("sla-alerts", { riskMinutes: 30 })).toEqual({ riskMinutes: 30 });
+    expect(parseWorkspaceWidgetSettings("sla-alerts", { limit: 100, eventKinds: ["overdue"], taskId: 7 }))
+      .toEqual({ limit: 100, eventKinds: ["overdue"], deliveryStatuses: [], taskId: 7 });
+    expect(() => parseWorkspaceWidgetSettings("sla-alerts", { limit: 0 })).toThrow();
+    expect(() => parseWorkspaceWidgetSettings("sla-alerts", { limit: 101 })).toThrow();
+    expect(() => parseWorkspaceWidgetSettings("sla-alerts", { deliveryStatuses: ["sent"] })).toThrow();
+    expect(() => parseWorkspaceWidgetSettings("sla-alerts", { assigneeUserId: 0 })).toThrow();
+    expect(() => parseWorkspaceWidgetSettings("sla-alerts", { unknownKey: true })).toThrow();
+    // Legacy occurrence-age threshold still loads from persisted layouts, never consumed.
+    expect(parseWorkspaceWidgetSettings("sla-alerts", { riskMinutes: 30 }))
+      .toEqual({ limit: 50, eventKinds: [], deliveryStatuses: [] });
     expect(() => parseWorkspaceWidgetSettings("sla-alerts", { riskMinutes: -1 })).toThrow();
     expect(parseWorkspaceWidgetSettings("authorized-iframe", { applicationId: "neo-interact" })).toEqual({ applicationId: "neo-interact" });
   });
