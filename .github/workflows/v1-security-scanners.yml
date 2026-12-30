@@ -1,0 +1,31 @@
+name: V1.0 independent security scanners
+
+on:
+  push:
+    branches: ["integration/master-30-frentes"]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: F07 / ${{ matrix.scanner }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        scanner: [gitleaks, semgrep, checkov]
+    steps:
+      - name: Obter candidato exato e histórico sem credenciais persistentes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verificar processamento sanitizado de resultados
+        run: python3 -B scripts/security/v1-scanners-test.py
+      - name: Executar scanner independente
+        env:
+          SCANNER: ${{ matrix.scanner }}
+        run: python3 scripts/security/v1-scanners.py "$SCANNER"

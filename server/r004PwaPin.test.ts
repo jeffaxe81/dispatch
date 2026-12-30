@@ -27,3 +27,25 @@ describe("R004 PWA candidate identity", () => {
     expect(workflow).toContain('"$GITHUB_SHA" "$EXPECTED_MOBILE_SHA"');
   });
 });
+
+describe("R004 ephemeral MySQL credentials", () => {
+  it("generates in-run credentials, binds MySQL to loopback and preserves the real test gate", () => {
+    const run = workflow.slice(workflow.indexOf("- name: R004 integration against disposable MySQL"));
+    expect(workflow).not.toMatch(/^\s*MYSQL_(?:ROOT_PASSWORD|PASSWORD):/m);
+    expect(workflow).not.toContain("job.services.mysql");
+    expect(run.match(/openssl rand -hex 32/g)).toHaveLength(2);
+    expect(run).toContain("--publish 127.0.0.1::3306");
+    expect(run).toContain("trap cleanup EXIT");
+    expect(run).toContain("mysql:8.4");
+    expect(run).toContain("--env MYSQL_DATABASE=dispatch_r004_homologation --env MYSQL_USER=r004_test");
+    expect(run).toContain('-u r004_test -D dispatch_r004_homologation');
+    const url = run.indexOf('export AXE_R004_MYSQL_TEST_DATABASE_URL=');
+    const shared = run.indexOf('export DATABASE_URL="$AXE_R004_MYSQL_TEST_DATABASE_URL"');
+    const tests = run.indexOf('corepack pnpm exec vitest run');
+    expect(url).toBeGreaterThan(0);
+    expect(shared).toBeGreaterThan(url);
+    expect(tests).toBeGreaterThan(shared);
+    expect(run).toContain("::add-mask::");
+    expect(run).toContain("AXD_PWA_CANDIDATE_PAIR_PASS");
+  });
+});

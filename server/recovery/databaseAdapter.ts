@@ -8,17 +8,14 @@ import type {
   StorageReference,
 } from "./types";
 
-const MAX_STDERR_BYTES = 8 * 1024;
+import {
+  CRITICAL_TABLES,
+  RECOVERY_READ_SQL,
+  criticalTableCountSql,
+  executeRecoveryReadQuery,
+} from "./readQueries";
 
-const CRITICAL_TABLES = [
-  "users",
-  "user_profiles",
-  "teams",
-  "incidents",
-  "incident_assignments",
-  "incident_evidence",
-  "audit_logs",
-] as const;
+const MAX_STDERR_BYTES = 8 * 1024;
 
 type QueryRow = Record<string, unknown>;
 
@@ -122,7 +119,7 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
 
   async isEmpty(): Promise<boolean> {
     const count = await this.queryCount(
-      "SELECT COUNT(*) AS count FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'"
+      RECOVERY_READ_SQL.empty
     );
     return count === 0;
   }
@@ -131,7 +128,7 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
     const counts: Record<string, number> = {};
     for (const table of CRITICAL_TABLES) {
       counts[table] = await this.queryCount(
-        `SELECT COUNT(*) AS count FROM ${table}`
+        criticalTableCountSql(table)
       );
     }
     return counts;
@@ -141,11 +138,11 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
     return this.withConnection(async connection => {
       const evidence = await this.queryRows(
         connection,
-        "SELECT id, storage_key, file_name, content_type, byte_size FROM incident_evidence"
+        RECOVERY_READ_SQL.evidence
       );
       const profiles = await this.queryRows(
         connection,
-        "SELECT id, avatar_storage_key, avatar_content_type FROM user_profiles WHERE avatar_storage_key IS NOT NULL"
+        RECOVERY_READ_SQL.profiles
       );
       return [
         ...evidence.map(row => ({
@@ -202,13 +199,13 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
     const [orphanEvidence, orphanAssignments, brokenProfileUserLinks] =
       await Promise.all([
         this.queryCount(
-          "SELECT COUNT(*) AS count FROM incident_evidence AS evidence LEFT JOIN incidents AS incident ON incident.id = evidence.incident_id WHERE incident.id IS NULL"
+          RECOVERY_READ_SQL.orphanEvidence
         ),
         this.queryCount(
-          "SELECT COUNT(*) AS count FROM incident_assignments AS assignment LEFT JOIN incidents AS incident ON incident.id = assignment.incident_id WHERE incident.id IS NULL"
+          RECOVERY_READ_SQL.orphanAssignments
         ),
         this.queryCount(
-          "SELECT COUNT(*) AS count FROM user_profiles AS profile LEFT JOIN users AS user ON user.id = profile.user_id WHERE user.id IS NULL"
+          RECOVERY_READ_SQL.brokenProfileUserLinks
         ),
       ]);
     return { orphanEvidence, orphanAssignments, brokenProfileUserLinks };
@@ -292,11 +289,7 @@ export class MysqlCliRecoveryAdapter implements DatabaseRecoveryAdapter {
     connection: Connection,
     sql: string
   ): Promise<QueryRow[]> {
-    const [rows] = await connection.query(sql);
-    if (!Array.isArray(rows)) {
-      throw new Error("database query did not return rows");
-    }
-    return rows as QueryRow[];
+    return executeRecoveryReadQuery(connection, sql);
   }
 
   private async withConnection<T>(

@@ -23,6 +23,8 @@ const coverageRules = [
   { prefix: "workspace", suites: ["server/routers/workspace.test.ts", "server/rootRouter.workspace.test.ts", "server/workspace/workspaceLayoutService.test.ts", "server/workspace/workspaceLayoutRepository.test.ts", "server/workspace/workspaceAccessContext.test.ts", "client/src/pages/WorkspaceExternalScreenPage.test.tsx", "client/src/workspace/multimonitor/multimonitorSecurity.test.ts"], evidence: "D-010A/B: layout próprio e superfícies autorizadas, tenant/usuário resolvidos exclusivamente no servidor, seletor screenId restrito ao layout autorizado e regressões de segurança do multi-monitor." },
   { prefix: "gis", suites: ["server/gisService.test.ts", "server/routingProvider.test.ts", "client/src/components/LeafletOperationalMap.test.ts"], evidence: "Roteamento OSRM, ranking por proximidade/ETA e representação operacional Leaflet; contratos tRPC exercitados indiretamente pelas regras e serviços GIS." },
   { prefix: "workflows", suites: ["server/workflows.router.test.ts", "server/workflowExecutor.test.ts", "server/workflowTransactions.test.ts", "server/workflowExecutionTransactions.test.ts", "client/src/pages/WorkflowBuilderPage.test.tsx", "client/src/pages/WorkflowBuilderPage.full.test.tsx", "client/src/pages/ExecutionsPage.test.tsx"], evidence: "CRUD, publicação, execução, retry, transações e editor visual." },
+  { procedure: "incidents.durableQueueScope", suites: ["server/incidentDurableSession.test.ts","server/r004SessionRevocation.integration.test.ts"], evidence: "Marcador de sessão não credencial, escopo e gate isolado F284; sem promoção produtiva." },
+  { procedure: "incidents.transitionDurable", suites: ["server/incidentTransitionDurableProcedure.test.ts","server/r004SessionRevocation.integration.test.ts"], evidence: "Comando durável F284 e replay HTTP isolado, sem promoção produtiva." },
   { prefix: "incidents", suites: ["server/incidentLifecycle.router.test.ts", "server/triageAndShift.router.test.ts", "server/incidentEvidence.router.test.ts", "server/incidentEvidence.test.ts", "server/incidentDeletion.test.ts", "server/operationalReports.test.ts", "client/src/pages/AgentPage.test.tsx"], evidence: "Lista/detalhe, criação, atualização, triagem, despacho, aceite, transições, evidências, auditoria, exportação e exclusão." },
   { prefix: "audit", suites: ["server/incidentLifecycle.router.test.ts", "client/src/pages/OperationsLogPage.test.ts"], evidence: "Consulta paginada, filtros e apresentação do log operacional." },
   { prefix: "teams", suites: ["server/teamShift.test.ts", "server/triageAndShift.router.test.ts", "server/accessPolicies.test.ts", "client/src/hooks/useAgentLocation.test.ts"], evidence: "Listagem, jornada/escala, status, localização e restrição à equipe própria." },
@@ -63,8 +65,8 @@ for (const sourceConfig of routerSources) {
   collectProcedures(fs.readFileSync(absolutePath, "utf8"), sourceConfig.prefix);
 }
 
-if (procedures.length !== 126) {
-  throw new Error(`Superfície tRPC inesperada: ${procedures.length} procedimentos encontrados; eram esperados 126.`);
+if (procedures.length !== 129) {
+  throw new Error(`Superfície tRPC inesperada: ${procedures.length} procedimentos encontrados; eram esperados 129.`);
 }
 
 const duplicatePaths = procedures.map(item => item.path).filter((pathName, index, all) => all.indexOf(pathName) !== index);

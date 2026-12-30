@@ -40,7 +40,14 @@ function deps() {
       attempts: 0,
       minutesFromNow: 15,
       timing: "future" as const,
+      leaseExpiresAtMs: null,
+      nextAttemptAtMs: null,
     }]),
+    snapshot: vi.fn(async () => ({
+      pending: 1, leased: 0, deadLetter: 0, expiredLeases: 0,
+      waitingRetries: 0, overdue: 0, maxLagMinutes: 0,
+      generatedAt: "2026-10-21T20:00:00.000Z",
+    })),
     now: vi.fn(() => "2026-10-21T20:00:00.000Z"),
   };
 }
@@ -71,5 +78,26 @@ describe("D-012J — SLA operational router", () => {
     const caller = createWorkflowSlaOperationalRouter(d).createCaller(context());
     await expect(caller.list({ limit: 20, organizationId: 999 } as never)).rejects.toThrow();
     expect(d.list).not.toHaveBeenCalled();
+  });
+
+  it("expõe snapshot J3 com o mesmo gate de permissão e tenant do servidor", async () => {
+    const d = deps();
+    const caller = createWorkflowSlaOperationalRouter(d).createCaller(context());
+    expect(await caller.snapshot()).toMatchObject({ pending: 1, generatedAt: "2026-10-21T20:00:00.000Z" });
+    expect(d.assertPermission).toHaveBeenCalledWith(expect.objectContaining({ id: 77 }), "workflow_tasks.view");
+    expect(d.snapshot).toHaveBeenCalledWith({ organizationId: 9, now: "2026-10-21T20:00:00.000Z" });
+  });
+
+  it("recusa snapshot sem permissão ou para usuário inativo", async () => {
+    const denied = deps();
+    denied.assertPermission.mockRejectedValueOnce(new Error("negado"));
+    await expect(createWorkflowSlaOperationalRouter(denied).createCaller(context()).snapshot()).rejects.toThrow();
+    expect(denied.snapshot).not.toHaveBeenCalled();
+    const inactive = deps();
+    const ctx = context();
+    ctx.user = { ...ctx.user!, active: false };
+    await expect(createWorkflowSlaOperationalRouter(inactive).createCaller(ctx).snapshot())
+      .rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(inactive.snapshot).not.toHaveBeenCalled();
   });
 });

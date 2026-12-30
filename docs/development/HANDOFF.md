@@ -315,3 +315,134 @@ CI no SHA corretivo: [Qualidade](https://github.com/jeffaxe81/dispatch/actions/r
 
 ## 2026-12-23 UTC — F06 #266: admissão GPS compartilhada entre réplicas
 [Relatório](runs/2026-12-23_0948_UTC_F06_GPS_CLUSTER_INGRESS.md). Lote anterior 900382a: 13/13 SUCCESS. Central [d77d795](https://github.com/jeffaxe81/dispatch/commit/d77d7956f6c38eb499ec1c045d792345f457122d): cota pré-auth global de 24000 procedimentos GPS por janela MySQL de 60s, reservas locais de 64 (ou custo do batch maior), uma reserva concorrente/128 esperas por réplica, prazo monotônico conservador, 429/503, sem IP persistido. Migração 0037. Testes locais diretos PASS; TypeScript SUCCESS. [R004 push 51301521291/job 158477518157](https://github.com/jeffaxe81/dispatch/actions/runs/51301521291/job/158477518157) e [PR 51301530252/job 158477548351](https://github.com/jeffaxe81/dispatch/actions/runs/51301530252/job/158477548351) **SUCCESS 38/38**, MySQL 8.4.13 real, marcador AXD_GPS_CLUSTER_INGRESS_PASS; par Central/Mobile aef497e7bf2eb2db9301a8e0ae8c673163755c6b confirmado no push. 15/17 workflows SUCCESS, 2 PENDING na coleta, 0 falhas; Qualidade 51301521466 e 51301530342 ainda pendentes. Próximo: confirmar Qualidade, validar limites com carga/capacidade real e gateway/WAF, retenção LGPD autorizada, identidade institucional/física e aceite de campo. NÃO liberar produção; NO_GO.
+
+
+## 2026-12-23 UTC — preparação Cloudflare Tunnel (sem publicação)
+[Registro](runs/2026-12-23_CLOUDFLARE_TUNNEL_PREPARATION.md). Escolha do usuário: Cloudflare Tunnel; overlay explícito `docker-compose.cloudflare.yml` remove publicação direta da porta e coloca ingress em rede Docker dedicada, habilitando o hop confiável somente nessa composição. Configuração base preservada. CA pública gerenciada pela Cloudflare após domínio ativo; salto privado HTTP documentado, origin TLS adicional se exigido. Testes estáticos PASS; Docker Compose real e homologação de nuvem PENDING. Sem token/domínio, deploy, merge ou liberação. NO_GO.
+
+## 2026-12-23 UTC — reconciliação pós-merge e UI #312
+[Relatório](runs/2026-12-23_POSTMERGE_UI_AND_ANDROID.md). Central main `84efb21`: 5/5 workflows push SUCCESS. Mobile main `6131bce`: 3/4 workflows SUCCESS inicialmente; APK falhou por HTTP 429 Maven Central, job reexecutado e APK SUCCESS; Android 34/35 SUCCESS, 36 PENDING na coleta. Central [02f9f5b](https://github.com/jeffaxe81/dispatch/commit/02f9f5b2c83b33c478be5daf4d8fea29aafd783c): 29/34 rotas do gerador antes, 34/34 após correção, testes locais de omissão e duplicidade PASS; CI Qualidade [51446504643](https://github.com/jeffaxe81/dispatch/actions/runs/51446504643) PENDING. PR #312 antiga permanece aberta, sem merge; #314 BLOCKED por credenciais upstream; #48 Mobile preservada como laboratório. Próximo: confirmar CIs, reconciliar PR #312 sem incorporar alterações paralelas e manter pendências externas de homologação física/institucional. Sem deploy; NO_GO produção.
+
+- 23/12/2026 BRT — F03/#265: [relatório de invalidação de cursor após falha](runs/2026-12-24_0148_UTC_F03_ISSUE265_CURSOR_INVALIDATION.md). Commits funcionais `601445bc` e `380817d`; 7/9 antes, 9/9 após (Node 24/node:test adaptado), duas regressões reproduzidas e corrigidas. CI Central [51485768801](https://github.com/jeffaxe81/dispatch/actions/runs/51485768801) em andamento na coleta; Mobile quality SUCCESS; matriz Android [51485123716](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/51485123716) PENDING. Sem novo push funcional Mobile, sem merge/deploy. NO_GO produção.
+
+- 23/12/2026 BRT — F03/#265: [capacidade e conclusão de snapshots](runs/2026-12-24_015607_UTC_F03_ISSUE265_SNAPSHOT_CAPACITY.md). Lote anterior `380817d`: [CI 51485768801](https://github.com/jeffaxe81/dispatch/actions/runs/51485768801) SUCCESS, 447/447 arquivos, 5062/5062 testes. Lote atual `42067156` e `4b2f5ac`: antes 10/12, depois 12/12 em Node 24/node:test adaptado; libera concluído apenas sob pressão, recolhe vencidos após SQL, preserva ativos e limite. CI [51486829439](https://github.com/jeffaxe81/dispatch/actions/runs/51486829439) QUEUED na coleta. Mobile APK SUCCESS, matriz Android 34/35 em execução e 36 na fila; sem novo push Mobile. Sem merge/deploy; NO_GO produção.
+
+- 24/12/2026 BRT — F05/#265: [homologação HTTPS do candidato atual](runs/2026-12-24_0510_UTC_F05_ISSUE265_CI_CURRENT_PAIR.md). Qualidade [51486829439](https://github.com/jeffaxe81/dispatch/actions/runs/51486829439) SUCCESS (5065/5065, pager 12/12, 447/447 arquivos, build); Android [51485123716](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/51485123716) SUCCESS APK + API 34/35/36. Workflow corrigido `149f327`: Central do run e Mobile `310dc71`, paths do pager/serviço/router/migrações; PyYAML/guard PASS. [Integração HTTPS MySQL 8.4 51515338480](https://github.com/jeffaxe81/dispatch/actions/runs/51515338480) IN_PROGRESS na coleta. Sem alteração de runtime Mobile/Central, main preservadas, NO_GO.
+
+- 24/12/2026 BRT — #265 [HTTPS MySQL 8.4 51515338480/job 159206206286](https://github.com/jeffaxe81/dispatch/actions/runs/51515338480/job/159206206286) SUCCESS **1/1**; AXD_265_FROZEN_201_INSERT_101_PASS, AXD_265_CURSOR_SCOPE_TAMPER_PASS, AXD_265_FRESH_302_PASS, AXD_265_REVOKE_BETWEEN_PAGES_PASS, AXD_265_CURSOR_HTTPS_PASS, AXD_265_HTTPS_PAIR_PASS. Central `149f32731f31d0a11a262a845de634d87d4a9051`, Mobile `310dc71d6b10325cc684e16c2dc600c3748dfecc`. Gate laboratorial reconfirmado; capacidade externa/multi-instância e aceite físico/institucional permanecem pendentes; NO_GO.
+
+
+- 24/12/2026 BRT — F06/#266 [timeout de admissão GPS](runs/2026-12-24_104057_UTC_F06_ISSUE266_GPS_ADMISSION_TIMEOUT.md): correção `874a5d1b50a6a3496443f3ba6b7e7b5ec1fad78b`; falha reproduzida localmente (1/1 FAIL por espera indefinida), após 4/4 PASS em Node 24 com fontes reais e reserva simulada. Timeout HTTP 5 s, sem iniciar outra reserva pendente; concessão tardia descartada, sem reembolso. [Qualidade 51567750269](https://github.com/jeffaxe81/dispatch/actions/runs/51567750269) na fila na coleta; MySQL integrado e CI final PENDING. Política LGPD/retenção autorizada, aparelho físico, domínio e aceite permanecem pendentes. Sem merge/deploy, NO_GO.
+
+
+## 24/12/2026 BRT — F15/#316: manual por perfil e capturas reais
+[Registro](runs/2026-12-24_ISSUE316_MANUAL_OPERACIONAL.md). [Manual preliminar](../manual-operacional/README.md) e [matriz de capturas](../manual-operacional/CAPTURAS.md). Baselines Central b61dc6a, Mobile a4c296a. Seis diagramas, 32 IDs de passos por perfil + entrada comum e exceções; revisão estática concluída. Executor visual inicial isolado de oito PNGs por CI com rootRouter, TLS e MySQL 8.4, sem gravação da ocorrência nem GPS; resultado integral e revisão de imagens PENDING. Próximo: consultar workflow #316, corrigir eventual falha comprovada, capturar estados/lotes restantes e APK em emulador/aparelho, anotar imagens reais, PDF e aprovação; publicar na ajuda só após aceite de Jefferson. Main preservada, NO_GO.
+
+
+- #316 CI [51571091933/job 159389716914](https://github.com/jeffaxe81/dispatch/actions/runs/51571091933/job/159389716914): MySQL service, Central/Mobile reais compilados, CA confiável SUCCESS; teste visual FAIL em stage=capture C01 (a etapa abrangia captura e navegação pós-login). Upload SKIPPED; nenhuma imagem entregue. Ajustado exclusivamente o executor visual: confirmar cookie de sessão HTTPS HttpOnly antes de abrir documento autenticado; diagnóstico por marco e tipo sanitizado, sem log de dados sensíveis. Sintaxe ESM e guardas estáticas PASS; execução integral do novo candidato PENDING. Causa exata do primeiro timeout não demonstrada; não declarar correção homologada. NO_GO.
+
+
+- #316 CI [51571576221/job 159391330341](https://github.com/jeffaxe81/dispatch/actions/runs/51571576221/job/159391330341) FAIL: `AXD_316_CAPTURE_CREATED C01` confirma captura do login; fluxo passou por login real e tela Ocorrências, mas timeout aguardando linha sintética; upload SKIPPED pelo gate anterior, portanto nenhuma imagem recuperada/revisada. Lote seguinte separa as execuções Central e Mobile, preserva falhas e salva manifesto parcial incremental; CI publica exclusivamente PNGs manifestados com SHA-256, sem converter lote incompleto em PASS. Diagnóstico de incidents.list registra apenas status/código tRPC e quantidade de linhas. Sintaxe/YAML/guardas estáticas PASS. A causa da falta de linha permanece em investigação; novo run PENDING. Sem alterações de runtime, NO_GO.
+
+
+## 24/12/2026 BRT — P0/P1/P2 evolução operacional
+[Plano, matriz e execução](runs/2026-12-25_0145_UTC_P0_DISPATCH_OPERATIONAL_PLAN.md). Baseline Central f2bbaa2 / Mobile ae5fa8c. Correção GPS web `54c5778100ca9f7340f72c1f4e19925b4823824e`: watcher estável, callbacks obsoletos descartados, exclusão de envio simultâneo e retorno amigável. Cinco testes jsdom adicionados; sintaxe dos dois arquivos PASS em Node 24.24.0 após stripTypeScriptTypes. Clone TLS bloqueado; Vitest/typecheck/build local PENDING. [Qualidade 51704102683](https://github.com/jeffaxe81/dispatch/actions/runs/51704102683) QUEUED na coleta. P0 seguinte: posse individual em transação, migração aditiva e testes MySQL reais, depois fila offline idempotente. Sem merge/deploy; NO_GO.
+
+
+## 24/12/2026 BRT — P0 posse individual, lote 1
+[Execução](runs/2026-12-25_015937_UTC_P0_INDIVIDUAL_OWNERSHIP.md). GPS anterior CI sucessora [51704277295](https://github.com/jeffaxe81/dispatch/actions/runs/51704277295) SUCCESS. Central `c79729cb933d63c6d7f32891a74c23ddae46822e`: migração 0038 nullable, titular no aceite autenticado transacional, guarda de transições/evidência e auditoria, visibilidade web, regressão R004 com dois agentes e testes unitários. Sintaxe TS e journal PASS local; CIs MySQL/qualidade PENDING ([R004 51705788936](https://github.com/jeffaxe81/dispatch/actions/runs/51705788936)). P0 PARCIAL: devolução/redistribuição individual, Mobile, cobertura restante e homologação ainda pendentes. Sem merge/deploy; NO_GO.
+
+
+## 25/12/2026 BRT — inventário tRPC 127
+[Execução](runs/2026-12-25_0310_UTC_P0_TRPC_INVENTORY_127.md): corrigida a falha de CI do inventário após `f70b20f`; local 5081/5081 e typecheck PASS; CI PENDING. NO_GO.
+
+## 2026-12-25 UTC — P0 #320 fila offline do agente web, lote 1
+[Relatório](runs/2026-12-25_112148_UTC_P0_AGENT_OFFLINE_QUEUE.md). Commit `c9ae5354b5b625a4404096fc07f982d299d314dc`: pendência local de situação com envio manual e conferência de revisão. Local: 5088/5088, check e build PASS. CI, MySQL 8.4 e navegador real PENDING. Produção NO-GO.
+
+## 2026-12-28 UTC — reconciliação #266/#273/#297
+[Registro](runs/2026-12-28_053802_UTC_ISSUES266_273_297_GATE_RECONCILIATION.md)
+HEAD inicial 1b349107, Qualidade 52192616520 SUCCESS (5133/5133, 453 arquivos); R004 52162661525 SUCCESS 38/38 no candidato 7e5d985, sem diferenças posteriores em server/drizzle/shared/workflows. Quotas de gravação, requisição e cluster comprovadas no laboratório; retenção/autorização institucional, contrato legado, carga real e dispositivo físico pendentes. #273 adiada sem implementação; #297 mantém 20 frentes abertas para aceite integral. Nenhuma repetição de homologações, alteração de runtime ou liberação. NO_GO.
+
+## 2026-12-28 UTC — #266 quota independente em rollback
+[Registro](runs/2026-12-28_054506_UTC_ISSUE266_GPS_REQUEST_QUOTA_ROLLBACK.md)
+Baseline 518d7f83 (Qualidade 52233195102 SUCCESS 5133/5133); regressão comprovada de cobrança revertida em conflito/rollback. Separadas admissão autorizada e escrita com revalidação transacional. RED 3/6 (2 falhas de quota e 1 cenário exigido pelo desenho novo), GREEN 20/20 em 5 arquivos (8/8 regressões novas com SQL simulado); TypeScript PASS. R004 real e Qualidade do candidato PENDING. Nenhuma alteração de IA, retenção ou contrato. #266/#273/#297 OPEN; NO_GO.
+
+## 2026-12-28 UTC — #266 revisão ABA e #297 matriz
+[Registro](runs/2026-12-28_055756_UTC_ISSUES266_297_GPS_REVISION_FENCE.md)
+Baseline fee41f0: R004 52234066831 38/38 (marcador quota rollback real), sessão 52234066874 e Qualidade 52234066879 5141/5141 SUCCESS. Nova falha ABA entre admissão/escrita reproduzida (RED 1/1), revisão monotônica adicionada, GREEN 21/21 local com SQL simulado para quota/revisão; runtime TypeScript PASS. R004 acrescenta fence de revogação/ABA, legado e carga limitada 32 chamadas em dois processos; CI PENDING. #297: 12 parciais, 5 pendentes, 3 bloqueadas externamente, zero aceites integrais. D-005B sem ambiente autorizado; #273 adiada, NO_GO sem merge/deploy.
+
+## 2026-12-28 UTC — #297 gates SLA e Outbox MySQL
+[Registro](runs/2026-12-28_092335_UTC_ISSUE297_SLA_OUTBOX_GATE.md)
+Baseline 4423a0e: 3/3 CIs SUCCESS, R004 39/39 real e Qualidade 5142/5142. Lacuna comprovada: SLA/Outbox não disparavam por push na integração, apesar de evolução de schema desde d77d795. Chamadores com paths relevantes, reutilização dos jobs sem alterações, RED 2/2, GREEN 14/14 de configuração; TypeScript dedicado PASS. Gate real pendente no candidato. #273 adiada, #266 e #297 abertas, NO_GO.
+
+## 2026-12-28 UTC — #297 F07 scanners independentes
+[Registro](runs/2026-12-28_093212_UTC_ISSUE297_F07_SCANNERS.md). Baseline f16e2dc: Qualidade 52265633689 SUCCESS 5144/5144, SLA 52265633819 12/12 e Outbox 52265633804 27/27 SUCCESS. F07 sem gate independente: pipeline isolada Gitleaks/Semgrep/Checkov com imagens fixadas por digest, regras Semgrep por SHA, rede desabilitada durante análise e saída sanitizada, sem supressões. RED 2/2; GREEN 12/12 Vitest e 5/5 Python, scanners reais PENDING. Matriz 16 parciais, 1 pendente F07, 3 bloqueadas externamente F09/F16/F19, zero aceites integrais. #273 adiada, #266/#297 abertas, NO_GO.
+
+## 2026-12-28 UTC — #297 F07 primeira execução e correção
+[Registro](runs/2026-12-28_093526_UTC_ISSUE297_F07_FIRST_FINDINGS.md). F07 52267020935 FAILURE: Gitleaks ERROR sem contagem; Semgrep 1569 achados mistos, 1455 arquivos, 1 erro; Checkov 4 achados, 1329 verificações, 0 erros. Corrigida lacuna de HEALTHCHECK do runtime independente, diagnóstico Gitleaks conforme CLI upstream e resumo Semgrep por regra/categoria com segurança primeiro. Sem supressões; 3 achados Checkov remanescentes são incompatibilidade de política a revisar, não exploração comprovada. RED 2; GREEN 25/25 Vitest e 6/6 Python. Novo CI PENDING, F07 pendente; NO_GO.
+
+
+## 2026-12-28 UTC — F281 / #266 prévia não destrutiva de retenção
+[Relatório](runs/2026-12-28_142250_UTC_F281_GPS_RETENTION_PREVIEW.md) · Código `9749ca02b3aa44a4eb6e17236fd2a13f74c6d327` · 7/7 testes Node/SQLite sintéticos, somente leitura; CI [52314291833](https://github.com/jeffaxe81/dispatch/actions/runs/52314291833) em andamento na coleta. F281 PARCIAL: contagem por escopo histórico, recibos/fluxos e watermark atual, sem elegibilidade de expurgo. Pendentes MySQL 8.4, atribuição de legado/auditoria/backup, preservação comprovada após expiração e política institucional; nenhuma exclusão. Próximo F282: inventário de versões e lacunas comprovadas do legado. #266/#297 abertas; #273 adiada; #326 não reabrir sem regressão. GLOBAL NO_GO.
+
+
+## 2026-12-28 UTC — F282 / #266 legado e regressão F281
+[Relatório](runs/2026-12-28_150405_UTC_F282_GPS_LEGACY_COMPATIBILITY.md) · `c92c44586270185eaf4d3ff9d29ff5a7330b2985` · Qualidade anterior 52314528083 FAIL 5146/5147: teste da ordem esperava 11 comandos após adicionar step F281; corrigida expectativa exata para 12, RED/GREEN local adaptado 1/1, prévia 7/7 Node/SQLite. F282 inventário estático Central web legado/Mobile campo sequenciado e ampliação R004 para nova sessão, revogação, troca autorizada de equipe e negações sem escrita. Sem alteração de runtime/contrato. [Qualidade 52321610484](https://github.com/jeffaxe81/dispatch/actions/runs/52321610484), [R004 52321610468](https://github.com/jeffaxe81/dispatch/actions/runs/52321610468) e [scanners 52321610376](https://github.com/jeffaxe81/dispatch/actions/runs/52321610376) PENDING na coleta; scanners anteriores FAIL. F281/F282 PARCIAIS, versões implantadas e MySQL/aceites institucionais pendentes. F283 próxima, sem ampliar escopo ou liberar produção. #266/#297 abertas, #273 adiada, GLOBAL NO_GO.
+
+
+## 2026-12-28 UTC — F281 / #266 prévia MySQL 8.4 homologada
+[Relatório](runs/2026-12-28_214021_UTC_F281_MYSQL_RETENTION_PREVIEW.md) · Código `268f5f6e5c1f9b27ee883635cea0dbf806fa9624` · [F281 52391167897](https://github.com/jeffaxe81/dispatch/actions/runs/52391167897) SUCCESS 3/3, zero SKIP, marcador AXD_F281_MYSQL_PREVIEW_PASS. Schema migrado descartável; consultas reais sob snapshot READ ONLY, isolamento histórico após transferência, milissegundos, recibos/watermark invariantes e inserção concorrente invisível até commit. F282 R004 52321610468 SUCCESS 39/39 com marcador legado e Qualidade 52321818192 5147/5147 + prévia 7/7; F283 52329003485 SUCCESS 7/7, sem repetição. F281/F282/F283 PASS no escopo laboratorial, não aceite integral; política D1–D7, frota, SLA/WAF/observabilidade, F284 D8–D11 e F285 externos pendentes. Scanners HEAD inicial FAILURE; não suprimir. #266/#297 abertas, #273 adiada, #326 não reabrir. GLOBAL NO_GO sem expurgo, merge ou deploy.
+
+## 2026-12-28 UTC — F284 errata técnica v3 (pré-implementação)
+[Errata e decisões propostas](runs/2026-12-28_F284_OFFLINE_QUEUE_CONTRACT_ERRATA.md) · inspeção em `c2f46337c425945bd6b3a4048d8b66b8ee0ae31f`: corrigido o desenho da unicidade global de UUID durante a existência do recibo, rollback integral em colisão concorrente, hash das pré-condições, autorização antes de replay e isolamento de sessão. D8–D11 PENDING: proposta exclusivamente laboratorial (15 min/24 h sem expurgo, somente transições, metadados mínimos e confirmação manual), requer aceite explícito. Nenhum runtime/migration/expurgo alterado, testes F284 PENDING. Qualidade 52391490139: 3 jobs SUCCESS/1 SKIPPED; scanners 52391490354: 3 FAIL. F281–F283 mantidos no escopo aprovado, F285 externo. #266/#297 abertas; #273 adiada; #326 não reabrir. GLOBAL NO_GO.
+
+## 2026-12-28 UTC — #297 F07 / F281 credenciais efêmeras de CI
+[Relatório](runs/2026-12-28_222600_UTC_ISSUE297_F07_F281_EPHEMERAL_MYSQL.md) · `b785adb1a7cc35b93cbb5ed09b987f9b83f772b9` · corrigido novo sinal Gitleaks da configuração fixa laboratorial: credenciais aleatórias, mascaramento, porta loopback efêmera e cleanup. F281 [52398416001](https://github.com/jeffaxe81/dispatch/actions/runs/52398416001) SUCCESS 3/3 zero SKIP e marcador MySQL real; [Qualidade 52398416067](https://github.com/jeffaxe81/dispatch/actions/runs/52398416067) SUCCESS 5178/5178 + Node 8/8, 5/5, 7/7, build/Docker. [Scanners 52398417864](https://github.com/jeffaxe81/dispatch/actions/runs/52398417864) FAIL: Gitleaks 12 históricos, Checkov 3, Semgrep 1566 (11 segurança), mesmas localizações residuais, zero erros técnicos e sem supressão/reescrita. Rotação institucional ainda não verificável; F284 D8–D11 PENDING. #297/#266 abertas; #273 adiada. GLOBAL NO_GO.
+
+## 2026-12-28 UTC — #297 D4: inventário Gitleaks e R004 efêmero
+[Inventário](runs/2026-12-28_223400_UTC_ISSUE297_D4_GITLEAKS_CONTEXT_R004.md) · `1efad60b92a8c96e3ff1423be5da72778697afc6`: 12 localizações históricas (6 configuração de lab MySQL, 4 fixtures de teste, 2 registros simulados); dois grupos de igualdade de root e duplicidade da simulação, zero rotação institucional verificada. R004 credenciais efêmeras/loopback/cleanup + regressão estrutural; [R004 52399849732](https://github.com/jeffaxe81/dispatch/actions/runs/52399849732) SUCCESS 42/42, PWA pin aef497e7; [Qualidade 52399849723](https://github.com/jeffaxe81/dispatch/actions/runs/52399849723) SUCCESS 5179/5179 e Node 8/8, 5/5, 7/7 + Docker. [Scanners 52399849674](https://github.com/jeffaxe81/dispatch/actions/runs/52399849674) FAIL (12 Gitleaks histórico, 3 Checkov, 1566 Semgrep/11 segurança, zero erros técnicos). Quatro workflows GL-02–GL-05 ainda fixos, próximo lote; F284 D8–D11 PENDING. #297/#266 abertas, #273 adiada, GLOBAL NO_GO.
+
+
+## 2026-12-28 UTC — Lote 1 #297 D4: quatro laboratórios MySQL
+[Relatório](runs/2026-12-28_225011_UTC_LOTE1_297_BROWSER_MYSQL_EPHEMERAL.md) · correção `07d209f13c9fa3a99fe5cd35db0e6920ad4c85d3`: GL-02–GL-05 credenciais efêmeras, loopback e cleanup; regressão estrutural Node 4/4, YAML/bash e preservação dos gates 4/4. Seis CIs disparadas, IN_PROGRESS. F284 D8–D11 aguardam aceite; #266 D1–D7 pendentes, não repetir testes aprovados; #273 roadmap sem IA. GLOBAL NO_GO.
+
+
+## 2026-12-28 UTC — Lote 1 F284 D8–D11 aprovadas (laboratório)
+[Registro](runs/2026-12-28_LOTE1_F284_LAB_ACCEPTANCE_AND_RECEIPT.md) · F281 inventário agregado NULL/0, CI 52403289787 SUCCESS; #297 quatro CIs dos workflows SUCCESS, scanners FAIL. F284 candidato 0040 + descritor/rollback/replay e backend estritamente de laboratório, 13/13 sintéticos locais; R004 e qualidade PENDING. Sem endpoint, fila cliente ou expurgo; #266/#297 abertas, #273 adiada, GLOBAL NO_GO.
+
+## 2026-12-28 UTC — Lote 1 F284 endpoint + fila cliente (laboratório) e triagem #297/#266
+`ba1b1c88` · [F284](runs/2026-12-28_LOTE1_F284_ENDPOINT_AND_CLIENT_QUEUE.md): `incidents.transitionDurable` (gate lab), fila protegida cliente, R004 43/43 com colisão HTTP concorrente, Qualidade SUCCESS. [Scanners](runs/2026-12-28_LOTE1_297_SCANNER_ACCEPTANCE.md): Gitleaks 12, Checkov 3, Semgrep 1.566 (11 segurança) — classificação e aceite proposto. [#266](runs/2026-12-28_LOTE1_266_GPS_GAP_VALIDATION.md): lacunas cobertas em laboratório. #273 não implementada. Issues abertas; GLOBAL NO_GO.
+
+## 2026-12-28 UTC — Aceite do dono #297 scanners
+D4 Gitleaks (12, rotação verificada externamente), D3 CKV_GHA_7 (2) e residual CKV_DOCKER_7 (ARG por digest) aceitos pelo dono em 21:31 BRT; Semgrep 11 segurança como FP justificados. Sem supressão. Ver [aceite](runs/2026-12-28_LOTE1_297_SCANNER_ACCEPTANCE.md). Restam aceites institucional/físico/operacional. GLOBAL NO_GO.
+
+## 2026-12-29 — Lote 1 F284 replay HTTP
+[Registro](runs/2026-12-29_LOTE1_F284_HTTP_REPLAY_QUEUE.md): CI anterior qualidade PASS, scanners FAIL; correção pontual da ordem recibo/CAS nas duas rotas e limpeza local no logout. Ensaio R004 usa fila real e replay HTTP; CI nova PENDING. Não equivale a UI/Mobile integrados. GLOBAL NO_GO.
+
+## 2026-12-29 — Lote 1 F284 ajuste do ensaio R004
+[Registro](runs/2026-12-29_LOTE1_F284_R004_SESSION_FIXTURE.md): R004 anterior 42/43, 409 correto entre sessões; corrigida identidade do fixture e acrescentado teste negativo. Novo R004 PENDING. Qualidade, cursor PWA e auth anteriores PASS; scanners FAIL. GLOBAL NO_GO.
+
+## 2026-12-29 — F284 epoch de sessão autenticado
+[Registro](runs/2026-12-29_LOTE1_F284_AUTHENTICATED_EPOCH.md): R004 anterior 43/43 e qualidade PASS; marcador de igualdade laboratorial obrigatório no endpoint experimental, revalidação antes da escrita. 3/3 testes puros PASS, novo R004 PENDING. Persistência/UI/Android pendentes. GLOBAL NO_GO.
+
+## 2026-12-29 — F284 par Mobile atual / MySQL real
+[Registro](runs/2026-12-29_LOTE1_F284_MOBILE_MYSQL_UI.md): cenário adicional R004 com PWA opt-in real, perda de ACK e replay, fixado em Mobile 3c2f2ba. Sintaxe e diff check PASS; execução do novo SHA PENDING. Preservados ensaios anteriores e GLOBAL NO_GO.
+
+## 2026-12-29 — F284 aceite técnico laboratorial registrado
+R004 52554738762 PASS 44/44, par Central 27e4c25 / Mobile 3c2f2ba; qualidade Central 52554738725 PASS, Mobile 2a626a5 qualidade 52555451298 PASS 3885 testes e regressão Chromium F284. [Evidência e residual](runs/2026-12-29_LOTE1_F284_MOBILE_MYSQL_UI.md). Ajuste mínimo de compatibilidade no teste tem CI própria pendente; não equivale a aceite institucional/físico/operacional. GLOBAL NO_GO.
+
+## 2026-12-29 UTC — Lote 1: evidência F284 confirmada e par Android atualizado
+[Registro](runs/2026-12-29_185958_UTC_LOTE1_ANDROID_CURRENT_PAIR.md): R004 52556054798 PASS 44/44; Central qualidade 52556054867 PASS 5231/5231; Mobile qualidade 52555451298 PASS 3885/3885; Android 52555451307 4/4 PASS com Central histórica c7920f5, não candidato atual. Scanners 52556054776 FAIL (12/3/1566, 11 segurança; delta no-replaceall removido). Fixture Android adaptado ao requisito de posse individual GPS; checagem estrutural/sintaxe PASS; novo par Android PENDING. Rotação externa D4 não verificada nesta rodada; #266/#297 abertas, #273 adiada. GLOBAL NO_GO.
+
+## 2026-12-29 UTC — Lote 1: liberação técnica de laboratório
+[Deliberação](runs/2026-12-29_204355_UTC_LOTE1_LIBERACAO_TECNICA_LAB.md): Central 1ed595f qualidade 5231/5231 e auth MySQL PASS; Mobile b54be0e qualidade 3885/3885, Android [52594047774](https://github.com/jeffaxe81/axe-despacho-mobile/actions/runs/52594047774) tentativa 2 SUCCESS (APK + API34/35/36). Reteste exclusivo API34 162794321583 confirmou GPS permission_loss/force_stop e isolamento F284; primeira falha intermitente preservada, causa não comprovada. F284 R004 44/44 no par registrado, PWA lab apenas. GO laboratório no candidato testado; #266/#297 abertas, #273 adiada; scanner bruto FAILURE/aceite anterior, D1–D7, rotação D4, físico/institucional/operacional pendentes. GLOBAL NO_GO produtivo. Nenhum merge/deploy.
+
+## 2026-12-29 UTC — Lote 1: preflight de incorporação
+[Registro](runs/2026-12-29_210915_UTC_LOTE1_RECONCILIACAO_PREFLIGHT_RESULT.md): migrações Central conflitantes reconciliadas em branch isolada `release/lote1-migration-preflight`, SHA 59b9534; [CI 52614013719](https://github.com/jeffaxe81/dispatch/actions/runs/52614013719) SUCCESS 2/2 (MySQL 8.4 instalação e upgrade/reaplicação), Node 3/3 PASS. Bases main intactas; análise textual identificou 10/14 conflitos Central e 7/11 Mobile antes do tratamento do journal. Pendentes reconciliação funcional e homologação do candidato combinado. GO laboratório anterior preservado; GLOBAL NO_GO produtivo.
+
+## 2026-12-30 UTC — Lote 1: PR #328 merge e SQL recovery
+[Registro](runs/2026-12-30_104726_UTC_LOTE1_CENTRAL_RECOVERY_SQL_PR328.md): merge isolado autorizado PR328 → main ce9ca9d7; 12/12 CIs pré-merge PASS. Semgrep Central 52730173884 1562/7 segurança, scanner bruto FAIL. Recovery leitura por 13 queries literais e tabela fechada; testes locais PASS, CI nova PENDING. Mobile ec244ce corrige quatro locais scanner e diagnostica API34. Nenhum deploy; GLOBAL NO_GO integral.
+
+
+## 2026-12-30 — Lote 1: tratamento residual e PR
+[Registro](runs/2026-12-30_LOTE1_RESIDUAL_TRIAGE_PR.md): correção de custo de regex d7489c4; Node local 4/4 após 2 falhas esperadas; CI canônica pendente. Scanner bruto FAILURE, sem supressão. PR draft, gates externos e reconciliação main pendentes. GLOBAL NO_GO.

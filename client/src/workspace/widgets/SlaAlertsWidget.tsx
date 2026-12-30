@@ -1,6 +1,8 @@
 import React from "react";
 import { trpc } from "@/lib/trpc";
-import type { WorkspaceWidgetInstance } from "@shared/workspaceLayout";
+import { parseWorkspaceWidgetSettings, type WorkspaceWidgetInstance } from "@shared/workspaceLayout";
+import { RefreshControls } from "@/components/RefreshControls";
+import { useRefreshSettings } from "@/hooks/useRefreshSettings";
 import { WorkspaceWidgetFrame } from "../WorkspaceWidgetFrame";
 
 export type SlaAlertRow = {
@@ -71,6 +73,53 @@ export function filterSlaOperationalRows(
     .filter(row => filters.assigneeUserId === undefined || row.assigneeUserId === filters.assigneeUserId);
 }
 
+export type SlaAlertsSettings = SlaOperationalFilters & { limit: number };
+
+/**
+ * D-012J #130: consume the same settings contract validated by the shared
+ * workspace layout. Invalid persisted settings fall back to safe defaults;
+ * the legacy occurrence-age `riskMinutes` is accepted and dropped.
+ */
+export function normalizeSlaAlertsSettings(raw: unknown): SlaAlertsSettings {
+  try {
+    return parseWorkspaceWidgetSettings("sla-alerts", raw ?? {}) as SlaAlertsSettings;
+  } catch {
+    return parseWorkspaceWidgetSettings("sla-alerts", {}) as SlaAlertsSettings;
+  }
+}
+
+export type SlaSnapshotCounters = {
+  pending: number;
+  leased: number;
+  deadLetter: number;
+  expiredLeases: number;
+  waitingRetries: number;
+  overdue: number;
+  maxLagMinutes: number;
+};
+
+export function SlaSnapshotSummary({ snapshot }: { snapshot: SlaSnapshotCounters }) {
+  const items: Array<[string, number]> = [
+    ["Pendentes", snapshot.pending],
+    ["Reservados", snapshot.leased],
+    ["Quarentena", snapshot.deadLetter],
+    ["Leases vencidos", snapshot.expiredLeases],
+    ["Retentativas aguardando", snapshot.waitingRetries],
+    ["Vencidos", snapshot.overdue],
+    ["Maior atraso (min)", snapshot.maxLagMinutes],
+  ];
+  return (
+    <dl data-testid="sla-snapshot" className="mb-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+      {items.map(([label, value]) => (
+        <div key={label} className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1">
+          <dt className="text-slate-500">{label}</dt>
+          <dd className="text-sm font-semibold text-slate-900">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 export function SlaAlertsWidgetView({ rows }: { rows: SlaAlertRow[] }) {
   if (rows.length === 0) {
     return <p className="text-sm text-slate-500">Nenhum alerta SLA operacional pendente.</p>;
@@ -111,18 +160,16 @@ export function SlaAlertsWidgetView({ rows }: { rows: SlaAlertRow[] }) {
 }
 
 export function SlaAlertsWidget({ widget }: { widget: WorkspaceWidgetInstance }) {
-  const settings = widget.settings as {
-    limit?: number;
-    eventKinds?: SlaAlertRow["eventKind"][];
-    deliveryStatuses?: SlaAlertRow["deliveryStatus"][];
-    taskId?: number;
-    assigneeUserId?: number;
-  };
-  const requestedLimit = settings.limit ?? 50;
-  const limit = Number.isInteger(requestedLimit) && requestedLimit >= 1 && requestedLimit <= 100
-    ? requestedLimit
-    : 50;
-  const query = trpc.workflowSlaOperational.list.useQuery({ limit });
+  const settings = normalizeSlaAlertsSettings(widget.settings);
+  const refresh = useRefreshSettings();
+  const query = trpc.workflowSlaOperational.list.useQuery(
+    { limit: settings.limit },
+    { refetchInterval: refresh.interval || false },
+  );
+  const snapshot = trpc.workflowSlaOperational.snapshot.useQuery(
+    undefined,
+    { refetchInterval: refresh.interval || false },
+  );
 
   if (query.isLoading) return <WorkspaceWidgetFrame title="Alertas e SLA" state="loading" />;
   if (query.error) return <WorkspaceWidgetFrame title="Alertas e SLA" state="error" error={query.error} />;
@@ -149,6 +196,16 @@ export function SlaAlertsWidget({ widget }: { widget: WorkspaceWidgetInstance })
 
   return (
     <WorkspaceWidgetFrame title="Alertas e SLA">
+      <div className="mb-3">
+        <RefreshControls
+          compact
+          interval={refresh.interval}
+          onIntervalChange={refresh.setInterval}
+          onRefresh={() => query.refetch()}
+          refreshing={query.isFetching}
+        />
+      </div>
+      {snapshot.data ? <SlaSnapshotSummary snapshot={snapshot.data} /> : null}
       <SlaAlertsWidgetView rows={filteredRows} />
     </WorkspaceWidgetFrame>
   );
