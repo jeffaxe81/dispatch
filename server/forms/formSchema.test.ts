@@ -169,6 +169,8 @@ describe("D-008 form schema contract", () => {
     ["nested quantified group", "^((a+))+$"],
     ["numeric backreference", "^(a)\\1$"],
     ["multiple variable repetitions", "^a*a*b$"],
+    ["variable and expensive fixed repetition", "^a*a{1024}b$"],
+    ["variable and expanded fixed group", "^a*(aaaa){256}b$"],
     ["unanchored variable repetition", "a+b"],
     ["alternate bypassing anchor", "^a$|b+c"],
     ["excessive fixed repetition", "^a{100001}$"],
@@ -191,6 +193,7 @@ describe("D-008 form schema contract", () => {
     ["ABC", "xABCx"],
     ["^[a\\]]+$", "a]"],
     ["^.{1,100000}$", "abc"],
+    ["^a*(ab){2}$", "aaaabab"],
   ])("preserva padrões simples compatíveis (%s)", (pattern, value) => {
     const schema = {
       schemaVersion: 1 as const,

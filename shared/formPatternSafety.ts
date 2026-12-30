@@ -3,14 +3,15 @@
 const MAX_PATTERN_LENGTH = 500;
 const MAX_PATTERN_REPETITION = 100_000;
 const MAX_ALTERNATIONS = 8;
-const MAX_UNANCHORED_FIXED_REPETITIONS = 512;
+const MAX_BACKTRACK_FIXED_WORK = 512;
 
 export function compileSafeFormPattern(pattern: string): RegExp | null {
   if (pattern.length > MAX_PATTERN_LENGTH) return null;
 
   let inClass = false;
-  const groups: Array<{ quantified: boolean; hasAlternation: boolean }> = [];
+  const groups: Array<{ quantified: boolean; hasAlternation: boolean; start: number }> = [];
   let previousAtomQuantified = false;
+  let previousAtomWidth = 1;
   let lastAtomHasAlternation = false;
   let variableRepetitions = 0;
   let fixedRepetitions = 0;
@@ -24,6 +25,7 @@ export function compileSafeFormPattern(pattern: string): RegExp | null {
       if (escaped === undefined || (!inClass && /^[0-9k]$/.test(escaped))) return null;
       index += 1;
       if (!inClass) {
+        previousAtomWidth = 1;
         previousAtomQuantified = false;
         lastAtomHasAlternation = false;
       }
@@ -35,6 +37,7 @@ export function compileSafeFormPattern(pattern: string): RegExp | null {
     }
     if (character === "[") {
       inClass = true;
+      previousAtomWidth = 1;
       previousAtomQuantified = false;
       lastAtomHasAlternation = false;
       continue;
@@ -42,7 +45,8 @@ export function compileSafeFormPattern(pattern: string): RegExp | null {
     if (character === "(") {
       // No lookarounds, named captures, inline flags or other group extensions.
       if (pattern[index + 1] === "?") return null;
-      groups.push({ quantified: false, hasAlternation: false });
+      groups.push({ quantified: false, hasAlternation: false, start: index });
+      previousAtomWidth = 1;
       previousAtomQuantified = false;
       lastAtomHasAlternation = false;
       continue;
@@ -55,6 +59,8 @@ export function compileSafeFormPattern(pattern: string): RegExp | null {
         if (group.quantified) parent.quantified = true;
         if (group.hasAlternation) parent.hasAlternation = true;
       }
+      // Source span is a conservative upper bound for an unquantified group.
+      previousAtomWidth = Math.max(1, index - group.start - 1);
       previousAtomQuantified = group.quantified;
       lastAtomHasAlternation = group.hasAlternation;
       continue;
@@ -70,7 +76,7 @@ export function compileSafeFormPattern(pattern: string): RegExp | null {
         const max = bounds[2] === undefined ? min : bounds[2] === "" ? Infinity : Number(bounds[2]);
         if (min > MAX_PATTERN_REPETITION || (bounds[2] !== "" && max > MAX_PATTERN_REPETITION) || min > max) return null;
         variable = min !== max;
-        if (!variable) fixedRepetitions += min;
+        if (!variable) fixedRepetitions += min * previousAtomWidth;
         index = end;
       }
       if (variable && ++variableRepetitions > 1) return null;
@@ -89,12 +95,16 @@ export function compileSafeFormPattern(pattern: string): RegExp | null {
       lastAtomHasAlternation = false;
       continue;
     }
+    previousAtomWidth = 1;
     previousAtomQuantified = false;
     lastAtomHasAlternation = false;
   }
   if (inClass || groups.length !== 0) return null;
+  // Anchoring does not prevent a variable repetition from retrying an expensive
+  // fixed suffix at every split point. Bound combined fixed expansion as well.
+  if (variableRepetitions > 0 && fixedRepetitions > MAX_BACKTRACK_FIXED_WORK) return null;
   // Avoid retrying variable or expensive fixed repetitions at every text offset.
-  if ((variableRepetitions > 0 || fixedRepetitions > MAX_UNANCHORED_FIXED_REPETITIONS) &&
+  if ((variableRepetitions > 0 || fixedRepetitions > MAX_BACKTRACK_FIXED_WORK) &&
       (!pattern.startsWith("^") || topLevelAlternation)) return null;
   try {
     return new RegExp(pattern);
