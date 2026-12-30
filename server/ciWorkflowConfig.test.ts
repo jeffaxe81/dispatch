@@ -85,7 +85,7 @@ describe("workflow de qualidade do GitHub", () => {
     expect(commands[7]).toContain("node --test scripts/quality/phase-handoff-audit.nodecheck.mjs");
     expect(commands[7]).toContain("node scripts/quality/phase-handoff-audit.mjs");
     expect(commands.slice(8, 11)).toEqual([
-      "node --test scripts/inventory-external-preflight.test.mjs",
+      "node --test scripts/inventory-external-preflight.test.mjs scripts/inventory-workflow-safety.test.mjs scripts/visual-homologation-safety.test.mjs",
       "node --test scripts/gps-retention-preview.test.mjs",
       "corepack pnpm build",
     ]);
