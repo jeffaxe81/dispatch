@@ -43,6 +43,32 @@ jobs:
         run: |
           cp .env.example .env
           cp .env.alerts.example .env.alerts
+      - name: Require scoped upstream read credential
+        shell: bash
+        env:
+          UPSTREAM_REPO_READ_TOKEN: ${{ secrets.AXE_ALERTS_REPO_READ_TOKEN }}
+        run: |
+          if [ -z "$UPSTREAM_REPO_READ_TOKEN" ]; then
+            echo "::error::Configure the AXE_ALERTS_REPO_READ_TOKEN Actions secret with read-only contents access to jeffaxe81/central-despacho-alertas-publicacao."
+            exit 1
+          fi
+      - name: Check out immutable upstream source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: jeffaxe81/central-despacho-alertas-publicacao
+          ref: 9f1ab76cc0bacee1a4cd70b8bf0d9862aaa03f40
+          token: ${{ secrets.AXE_ALERTS_REPO_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: .modules/alerts
+      - name: Verify pinned commit and export credential-free build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .modules/alerts rev-parse HEAD)" = "9f1ab76cc0bacee1a4cd70b8bf0d9862aaa03f40"
+          context="$(mktemp -d "$RUNNER_TEMP/axe-alerts.XXXXXX")"
+          git -C .modules/alerts archive --format=tar HEAD | tar -xf - -C "$context"
+          printf 'ALERTS_BUILD_CONTEXT=%s\n' "$context" >> "$GITHUB_ENV"
       - name: Build Alerts runtime and migration from pinned upstream commit
         run: |
           docker compose --env-file .env --env-file .env.alerts \

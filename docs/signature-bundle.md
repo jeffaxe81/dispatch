@@ -103,3 +103,18 @@ armazenamento seguro de documentos; carimbo do tempo e validação de
 assinatura; consentimento rastreável; proteção contra replay; tratamento
 de documentos sensíveis e revisão de LGPD. Somente depois habilitar API
 produtiva, integração de UI/fluxo operacional, testes e implantação.
+
+## Credencial de CI para repositório privado
+
+O job de contêiner do GitHub Actions precisa do secret de repositório `AXE_SIGNATURE_REPO_READ_TOKEN`
+na Central (`jeffaxe81/dispatch`). Configure um token de leitura com **Contents: Read-only**,
+restrito exclusivamente ao repositório `jeffaxe81/axesistemas-signature-service`, em Settings → Secrets and variables → Actions.
+O token não deve ser armazenado em código, arquivos `.env`, URLs, argumentos de build ou logs.
+Não reutilize a credencial de outro módulo. Não é necessário alterar a visibilidade do repositório.
+
+O runner verifica se o secret está presente, realiza checkout da revisão imutável, confirma o SHA
+com Git e exporta somente os arquivos versionados para um contexto Docker temporário, sem
+metadados Git ou credencial persistida. A configuração local e o pin do Compose permanecem
+inalterados. A ausência de credencial ou discrepância do SHA bloqueia o smoke test, sem simular
+sucesso ou desabilitar verificações. Depois da configuração do secret, execute novamente o workflow
+`signature-bundle.yml` e confirme todos os jobs antes de considerar o módulo homologado.

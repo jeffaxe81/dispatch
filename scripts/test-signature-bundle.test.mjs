@@ -34,3 +34,19 @@ test("independent credentials and source checkout are ignored", () => {
   assert.match(gitignore, /^\.env\.signature$/m);
   assert.match(gitignore, /^\.modules\/signature\/$/m);
 });
+
+const workflow = readFileSync(new URL("../.github/workflows/signature-bundle.yml", import.meta.url), "utf8");
+
+test("private pinned source is authenticated outside Docker and fails closed", () => {
+  const pin = signature.match(/\.git#([a-f0-9]{40})/)?.[1];
+  assert.ok(pin);
+  assert.ok(workflow.includes("repository: jeffaxe81/axesistemas-signature-service"));
+  assert.ok(workflow.includes("ref: " + pin));
+  assert.ok(workflow.includes("rev-parse HEAD)\" = \"" + pin + "\""));
+  assert.ok(workflow.includes("token: " + "${{ secrets.AXE_SIGNATURE_REPO_READ_TOKEN }}"));
+  assert.match(workflow, /persist-credentials: false/);
+  assert.match(workflow, /if \[ -z "\$UPSTREAM_REPO_READ_TOKEN" \]; then[\s\S]*?exit 1/);
+  assert.match(workflow, /git -C \.modules\/signature archive --format=tar HEAD \| tar -xf -/);
+  assert.match(workflow, /SIGNATURE_BUILD_CONTEXT=%s/);
+  assert.doesNotMatch(workflow, /continue-on-error:\s*true|https:\/\/[^\s/]+@github\.com/);
+});

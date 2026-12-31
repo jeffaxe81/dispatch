@@ -47,6 +47,32 @@ jobs:
         run: |
           cp .env.example .env
           cp .env.signature.example .env.signature
+      - name: Require scoped upstream read credential
+        shell: bash
+        env:
+          UPSTREAM_REPO_READ_TOKEN: ${{ secrets.AXE_SIGNATURE_REPO_READ_TOKEN }}
+        run: |
+          if [ -z "$UPSTREAM_REPO_READ_TOKEN" ]; then
+            echo "::error::Configure the AXE_SIGNATURE_REPO_READ_TOKEN Actions secret with read-only contents access to jeffaxe81/axesistemas-signature-service."
+            exit 1
+          fi
+      - name: Check out immutable upstream source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: jeffaxe81/axesistemas-signature-service
+          ref: 945cbccfb99ef7d96eed9886ca4a7ad80639ed35
+          token: ${{ secrets.AXE_SIGNATURE_REPO_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: .modules/signature
+      - name: Verify pinned commit and export credential-free build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .modules/signature rev-parse HEAD)" = "945cbccfb99ef7d96eed9886ca4a7ad80639ed35"
+          context="$(mktemp -d "$RUNNER_TEMP/axe-signature.XXXXXX")"
+          git -C .modules/signature archive --format=tar HEAD | tar -xf - -C "$context"
+          printf 'SIGNATURE_BUILD_CONTEXT=%s\n' "$context" >> "$GITHUB_ENV"
       - name: Build signature container from reviewed upstream commit
         run: |
           docker compose --env-file .env --env-file .env.signature \
