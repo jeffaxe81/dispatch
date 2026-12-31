@@ -196,8 +196,8 @@ try {
     client.on("Network.requestWillBeSentExtraInfo", event => {
       if (!iframePhase || !pending.has(event.requestId)) return;
       const headers = event.headers ?? {};
-      iframeEvidence.cookieSent ||= Object.keys(headers).some(key => key.toLowerCase() === "cookie");
-      iframeEvidence.cookieSent ||= Array.isArray(event.associatedCookies) && event.associatedCookies.some(item => (item.blockedReasons?.length ?? 0) === 0);
+      iframeEvidence.cookieSent ||= Object.keys(headers).some(key => key.toLowerCase() === "cookie") ||
+        (Array.isArray(event.associatedCookies) && event.associatedCookies.some(item => (item.blockedReasons?.length ?? 0) === 0));
     });
     client.on("Network.responseReceived", event => {
       if (!iframePhase || !pending.has(event.requestId)) return;

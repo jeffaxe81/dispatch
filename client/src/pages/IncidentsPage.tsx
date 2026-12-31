@@ -12,6 +12,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { useRefreshSettings } from "@/hooks/useRefreshSettings";
 import { formatDateTime, priorityClasses, priorityLabels, statusClasses, statusLabels } from "@/lib/operational";
+import { serializeCsvRows } from "@/lib/csvExport";
 import { trpc } from "@/lib/trpc";
 import { ChevronLeft, ChevronRight, Download, FilterX, MapPin, Plus, Search } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -37,8 +38,7 @@ const emptyForm: FormState = { category: "", priority: "media", origin: "central
 
 function exportCsv(rows: { codigo: string; situacao: string; prioridade: string; tipificacao: string; endereco: string; equipe: string; criadoEm: string }[]) {
   const header = ["Código", "Situação", "Prioridade", "Tipificação", "Endereço", "Equipe", "Criado em"];
-  const escape = (value: string) => `"${value.replaceAll('"', '""')}"`;
-  const csv = [header, ...rows.map(row => [row.codigo, row.situacao, row.prioridade, row.tipificacao, row.endereco, row.equipe, row.criadoEm])].map(line => line.map(escape).join(";")).join("\n");
+  const csv = serializeCsvRows([header, ...rows.map(row => [row.codigo, row.situacao, row.prioridade, row.tipificacao, row.endereco, row.equipe, row.criadoEm])], true);
   const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
   const anchor = document.createElement("a");
   anchor.href = url;
