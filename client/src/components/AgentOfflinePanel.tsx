@@ -115,10 +115,14 @@ export function AgentOfflinePanel({ scope, assignments, canSave, canReconcile, o
       </div>
       {message && <p role="status" className="text-xs text-sky-800">{message}</p>}
       {reconciliation && <section aria-label="Diferenças do resumo offline" className="rounded-lg border border-sky-200 bg-white p-3 text-xs text-slate-700">
-        <p className="font-semibold">Comparação: {reconciliation.changed} status alterado(s), {reconciliation.added} nova(s) atribuição(ões), {reconciliation.removed} removida(s), {reconciliation.unchanged} inalterada(s).</p>
+        <p className="font-semibold">Comparação: {reconciliation.changed} alteração(ões) ou revisão não confirmada, {reconciliation.added} nova(s) atribuição(ões), {reconciliation.removed} removida(s), {reconciliation.unchanged} inalterada(s).</p>
         <p className="mt-1">Conferência somente leitura. Nenhuma operação pendente será enviada; o servidor continuará validando a atribuição e a revisão.</p>
         {reconciliation.differences.map(change => <p key={change.id} className="mt-2">
-          <strong>{change.code}</strong> — {change.kind === "changed" ? `status: ${change.previousStatus} → ${change.currentStatus}` : change.kind === "added" ? "nova atribuição no servidor" : "não aparece mais nas atribuições atuais"}
+          <strong>{change.code}</strong> — {change.kind === "changed" ? (
+            change.reason === "unknown_revision" ? `status: ${change.previousStatus} → ${change.currentStatus}; resumo antigo sem revisão, igualdade não confirmada` :
+            change.reason === "revision" ? `revisão: ${change.previousRevision} → ${change.currentRevision}; mesmo status não confirma a mesma atribuição` :
+            `status: ${change.previousStatus} → ${change.currentStatus}; revisão: ${change.previousRevision} → ${change.currentRevision}`
+          ) : change.kind === "added" ? "nova atribuição no servidor" : "não aparece mais nas atribuições atuais"}
         </p>)}
       </section>}
       {snapshot && Date.now() < snapshot.expiresAt && <div className="space-y-1" aria-label="Resumo temporário autorizado">

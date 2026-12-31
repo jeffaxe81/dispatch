@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { getDb } from "../dbLegacy";
 import { workflowSlaEventIntents } from "./workflowSlaEventIntentSchema";
 import type { WorkflowSlaOperationalReadStore } from "./workflowSlaOperationalReadModel";
@@ -38,6 +38,8 @@ export function createWorkflowSlaOperationalReadMySql(
           scheduledAt: workflowSlaEventIntents.scheduledAt,
           correlationId: workflowSlaEventIntents.correlationId,
           attempts: workflowSlaEventIntents.deliveryAttempts,
+          leaseExpiresAtMs: workflowSlaEventIntents.leaseExpiresAtMs,
+          nextAttemptAtMs: workflowSlaEventIntents.nextAttemptAtMs,
         })
         .from(workflowSlaEventIntents)
         .innerJoin(workflowTasks, eq(workflowTasks.id, workflowSlaEventIntents.taskId))
@@ -70,7 +72,66 @@ export function createWorkflowSlaOperationalReadMySql(
         scheduledAt: row.scheduledAt.toISOString(),
         correlationId: row.correlationId,
         attempts: row.attempts,
+        leaseExpiresAtMs: row.leaseExpiresAtMs ?? null,
+        nextAttemptAtMs: row.nextAttemptAtMs ?? null,
       }));
+    },
+
+    /**
+     * Tenant-wide counters for the operational SLA/DLQ snapshot. Aggregated in
+     * SQL over every matching row, so the numbers never depend on the list
+     * page size. Read-only; the same tenant/scope predicate as `list`.
+     */
+    async snapshot(input) {
+      if (!validInput({ ...input, limit: 1 })) throw new Error("Parâmetros inválidos para snapshot SLA.");
+      const nowMs = Date.parse(input.now);
+      // Raw SQL projections must carry an explicit alias so mysql2 returns the
+      // column under the name drizzle maps it to.
+      const count = (name: string, condition: ReturnType<typeof sql>) =>
+        sql<number>`COALESCE(SUM(CASE WHEN ${condition} THEN 1 ELSE 0 END), 0)`.as(name);
+      const [row] = await db
+        .select({
+          pending: count("pending", sql`${workflowSlaEventIntents.status} = 'pending'`),
+          leased: count("leased", sql`${workflowSlaEventIntents.status} = 'leased'`),
+          deadLetter: count("dead_letter", sql`${workflowSlaEventIntents.status} = 'dead_letter'`),
+          expiredLeases: count("expired_leases", sql`${workflowSlaEventIntents.status} = 'leased' AND ${workflowSlaEventIntents.leaseExpiresAtMs} IS NOT NULL AND ${workflowSlaEventIntents.leaseExpiresAtMs} <= ${nowMs}`),
+          waitingRetries: count("waiting_retries", sql`${workflowSlaEventIntents.status} = 'pending' AND ${workflowSlaEventIntents.nextAttemptAtMs} IS NOT NULL AND ${workflowSlaEventIntents.nextAttemptAtMs} > ${nowMs}`),
+          overdue: count("overdue", sql`${workflowSlaEventIntents.status} IN ('pending', 'leased', 'dead_letter') AND UNIX_TIMESTAMP(${workflowSlaEventIntents.scheduledAt}) * 1000 <= ${nowMs}`),
+          maxLagMinutes: sql<number>`GREATEST(0, COALESCE(FLOOR((${nowMs} - MIN(UNIX_TIMESTAMP(${workflowSlaEventIntents.scheduledAt})) * 1000) / 60000), 0))`.as("max_lag_minutes"),
+        })
+        .from(workflowSlaEventIntents)
+        .innerJoin(workflowTasks, eq(workflowTasks.id, workflowSlaEventIntents.taskId))
+        .innerJoin(
+          workflowExecutionTenantScopes,
+          eq(workflowExecutionTenantScopes.executionId, workflowTasks.executionId),
+        )
+        .where(and(
+          eq(workflowSlaEventIntents.organizationId, input.organizationId),
+          eq(workflowExecutionTenantScopes.organizationId, input.organizationId),
+          inArray(workflowTasks.status, ["open", "in_progress"]),
+          eq(workflowTasks.workflowVersionId, workflowSlaEventIntents.workflowVersionId),
+          eq(workflowTasks.nodeId, workflowSlaEventIntents.nodeId),
+          inArray(workflowSlaEventIntents.status, ["pending", "leased", "dead_letter"]),
+        ));
+      // SQL produces explicit zero for empty sets. Unexpected or missing
+      // values must fail closed, not appear as zero operational alerts.
+      const toNumber = (value: unknown, field: string) => {
+        const parsed = typeof value === "number" ? value :
+          typeof value === "string" && /^\d+(?:\.0+)?$/.test(value) ? Number(value) : NaN;
+        if (!Number.isSafeInteger(parsed) || parsed < 0) {
+          throw new Error(`Métrica SLA inválida: ${field}.`);
+        }
+        return parsed;
+      };
+      return {
+        pending: toNumber(row?.pending, "pending"),
+        leased: toNumber(row?.leased, "leased"),
+        deadLetter: toNumber(row?.deadLetter, "deadLetter"),
+        expiredLeases: toNumber(row?.expiredLeases, "expiredLeases"),
+        waitingRetries: toNumber(row?.waitingRetries, "waitingRetries"),
+        overdue: toNumber(row?.overdue, "overdue"),
+        maxLagMinutes: toNumber(row?.maxLagMinutes, "maxLagMinutes"),
+      };
     },
   };
 }

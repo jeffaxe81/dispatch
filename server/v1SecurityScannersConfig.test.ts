@@ -5,12 +5,12 @@ import { describe, expect, it } from "vitest";
 
 describe("F07 independent security scanners", () => {
   const root = path.resolve(import.meta.dirname, "..");
-  it("runs all scanners on the exact allowlisted integration, release audit and main refs with no credentials", () => {
+  it("runs all scanners on the exact allowlisted integration, release audit, Lote 2 and main refs with no credentials", () => {
     const source = fs.readFileSync(path.join(root, ".github/workflows/v1-security-scanners.yml"), "utf8");
     const workflow = YAML.parse(source);
     expect(workflow.on).toEqual({
       push: {
-        branches: ["integration/master-30-frentes", "release/lote1-f07-central-audit", "main"],
+        branches: ["integration/master-30-frentes", "release/lote1-f07-central-audit", "release/lote2-candidate", "main"],
       },
     });
     expect(workflow.permissions).toEqual({ contents: "read" });

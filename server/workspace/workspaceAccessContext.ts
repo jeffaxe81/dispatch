@@ -35,7 +35,8 @@ const requiredPermissionByWidget: Record<WorkspaceWidgetType, string> = {
   kanban: "occurrences.view",
   "incident-detail": "occurrences.view",
   resources: "teams.view",
-  "sla-alerts": "occurrences.view",
+  // Matches the Workflow SLA read model contract (server-side gate too).
+  "sla-alerts": "workflow_tasks.view",
   "neo-communication": "embedded_apps.view",
   "operational-timeline": "occurrences.view",
   "dynamic-form": "forms.view",
