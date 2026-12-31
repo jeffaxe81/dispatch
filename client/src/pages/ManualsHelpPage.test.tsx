@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { faqEntries, filterFaqEntries, filterManualEntries, manualEntries } from "./ManualsHelpPage";
 
 describe("ManualsHelpContent", () => {
-  it("mantém os sete guias operacionais e a FAQ de apoio", () => {
-    expect(manualEntries).toHaveLength(7);
+  it("mantém os oito guias operacionais e a FAQ de apoio", () => {
+    expect(manualEntries).toHaveLength(8);
     expect(manualEntries.map(manual => manual.id)).toEqual(expect.arrayContaining(["equipes", "viaturas", "ocorrencias", "aplicativo-agente", "revisao-evento-externo"]));
     expect(faqEntries.map(faq => faq.id)).toEqual(expect.arrayContaining(["equipes-situacao", "viaturas-acesso"]));
     expect(manualEntries.find(manual => manual.id === "triagem-critica")?.steps).toContain("Adicione Execução manual, Condição / IF, Transformar dados, Criar ocorrência, Simular despacho e Notificação simulada.");

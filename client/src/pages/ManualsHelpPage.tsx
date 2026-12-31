@@ -12,6 +12,16 @@ import { toast } from "sonner";
 
 export const manualEntries = [
   {
+    id: "manual-v1-escopo-minimo",
+    title: "Manual operacional V1.0 — escopo mínimo",
+    badge: "Referência controlada",
+    icon: BookOpenCheck,
+    description: "Fluxos essenciais de entrada, ocorrência, despacho, agente, supervisão e administração, com limites de homologação explícitos.",
+    summary: "Use esta referência para treinamento controlado com dados sintéticos; ela não libera produção nem substitui os gates operacionais.",
+    steps: ["Confirme a empresa, o perfil, a equipe e o escopo antes de operar.", "Registre e revise ocorrências pela fila autorizada, aguardando a confirmação do servidor antes de repetir uma ação.", "Despache somente equipe, viatura e transição compatíveis com as permissões efetivas.", "No atendimento de campo, aceite, registre, compartilhe GPS somente com consentimento e finalize sem duplicar comandos.", "Em rede, sessão, GPS ou atribuição conflitante, interrompa a mutação e revalide o estado pela Central.", "Consulte as evidências reais O03–O05 e as limitações documentadas antes de interpretar uma captura de laboratório como homologação."],
+    note: "Escopo V1.0 controlado: dados sintéticos, sem operação produtiva, sem homologação física Android/iOS e sem afirmar como concluídos os estados ainda pendentes.",
+  },
+  {
     id: "integracoes",
     title: "Manual de Integrações & Workflows",
     badge: "Visão geral",

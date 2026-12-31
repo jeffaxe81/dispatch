@@ -1,0 +1,27 @@
+name: V1.0 SLA and notification MySQL gate
+
+on:
+  push:
+    branches: ["integration/master-30-frentes"]
+    paths:
+      - "server/workflow/**"
+      - "server/test/slaMysqlEnvironment*"
+      - "server/dbLegacy.ts"
+      - "server/db.ts"
+      - "shared/**"
+      - "drizzle/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "tsconfig.json"
+      - "tsconfig.sla-mysql.json"
+      - "vitest.sla-mysql*.ts"
+      - ".github/workflows/sla-mysql-homologation.yml"
+      - ".github/workflows/v1-sla-mysql.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  sla-mysql:
+    uses: ./.github/workflows/sla-mysql-homologation.yml
