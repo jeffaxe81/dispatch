@@ -1,4 +1,6 @@
 import importlib.util
+import io
+from contextlib import redirect_stdout
 import json
 import unittest
 from pathlib import Path
@@ -64,6 +66,60 @@ class SanitizationTests(unittest.TestCase):
             scanners.summarize("gitleaks", {}, 0)
         self.assertEqual(scanners.safe_path("../../secret"), "unavailable")
         self.assertEqual(scanners.safe_id("::error::value"), "unavailable")
+
+    def test_complete_sanitized_locations_are_reconstructible(self):
+        matches = [{"check_id": "rules.correctness.fixture", "path": "server/fixture.ts",
+                    "start": {"line": i + 1},
+                    "extra": {"lines": "DO_NOT_EMIT_RAW_SOURCE", "metadata": {"category": "correctness"}}}
+                   for i in range(257)]
+        data = {"results": matches, "errors": [], "paths": {"scanned": ["server/fixture.ts"]}}
+        report = scanners.summarize("semgrep", data, 1, location_limit=None)
+        report["sha"] = "a" * 40
+        output = io.StringIO()
+        with redirect_stdout(output):
+            scanners.emit_report(report)
+        self.assertNotIn("DO_NOT_EMIT_RAW_SOURCE", output.getvalue())
+        head, *pages = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(head["state"], "FINDINGS")
+        self.assertEqual(head["findings"], 257)
+        self.assertTrue(head["locations_truncated"])
+        self.assertEqual(len(head["locations"]), 200)
+        recovered = list(head["locations"])
+        for page in pages:
+            self.assertEqual(page["sha"], report["sha"])
+            self.assertEqual(page["scanner"], "semgrep")
+            self.assertEqual(page["f07_location_batch"], "locations")
+            self.assertEqual(page["offset"], len(recovered))
+            self.assertLessEqual(len(page["items"]), 25)
+            recovered.extend(page["items"])
+        self.assertEqual(recovered, report["locations"])
+
+    def test_complete_diagnostics_do_not_expose_messages_or_change_error(self):
+        errors = [{"code": 2, "path": "server/fixture.ts", "start": {"line": i + 1},
+                   "message": "DO_NOT_EMIT_RAW_DIAGNOSTIC"} for i in range(201)]
+        data = {"results": [], "errors": errors, "paths": {"scanned": ["server/fixture.ts"]}}
+        report = scanners.summarize("semgrep", data, 2, location_limit=None)
+        report["sha"] = "b" * 40
+        output = io.StringIO()
+        with redirect_stdout(output):
+            scanners.emit_report(report)
+        self.assertNotIn("DO_NOT_EMIT_RAW_DIAGNOSTIC", output.getvalue())
+        head, page = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(head["state"], "ERROR")
+        self.assertEqual(head["errors"], 202)
+        self.assertTrue(head["diagnostic_locations_truncated"])
+        self.assertEqual(page["f07_location_batch"], "diagnostic_locations")
+        self.assertEqual(page["offset"], 200)
+        self.assertEqual(head["diagnostic_locations"] + page["items"], report["diagnostic_locations"])
+
+    def test_clean_report_does_not_emit_unneeded_pages(self):
+        report = scanners.summarize("gitleaks", [], 0, location_limit=None)
+        report["sha"] = "c" * 40
+        output = io.StringIO()
+        with redirect_stdout(output):
+            scanners.emit_report(report)
+        self.assertEqual(len(output.getvalue().splitlines()), 1)
+        self.assertEqual(json.loads(output.getvalue())["state"], "PASS")
 
 
 if __name__ == "__main__":
