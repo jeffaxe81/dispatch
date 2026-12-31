@@ -10,7 +10,7 @@ describe("F07 independent security scanners", () => {
     const workflow = YAML.parse(source);
     expect(workflow.on).toEqual({
       push: {
-        branches: ["integration/master-30-frentes", "release/lote1-f07-central-audit", "release/lote2-candidate", "release/lote3-candidate", "main"],
+        branches: ["integration/master-30-frentes", "release/lote1-f07-central-audit", "release/lote2-candidate", "release/lote3-candidate", "release/lote4-candidate", "main"],
       },
     });
     expect(workflow.permissions).toEqual({ contents: "read" });

@@ -51,3 +51,36 @@ export function clearBrowserDispatchDataOnLogout(browser: Pick<Window, "localSto
   };
   return { local: clear("localStorage"), session: clear("sessionStorage") };
 }
+
+const TENANT_SWITCH_EXACT_KEYS = new Set([
+  "axe-dispatch-local-user",
+  DURABLE_QUEUE_KEY,
+  DURABLE_EPOCH_KEY,
+]);
+
+function clearTenantScopedStorage(storage: LocalKeys): string[] {
+  const keys: string[] = [];
+  try {
+    const length = storage.length;
+    for (let i = 0; i < length; i++) {
+      let key: string | null;
+      try { key = storage.key(i); } catch { continue; }
+      if (key && (TENANT_SWITCH_EXACT_KEYS.has(key) ||
+        SENSITIVE_PREFIXES.some(prefix => key.startsWith(prefix)))) keys.push(key);
+    }
+  } catch { /* storage enumeration unavailable */ }
+  const cleared: string[] = [];
+  for (const key of keys) {
+    try { storage.removeItem(key); cleared.push(key); } catch { /* retry on next switch */ }
+  }
+  return cleared;
+}
+
+/** R020: Clear tenant-scoped client caches on organization switch without removing activeOrganizationId or theme. */
+export function clearTenantScopedBrowserCaches(browser: Pick<Window, "localStorage" | "sessionStorage">) {
+  const clear = (key: "localStorage" | "sessionStorage") => {
+    try { return clearTenantScopedStorage(browser[key]); }
+    catch { return []; }
+  };
+  return { local: clear("localStorage"), session: clear("sessionStorage") };
+}

@@ -29,6 +29,7 @@ export const ENV = {
     process.env.ALRT_TIMESTAMP_TOLERANCE_SECONDS ?? "300",
   alrtIngressRateLimit: process.env.ALRT_RATE_LIMIT ?? "60",
   publicRestV1Enabled: process.env.AXE_PUBLIC_REST_V1_ENABLED === "true",
+  publicRestV2MutationsEnabled: process.env.AXE_PUBLIC_REST_V2_MUTATIONS_ENABLED === "true",
   trustProxy: process.env.TRUST_PROXY === "true",
 };
 
@@ -65,6 +66,7 @@ export function validateRuntimeEnv(env: RuntimeEnv = ENV) {
     if (env.assetInventoryOutboxEnabled) errors.push("ASSET_INVENTORY_OUTBOX_ENABLED não pode ser true em produção.");
     if (env.assetInventoryHomologationEnabled) errors.push("ASSET_INVENTORY_HOMOLOGATION_ENABLED não pode ser true em produção.");
     if (env.publicRestV1Enabled) errors.push("AXE_PUBLIC_REST_V1_ENABLED não pode ser true em produção sem homologação e GO formal.");
+    if (env.publicRestV2MutationsEnabled) errors.push("AXE_PUBLIC_REST_V2_MUTATIONS_ENABLED não pode ser true em produção sem homologação e GO formal.");
   }
 
   if (env.assetInventoryHomologationEnabled && Buffer.byteLength(env.assetInventoryHomologationApiKey, "utf8") < 24) {

@@ -16,8 +16,19 @@ import { ENV } from "./_core/env";
 
 const scrypt = promisify(scryptCallback);
 const LOCAL_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
-const MAX_FAILED_ATTEMPTS = 5;
-const LOCKOUT_MS = 15 * 60 * 1000;
+export const MAX_FAILED_LOGIN_ATTEMPTS = 5;
+export const LOGIN_LOCKOUT_MS = 15 * 60 * 1000;
+const MAX_FAILED_ATTEMPTS = MAX_FAILED_LOGIN_ATTEMPTS;
+const LOCKOUT_MS = LOGIN_LOCKOUT_MS;
+
+export function isLoginTemporarilyLocked(lockedUntil: Date | null | undefined, now = new Date()): boolean {
+  return Boolean(
+    lockedUntil instanceof Date &&
+    Number.isFinite(lockedUntil.getTime()) &&
+    Number.isFinite(now.getTime()) &&
+    lockedUntil.getTime() > now.getTime(),
+  );
+}
 
 type LocalSession = { userId: number; kind: "local" } & LocalSessionIdentity;
 

@@ -40,10 +40,12 @@ import {
   createIncidentForTenant,
   createTeamForTenant,
   createVehicleForTenant,
+  deleteDashboardFilterForTenant,
   getDashboardDataForTenant,
   getIncidentForTenant,
   getOperationalReportForTenant,
   getTenantSelection,
+  listDashboardSavedFiltersForTenant,
   listIncidentsForTenant,
   listIncidentSnapshotForAgent,
   listTeamsForTenant,
@@ -99,6 +101,11 @@ const tenantOverrides = router({
       return { success: true, generatedAt: report.generatedAt };
     }),
     savedFilters: router({
+      list: operationalProcedure.query(async ({ ctx }) => {
+        await assertPermission(ctx.user, "reports.view");
+        const tenantId = await tenantFor(ctx);
+        return listDashboardSavedFiltersForTenant(tenantId, ctx.user.id);
+      }),
       save: operationalProcedure.input(reportFiltersInput.extend({ name: z.string().trim().min(2).max(120), isDefault: z.boolean().optional() })).mutation(async ({ ctx, input }) => {
         await assertPermission(ctx.user, "reports.view");
         const tenantId = await tenantFor(ctx);
@@ -108,6 +115,12 @@ const tenantOverrides = router({
         }
         const { saveDashboardFilter } = await import("./db");
         return saveDashboardFilter({ userId: ctx.user.id, ...input });
+      }),
+      delete: operationalProcedure.input(z.object({ filterId: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
+        await assertPermission(ctx.user, "reports.view");
+        const tenantId = await tenantFor(ctx);
+        await deleteDashboardFilterForTenant(tenantId, ctx.user.id, input.filterId);
+        return { success: true };
       }),
     }),
   }),
