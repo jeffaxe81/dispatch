@@ -201,11 +201,15 @@ export function SlaAlertsWidget({ widget }: { widget: WorkspaceWidgetInstance })
           compact
           interval={refresh.interval}
           onIntervalChange={refresh.setInterval}
-          onRefresh={() => query.refetch()}
-          refreshing={query.isFetching}
+          onRefresh={() => Promise.all([query.refetch(), snapshot.refetch()])}
+          refreshing={query.isFetching || snapshot.isFetching}
         />
       </div>
-      {snapshot.data ? <SlaSnapshotSummary snapshot={snapshot.data} /> : null}
+      {snapshot.error ? (
+        <p role="alert" className="mb-3 text-xs text-rose-700">Indicadores SLA indisponíveis. Atualize para tentar novamente.</p>
+      ) : snapshot.isLoading ? (
+        <p role="status" className="mb-3 text-xs text-slate-500">Carregando indicadores SLA...</p>
+      ) : snapshot.data ? <SlaSnapshotSummary snapshot={snapshot.data} /> : null}
       <SlaAlertsWidgetView rows={filteredRows} />
     </WorkspaceWidgetFrame>
   );

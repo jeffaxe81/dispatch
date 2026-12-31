@@ -102,6 +102,7 @@ describe("D-012J J3 — MySQL SLA operational snapshot", () => {
     expect(sql).toContain("lease_expires_at_ms");
     expect(sql).toContain("next_attempt_at_ms");
     expect(sql).toContain("UNIX_TIMESTAMP");
+    expect(sql).toContain("GREATEST(0, COALESCE(");
     expect(sql).not.toContain("limit");
     for (const alias of ["as `pending`", "as `leased`", "as `dead_letter`", "as `expired_leases`", "as `waiting_retries`", "as `overdue`", "as `max_lag_minutes`"]) {
       expect(sql).toContain(alias);
@@ -109,13 +110,30 @@ describe("D-012J J3 — MySQL SLA operational snapshot", () => {
     expect(f.queries[0].params.filter(value => value === 9)).toHaveLength(2);
   });
 
-  it("normaliza agregações vazias ou inválidas para zero e rejeita parâmetros inválidos", async () => {
-    const f = snapshotFixture([null, "0", "0", "0", "0", "0", "-4"]);
+  it("aceita zero explícito retornado pelas agregações e rejeita parâmetros inválidos", async () => {
+    const f = snapshotFixture(["0", "0", "0", "0", "0", "0", "0.0000"]);
     const store = createWorkflowSlaOperationalReadMySql(f.db as never);
-    expect(await store.snapshot({ organizationId: 9, now: "2026-10-21T20:00:00.000Z" })).toMatchObject({
-      pending: 0, maxLagMinutes: 0,
+    expect(await store.snapshot({ organizationId: 9, now: "2026-10-21T20:00:00.000Z" })).toEqual({
+      pending: 0, leased: 0, deadLetter: 0, expiredLeases: 0, waitingRetries: 0, overdue: 0, maxLagMinutes: 0,
     });
     await expect(store.snapshot({ organizationId: 0, now: "2026-10-21T20:00:00.000Z" })).rejects.toThrow(/parâmetros/i);
     expect(f.queries).toHaveLength(1);
+  });
+
+  it.each([null, undefined, "", "invalid", false, -1, 1.5, "9007199254740992"])(
+    "não converte contador inválido (%s) em falso zero",
+    async invalid => {
+      const f = snapshotFixture([invalid, "0", "0", "0", "0", "0", "0"]);
+      await expect(createWorkflowSlaOperationalReadMySql(f.db as never).snapshot({
+        organizationId: 9, now: "2026-10-21T20:00:00.000Z",
+      })).rejects.toThrow(/Métrica SLA inválida: pending/);
+    },
+  );
+
+  it("rejeita também atraso negativo inesperado após a agregação SQL", async () => {
+    const f = snapshotFixture(["1", "0", "0", "0", "0", "0", "-4"]);
+    await expect(createWorkflowSlaOperationalReadMySql(f.db as never).snapshot({
+      organizationId: 9, now: "2026-10-21T20:00:00.000Z",
+    })).rejects.toThrow(/Métrica SLA inválida: maxLagMinutes/);
   });
 });

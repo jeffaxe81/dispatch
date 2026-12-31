@@ -97,7 +97,7 @@ export function createWorkflowSlaOperationalReadMySql(
           expiredLeases: count("expired_leases", sql`${workflowSlaEventIntents.status} = 'leased' AND ${workflowSlaEventIntents.leaseExpiresAtMs} IS NOT NULL AND ${workflowSlaEventIntents.leaseExpiresAtMs} <= ${nowMs}`),
           waitingRetries: count("waiting_retries", sql`${workflowSlaEventIntents.status} = 'pending' AND ${workflowSlaEventIntents.nextAttemptAtMs} IS NOT NULL AND ${workflowSlaEventIntents.nextAttemptAtMs} > ${nowMs}`),
           overdue: count("overdue", sql`${workflowSlaEventIntents.status} IN ('pending', 'leased', 'dead_letter') AND UNIX_TIMESTAMP(${workflowSlaEventIntents.scheduledAt}) * 1000 <= ${nowMs}`),
-          maxLagMinutes: sql<number>`COALESCE(FLOOR((${nowMs} - MIN(UNIX_TIMESTAMP(${workflowSlaEventIntents.scheduledAt})) * 1000) / 60000), 0)`.as("max_lag_minutes"),
+          maxLagMinutes: sql<number>`GREATEST(0, COALESCE(FLOOR((${nowMs} - MIN(UNIX_TIMESTAMP(${workflowSlaEventIntents.scheduledAt})) * 1000) / 60000), 0))`.as("max_lag_minutes"),
         })
         .from(workflowSlaEventIntents)
         .innerJoin(workflowTasks, eq(workflowTasks.id, workflowSlaEventIntents.taskId))
@@ -113,18 +113,24 @@ export function createWorkflowSlaOperationalReadMySql(
           eq(workflowTasks.nodeId, workflowSlaEventIntents.nodeId),
           inArray(workflowSlaEventIntents.status, ["pending", "leased", "dead_letter"]),
         ));
-      const toNumber = (value: unknown) => {
-        const parsed = Number(value);
-        return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+      // SQL produces explicit zero for empty sets. Unexpected or missing
+      // values must fail closed, not appear as zero operational alerts.
+      const toNumber = (value: unknown, field: string) => {
+        const parsed = typeof value === "number" ? value :
+          typeof value === "string" && /^\d+(?:\.0+)?$/.test(value) ? Number(value) : NaN;
+        if (!Number.isSafeInteger(parsed) || parsed < 0) {
+          throw new Error(`Métrica SLA inválida: ${field}.`);
+        }
+        return parsed;
       };
       return {
-        pending: toNumber(row?.pending),
-        leased: toNumber(row?.leased),
-        deadLetter: toNumber(row?.deadLetter),
-        expiredLeases: toNumber(row?.expiredLeases),
-        waitingRetries: toNumber(row?.waitingRetries),
-        overdue: toNumber(row?.overdue),
-        maxLagMinutes: toNumber(row?.maxLagMinutes),
+        pending: toNumber(row?.pending, "pending"),
+        leased: toNumber(row?.leased, "leased"),
+        deadLetter: toNumber(row?.deadLetter, "deadLetter"),
+        expiredLeases: toNumber(row?.expiredLeases, "expiredLeases"),
+        waitingRetries: toNumber(row?.waitingRetries, "waitingRetries"),
+        overdue: toNumber(row?.overdue, "overdue"),
+        maxLagMinutes: toNumber(row?.maxLagMinutes, "maxLagMinutes"),
       };
     },
   };
