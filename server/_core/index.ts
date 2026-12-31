@@ -12,6 +12,7 @@ import { registerMobileHomologationRoutes } from "../mobileHomologationRoutes";
 import { registerDispatchOutboxIngress } from "../assetInventoryOutboxIngress";
 import { registerAssetInventoryHomologationRoutes } from "../assetInventoryHomologation";
 import { registerPublicRestV1Routes } from "../publicRestV1Router";
+import { redactSecretsForLog } from "../../shared/logRedaction";
 import { createContext } from "./context";
 import { requireSameOriginTrpcMutation } from "./trpcCsrf";
 import { createGpsIngressGuard, gpsOnlyJsonParser, GPS_ONLY_JSON_LIMIT_BYTES } from "./gpsIngressGuard";
@@ -49,7 +50,7 @@ async function startServer() {
   const healthRegistry = createOperationalHealthRegistry();
   const recoveryRuntime = createD011b1RecoveryRuntime({
     audit: event => {
-      console.warn("Recovery dry-run audit", event);
+      console.warn("Recovery dry-run audit", redactSecretsForLog(event));
     },
   });
   installOperationalHealthRuntime(app, {
@@ -57,7 +58,7 @@ async function startServer() {
     watchdogIntervalMs: HEALTH_WATCHDOG_INTERVAL_MS,
     watchdogPolicy: HEALTH_WATCHDOG_POLICY,
     logTransition: transition => {
-      console.warn("Operational health transition", transition);
+      console.warn("Operational health transition", redactSecretsForLog(transition));
     },
     recoveryTransitionHandler: async transition => {
       const input = mapHealthTransitionToRecoveryInput(
@@ -97,7 +98,10 @@ async function startServer() {
     mysqlUrl: ENV.assetInventoryHomologationMysqlUrl,
   });
   registerStorageProxy(app);
-  registerPublicRestV1Routes(app, { enabled: ENV.publicRestV1Enabled });
+  registerPublicRestV1Routes(app, {
+    enabled: ENV.publicRestV1Enabled,
+    mutationsEnabled: ENV.publicRestV2MutationsEnabled,
+  });
   app.use(alrtIngressJsonErrorHandler);
   // Reject untrusted cross-origin cookie writes before any tRPC handler runs.
   // External ALRT and other specifically authenticated routes are independent.

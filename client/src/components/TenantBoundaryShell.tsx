@@ -1,4 +1,5 @@
 import { useAuth } from "@/_core/hooks/useAuth";
+import { clearTenantScopedBrowserCaches } from "@/lib/dispatchSensitiveStorage";
 import { trpc } from "@/lib/trpc";
 import { Building2 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -22,11 +23,9 @@ export function TenantBoundaryShell({ children }: { children: React.ReactNode })
   const [organization, setOrganization] = useState({ code: "", name: "" });
   const initializeOrganization = trpc.access.initializeOrganization.useMutation({
     onSuccess: async created => {
+      clearTenantScopedBrowserCaches(window);
       window.localStorage.setItem(ACTIVE_ORGANIZATION_STORAGE_KEY, String(created.id));
-      await Promise.all([
-        utils.tenant.selection.invalidate(),
-        utils.access.bootstrapState.invalidate(),
-      ]);
+      await utils.invalidate();
       window.location.reload();
     },
   });
@@ -35,12 +34,18 @@ export function TenantBoundaryShell({ children }: { children: React.ReactNode })
     if (!data?.activeOrganizationId) return;
     const current = window.localStorage.getItem(ACTIVE_ORGANIZATION_STORAGE_KEY);
     if (current !== String(data.activeOrganizationId)) {
+      if (current) {
+        clearTenantScopedBrowserCaches(window);
+        void utils.invalidate();
+      }
       window.localStorage.setItem(ACTIVE_ORGANIZATION_STORAGE_KEY, String(data.activeOrganizationId));
     }
-  }, [data?.activeOrganizationId]);
+  }, [data?.activeOrganizationId, utils]);
 
   const selectTenant = (organizationId: number) => {
+    clearTenantScopedBrowserCaches(window);
     window.localStorage.setItem(ACTIVE_ORGANIZATION_STORAGE_KEY, String(organizationId));
+    void utils.invalidate();
     window.location.reload();
   };
 

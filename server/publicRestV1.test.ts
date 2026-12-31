@@ -114,6 +114,7 @@ describe("Issue #254 — API REST pública v1 (somente leitura, opt-in) e OpenAP
         alrtIngressTimestampToleranceSeconds: "300",
         alrtIngressRateLimit: "60",
         publicRestV1Enabled: true,
+        publicRestV2MutationsEnabled: false,
         trustProxy: false,
       }),
     ).toThrow(/AXE_PUBLIC_REST_V1_ENABLED/);

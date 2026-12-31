@@ -1,7 +1,7 @@
-import { and, count, desc, eq, exists, gte, inArray, isNotNull, like, lt, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, exists, gte, inArray, isNotNull, isNull, like, lt, lte, or, sql, type SQL } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { incidentTenantScopes, vehicleTenantScopes } from "../drizzle/tenantScopeSchema";
-import { incidents, organizations, teams, users, vehicles, type User } from "../drizzle/schema";
+import { dashboardSavedFilters, incidents, organizations, teams, users, vehicles, type User } from "../drizzle/schema";
 import type { IncidentPriority, IncidentStatus } from "../shared/operations";
 import { ENV } from "./_core/env";
 import { assertTeamScope, getAccessSnapshot, getPermissionScope, type PermissionCode } from "./accessControl";
@@ -12,7 +12,7 @@ import { incidentListOrder } from "./incidentListOrder";
 import { createIncidentSnapshotPager, MAX_INCIDENT_SNAPSHOT_IDS } from "./incidentSnapshotPager";
 import { incidentLiteralSearchPattern } from "./incidentSearchLiteral";
 import { fetchIncidentStageSummary } from "./incidentStageSummary";
-import { createIncident, createTeam, createVehicle, getDb, type IncidentListInput, type OperationalReportInput } from "./db";
+import { createIncident, createTeam, createVehicle, deleteDashboardFilter, getDb, type IncidentListInput, type OperationalReportInput } from "./db";
 
 type CurrentUser = Pick<User, "id" | "openId" | "role" | "operationalRole" | "teamId" | "active">;
 type HeaderRequest = { headers?: Record<string, string | string[] | undefined> };
@@ -352,4 +352,37 @@ export async function getOperationalReportForTenant(tenantId: number, input: Ope
     comparison: previous && previousPeriod ? { period: previousPeriod, metrics: previous.metrics, changes: { total: compareMetric(summary.metrics.total, previous.metrics.total), active: compareMetric(summary.metrics.active, previous.metrics.active), completed: compareMetric(summary.metrics.completed, previous.metrics.completed), averageResponseMinutes: compareMetric(summary.metrics.averageResponseMinutes, previous.metrics.averageResponseMinutes), averageResolutionMinutes: compareMetric(summary.metrics.averageResolutionMinutes, previous.metrics.averageResolutionMinutes) } } : null,
     records: rows.map(({ incident, teamCode, teamName }) => ({ code: incident.code, status: incident.status, priority: incident.priority, category: incident.category, teamCode: teamCode ?? null, teamName: teamName ?? null, createdAt: incident.createdAt, acceptedAt: incident.acceptedAt, completedAt: incident.completedAt })),
   };
+}
+
+/**
+ * R019: Saved dashboard filters bound to a team are visible ONLY inside the
+ * active tenant that owns that team; foreign-tenant team filters are excluded.
+ */
+export async function listDashboardSavedFiltersForTenant(tenantId: number, userId: number) {
+  const db = await requireDb();
+  const rows = await db.select({ filter: dashboardSavedFilters })
+    .from(dashboardSavedFilters)
+    .leftJoin(teams, and(eq(dashboardSavedFilters.teamId, teams.id), eq(teams.organizationId, tenantId)))
+    .where(and(
+      eq(dashboardSavedFilters.userId, userId),
+      or(isNull(dashboardSavedFilters.teamId), isNotNull(teams.id)),
+    ))
+    .orderBy(desc(dashboardSavedFilters.isDefault), dashboardSavedFilters.name);
+  return rows.map(row => row.filter);
+}
+
+/** R019: Prevent deleting a saved filter bound to a team of another tenant. */
+export async function deleteDashboardFilterForTenant(tenantId: number, userId: number, filterId: number) {
+  const db = await requireDb();
+  const visible = (await db.select({ id: dashboardSavedFilters.id })
+    .from(dashboardSavedFilters)
+    .leftJoin(teams, and(eq(dashboardSavedFilters.teamId, teams.id), eq(teams.organizationId, tenantId)))
+    .where(and(
+      eq(dashboardSavedFilters.id, filterId),
+      eq(dashboardSavedFilters.userId, userId),
+      or(isNull(dashboardSavedFilters.teamId), isNotNull(teams.id)),
+    ))
+    .limit(1))[0];
+  if (!visible) throw new TRPCError({ code: "NOT_FOUND", message: "Filtro salvo não encontrado neste tenant." });
+  await deleteDashboardFilter({ userId, filterId });
 }

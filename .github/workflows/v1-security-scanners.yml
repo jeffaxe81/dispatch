@@ -2,7 +2,7 @@ name: V1.0 independent security scanners
 
 on:
   push:
-    branches: ["integration/master-30-frentes", "release/lote1-f07-central-audit", "release/lote2-candidate", "release/lote3-candidate", "main"]
+    branches: ["integration/master-30-frentes", "release/lote1-f07-central-audit", "release/lote2-candidate", "release/lote3-candidate", "release/lote4-candidate", "main"]
 
 permissions:
   contents: read
