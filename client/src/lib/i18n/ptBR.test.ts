@@ -11,7 +11,7 @@ describe("catálogo pt-BR da interface operacional", () => {
     expect(t("field.ownership.returnReasonAria")).toBe("Motivo da devolução");
     expect(t("field.transition.queueFinish")).toBe("Guardar: concluir");
     expect(t("help.search.aria")).toBe("Buscar tópicos nos manuais e dúvidas frequentes");
-    expect(t("sla.title")).toBe("Alertas e SLA");
+    expect(t("sla.alerts.title")).toBe("Alertas e SLA");
   });
 
   it("preserva espaços e ordem em mensagens com formatação inline", () => {

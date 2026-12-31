@@ -42,7 +42,7 @@ export function RefreshControls({ interval, onIntervalChange, onRefresh, refresh
       <RefreshCw className={`mr-2 h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />{refreshing ? "Atualizando" : "Atualizar agora"}
     </Button>
     {interval > 0 && <span className="text-xs text-slate-500">Próxima atualização em até {formatRefreshInterval(interval)}.</span>}
-    {lastUpdated && <span className="text-xs text-slate-500">{t("common.refreshed")}</span>}
+    {lastUpdated && <span className="text-xs text-slate-500">{t("common.refresh.refreshed")}</span>}
     {refreshError && <span role="alert" className="text-xs text-rose-700">Não foi possível atualizar. Verifique a conexão e tente novamente.</span>}
   </div>;
 }

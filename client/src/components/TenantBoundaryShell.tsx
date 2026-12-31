@@ -69,7 +69,7 @@ export function TenantBoundaryShell({ children }: { children: React.ReactNode })
         <div className="w-full max-w-lg rounded-2xl border border-rose-200 bg-white p-6 shadow-lg">
           <h1 className="text-lg font-semibold text-slate-950">Não foi possível validar a empresa ativa</h1>
           <p className="mt-2 text-sm text-slate-600">{selection.error.message}</p>
-          <button type="button" className="mt-5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white" onClick={() => selection.refetch()}>{t("common.retry")}</button>
+          <button type="button" className="mt-5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white" onClick={() => selection.refetch()}>{t("common.actions.retry")}</button>
         </div>
       </div>
     );
@@ -93,7 +93,7 @@ export function TenantBoundaryShell({ children }: { children: React.ReactNode })
           <div className="w-full max-w-lg rounded-2xl border border-rose-200 bg-white p-6 shadow-lg">
             <h1 className="text-lg font-semibold text-slate-950">Não foi possível validar a configuração inicial</h1>
             <p className="mt-2 text-sm text-slate-600">{bootstrapState.error.message}</p>
-            <button type="button" className="mt-5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white" onClick={() => bootstrapState.refetch()}>{t("common.retry")}</button>
+            <button type="button" className="mt-5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white" onClick={() => bootstrapState.refetch()}>{t("common.actions.retry")}</button>
           </div>
         </div>
       );

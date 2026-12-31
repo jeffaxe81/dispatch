@@ -123,7 +123,7 @@ export function SlaSnapshotSummary({ snapshot }: { snapshot: SlaSnapshotCounters
 
 export function SlaAlertsWidgetView({ rows }: { rows: SlaAlertRow[] }) {
   if (rows.length === 0) {
-    return <p className="text-sm text-slate-500">{t("sla.empty")}</p>;
+    return <p className="text-sm text-slate-500">{t("sla.alerts.empty")}</p>;
   }
 
   return (
@@ -151,7 +151,7 @@ export function SlaAlertsWidgetView({ rows }: { rows: SlaAlertRow[] }) {
               </span>
             </div>
             <p className="mt-2 text-xs text-slate-600">
-              {formatPtBR.slaAttempts(row.assigneeUserId ? formatPtBR.slaAssignee(row.assigneeUserId) : t("sla.unassigned"), row.attempts)}
+              {formatPtBR.slaAttempts(row.assigneeUserId ? formatPtBR.slaAssignee(row.assigneeUserId) : t("sla.alerts.unassigned"), row.attempts)}
             </p>
           </article>
         );
@@ -172,8 +172,8 @@ export function SlaAlertsWidget({ widget }: { widget: WorkspaceWidgetInstance })
     { refetchInterval: refresh.interval || false },
   );
 
-  if (query.isLoading) return <WorkspaceWidgetFrame title={t("sla.title")} state="loading" />;
-  if (query.error) return <WorkspaceWidgetFrame title={t("sla.title")} state="error" error={query.error} />;
+  if (query.isLoading) return <WorkspaceWidgetFrame title={t("sla.alerts.title")} state="loading" />;
+  if (query.error) return <WorkspaceWidgetFrame title={t("sla.alerts.title")} state="error" error={query.error} />;
 
   const rows: SlaAlertRow[] = (query.data ?? []).map(row => ({
     intentId: row.intentId,
@@ -196,7 +196,7 @@ export function SlaAlertsWidget({ widget }: { widget: WorkspaceWidgetInstance })
   });
 
   return (
-    <WorkspaceWidgetFrame title={t("sla.title")}>
+    <WorkspaceWidgetFrame title={t("sla.alerts.title")}>
       <div className="mb-3">
         <RefreshControls
           compact
