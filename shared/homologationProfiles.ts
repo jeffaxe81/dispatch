@@ -40,12 +40,35 @@ export const HOMOLOGATION_PROFILES = [
 
 export type HomologationProfileCode = typeof HOMOLOGATION_PROFILES[number]["code"];
 
+export const HOMOLOGATION_MAX_VALIDITY_MS = 14 * 24 * 60 * 60 * 1000;
+
 export function isHomologationProfileCode(code: unknown): code is HomologationProfileCode {
   return typeof code === "string" && HOMOLOGATION_PROFILES.some(role => role.code === code);
 }
 
+/** R008: Normalize whitespace and casing so HOMOLOG_* cannot usurp reserved QA codes. */
 export function isReservedHomologationCode(code: unknown): boolean {
-  return typeof code === "string" && code.startsWith(HOMOLOGATION_ROLE_PREFIX);
+  return typeof code === "string" && code.trim().toLowerCase().startsWith(HOMOLOGATION_ROLE_PREFIX);
+}
+
+/** R007: Base admins, owner, legacy operational admins and dynamic admin/super-admin holders cannot receive QA roles. */
+export function isBlockedAdminForHomologation(input: {
+  role: string;
+  openId: string;
+  ownerOpenId: string;
+  operationalRole?: string | null;
+  activeRoleCodes?: Iterable<string>;
+}): boolean {
+  if (input.role === "admin") return true;
+  if (input.ownerOpenId !== "" && input.openId === input.ownerOpenId) return true;
+  if (input.operationalRole === "administrador") return true;
+  if (input.activeRoleCodes) {
+    for (const code of input.activeRoleCodes) {
+      const normalized = code.trim().toLowerCase();
+      if (normalized === "super_administrador" || normalized === "administrador") return true;
+    }
+  }
+  return false;
 }
 
 /** Fail closed. NODE_ENV=production can also be used in a dedicated QA stack. */
@@ -73,7 +96,7 @@ export function validateHomologationRoleAssignment(input: {
       !Number.isSafeInteger(input.organizationId) || (input.organizationId ?? 0) <= 0 ||
       !(input.expiresAt instanceof Date) || !Number.isFinite(input.expiresAt.getTime()) ||
       input.expiresAt.getTime() <= now.getTime() ||
-      input.expiresAt.getTime() > now.getTime() + 14 * 24 * 60 * 60 * 1000) return false;
+      input.expiresAt.getTime() > now.getTime() + HOMOLOGATION_MAX_VALIDITY_MS) return false;
   const profile = HOMOLOGATION_PROFILES.find(role => role.code === input.code);
   if (profile?.defaultScope === "equipe" &&
       (!Number.isSafeInteger(input.teamId) || (input.teamId ?? 0) <= 0)) return false;

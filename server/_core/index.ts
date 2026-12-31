@@ -11,6 +11,7 @@ import { alrtIngressJsonErrorHandler, registerAlrtIngressRoutes } from "../alrtI
 import { registerMobileHomologationRoutes } from "../mobileHomologationRoutes";
 import { registerDispatchOutboxIngress } from "../assetInventoryOutboxIngress";
 import { registerAssetInventoryHomologationRoutes } from "../assetInventoryHomologation";
+import { registerPublicRestV1Routes } from "../publicRestV1Router";
 import { createContext } from "./context";
 import { requireSameOriginTrpcMutation } from "./trpcCsrf";
 import { createGpsIngressGuard, gpsOnlyJsonParser, GPS_ONLY_JSON_LIMIT_BYTES } from "./gpsIngressGuard";
@@ -96,6 +97,7 @@ async function startServer() {
     mysqlUrl: ENV.assetInventoryHomologationMysqlUrl,
   });
   registerStorageProxy(app);
+  registerPublicRestV1Routes(app, { enabled: ENV.publicRestV1Enabled });
   app.use(alrtIngressJsonErrorHandler);
   // Reject untrusted cross-origin cookie writes before any tRPC handler runs.
   // External ALRT and other specifically authenticated routes are independent.
