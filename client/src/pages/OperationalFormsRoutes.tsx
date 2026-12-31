@@ -13,12 +13,12 @@ export function resolveActiveAgentIncidentId(rows: Array<{ incident: { id: numbe
 export function IncidentDetailWithFormsPage() {
   const [, params] = useRoute("/ocorrencias/:id");
   const incidentId = Number(params?.id);
-  return <><IncidentDetailPage />{Number.isInteger(incidentId) && incidentId > 0 ? <IncidentFormsOperationalDock incidentId={incidentId} /> : null}</>;
+  return <><IncidentDetailPage />{Number.isInteger(incidentId) && incidentId > 0 ? <IncidentFormsOperationalDock key={incidentId} incidentId={incidentId} /> : null}</>;
 }
 
 export function AgentWithFormsPage() {
   const { user } = useAuth();
   const assignments = trpc.incidents.list.useQuery({ page: 1, pageSize: 50 }, { enabled: user?.operationalRole === "agente", retry: false });
   const incidentId = resolveActiveAgentIncidentId(assignments.data?.rows ?? []);
-  return <><AgentPage />{incidentId ? <IncidentFormsOperationalDock incidentId={incidentId} /> : null}</>;
+  return <><AgentPage />{incidentId ? <IncidentFormsOperationalDock key={incidentId} incidentId={incidentId} /> : null}</>;
 }
