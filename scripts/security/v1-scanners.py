@@ -15,6 +15,8 @@ IMAGES = {
 }
 RULES = "bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3"
 ROOT = Path(__file__).resolve().parents[2]
+LOCATION_LIMIT = 200
+LOCATION_PAGE_SIZE = 25
 
 
 def safe_id(value):
@@ -40,7 +42,7 @@ def location(rule, file, line, commit=None):
     return item
 
 
-def summarize(scanner, data, returncode):
+def summarize(scanner, data, returncode, *, location_limit=LOCATION_LIMIT):
     """Never copy raw messages, snippets, secret values, or scanner stderr."""
     findings, errors, coverage = [], 0, None
     categories, diagnostic_codes = Counter(), Counter()
@@ -93,12 +95,12 @@ def summarize(scanner, data, returncode):
         errors += 1
     state = "ERROR" if errors else "FINDINGS" if findings else "PASS"
     return {"scanner": scanner, "state": state, "findings": len(findings),
-            "errors": errors, "coverage": coverage, "locations": findings[:200],
-            "locations_truncated": len(findings) > 200,
+            "errors": errors, "coverage": coverage, "locations": findings[:location_limit],
+            "locations_truncated": location_limit is not None and len(findings) > location_limit,
             "rule_counts": dict(Counter(item["rule"] for item in findings)),
             "categories": dict(categories), "diagnostic_codes": dict(diagnostic_codes),
-            "diagnostic_locations": diagnostic_locations[:200],
-            "diagnostic_locations_truncated": len(diagnostic_locations) > 200}
+            "diagnostic_locations": diagnostic_locations[:location_limit],
+            "diagnostic_locations_truncated": location_limit is not None and len(diagnostic_locations) > location_limit}
 
 
 def quiet_run(args, **kwargs):
@@ -160,13 +162,31 @@ def scan(scanner):
         except (OSError, subprocess.TimeoutExpired):
             raise ScanFailure("scanner-run") from None
         try:
-            summary = summarize(scanner, json.loads(result.stdout), result.returncode)
+            summary = summarize(scanner, json.loads(result.stdout), result.returncode, location_limit=None)
         except (ValueError, TypeError, KeyError, IndexError, AttributeError):
             raise ScanFailure("report-parse", result.returncode, len(result.stdout)) from None
     summary.update({"sha": sha, "image": image})
     if scanner == "semgrep":
         summary["rules_sha"] = RULES
     return summary
+
+
+def emit_report(report):
+    """Keep the compact summary; emit remaining sanitized locations in bounded pages."""
+    summary = dict(report)
+    for field in ("locations", "diagnostic_locations"):
+        locations = report[field]
+        summary[field] = locations[:LOCATION_LIMIT]
+        summary[field + "_truncated"] = len(locations) > LOCATION_LIMIT
+    print(json.dumps(summary, sort_keys=True))
+    for field in ("locations", "diagnostic_locations"):
+        locations = report[field]
+        for offset in range(LOCATION_LIMIT, len(locations), LOCATION_PAGE_SIZE):
+            print(json.dumps({
+                "f07_location_batch": field, "scanner": report["scanner"],
+                "sha": report["sha"], "offset": offset,
+                "items": locations[offset:offset + LOCATION_PAGE_SIZE],
+            }, sort_keys=True))
 
 
 def main():
@@ -183,7 +203,7 @@ def main():
         # Exception objects can contain full scanner output. Never print them.
         print(json.dumps({"scanner": scanner, "state": "ERROR", "reason": "preparation, execution or report validation failed"}))
         return 2
-    print(json.dumps(summary, sort_keys=True))
+    emit_report(summary)
     return {"PASS": 0, "FINDINGS": 1, "ERROR": 2}[summary["state"]]
 
 
