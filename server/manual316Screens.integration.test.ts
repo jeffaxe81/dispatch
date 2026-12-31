@@ -136,7 +136,6 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
         return {page,context,origin};
       }
       async function capture(page:any,id:string,app:"central"|"mobile-pwa",target:any,fixtureState?:string){
-        stage="capture "+id;
         stage="capture "+id+" visible";
         await target.waitFor({state:"visible"});
         stage="capture "+id+" scroll";
@@ -364,7 +363,6 @@ describe.skipIf(!enabled)("#316 actual Central and Mobile screens (isolated)",()
           }catch{console.log("AXD_319_DETAIL response-unavailable");}
         });
         await createdRow.click();
-        stage="O04 real authorized detail";
         stage="O04 detail heading";
         await workflow.page.getByRole("heading",{name:category,exact:true}).waitFor();
         stage="O04 timeline heading";

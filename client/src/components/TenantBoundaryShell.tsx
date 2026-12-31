@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n/ptBR";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { clearTenantScopedBrowserCaches } from "@/lib/dispatchSensitiveStorage";
 import { trpc } from "@/lib/trpc";
@@ -68,7 +69,7 @@ export function TenantBoundaryShell({ children }: { children: React.ReactNode })
         <div className="w-full max-w-lg rounded-2xl border border-rose-200 bg-white p-6 shadow-lg">
           <h1 className="text-lg font-semibold text-slate-950">Não foi possível validar a empresa ativa</h1>
           <p className="mt-2 text-sm text-slate-600">{selection.error.message}</p>
-          <button type="button" className="mt-5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white" onClick={() => selection.refetch()}>Tentar novamente</button>
+          <button type="button" className="mt-5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white" onClick={() => selection.refetch()}>{t("common.actions.retry")}</button>
         </div>
       </div>
     );
@@ -92,7 +93,7 @@ export function TenantBoundaryShell({ children }: { children: React.ReactNode })
           <div className="w-full max-w-lg rounded-2xl border border-rose-200 bg-white p-6 shadow-lg">
             <h1 className="text-lg font-semibold text-slate-950">Não foi possível validar a configuração inicial</h1>
             <p className="mt-2 text-sm text-slate-600">{bootstrapState.error.message}</p>
-            <button type="button" className="mt-5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white" onClick={() => bootstrapState.refetch()}>Tentar novamente</button>
+            <button type="button" className="mt-5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white" onClick={() => bootstrapState.refetch()}>{t("common.actions.retry")}</button>
           </div>
         </div>
       );
@@ -109,9 +110,9 @@ export function TenantBoundaryShell({ children }: { children: React.ReactNode })
             <div className="flex items-start gap-3">
               <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-700"><Building2 className="h-5 w-5" /></div>
               <div>
-                <p className="text-xs font-semibold uppercase tracking-[.15em] text-sky-700">Configuração inicial</p>
-                <h1 className="mt-1 text-xl font-semibold text-slate-950">Cadastre a primeira empresa</h1>
-                <p className="mt-2 text-sm leading-6 text-slate-600">Nenhuma organização existe no AXE Dispatch. Como administrador autorizado, cadastre a empresa inicial para liberar o escopo operacional.</p>
+                <p className="text-xs font-semibold uppercase tracking-[.15em] text-sky-700">{t("tenant.bootstrap.kicker")}</p>
+                <h1 className="mt-1 text-xl font-semibold text-slate-950">{t("tenant.bootstrap.title")}</h1>
+                <p className="mt-2 text-sm leading-6 text-slate-600">{t("tenant.bootstrap.description")}</p>
               </div>
             </div>
 
@@ -134,10 +135,10 @@ export function TenantBoundaryShell({ children }: { children: React.ReactNode })
                   autoComplete="off"
                   required
                 />
-                <p className="text-xs text-slate-500">Identificador técnico único, usando letras minúsculas, números e sublinhado.</p>
+                <p className="text-xs text-slate-500">{t("tenant.bootstrap.identifierHelp")}</p>
               </div>
               <div className="grid gap-2">
-                <label htmlFor="initial-organization-name" className="text-sm font-medium text-slate-700">Nome da empresa</label>
+                <label htmlFor="initial-organization-name" className="text-sm font-medium text-slate-700">{t("tenant.bootstrap.companyName")}</label>
                 <input
                   id="initial-organization-name"
                   className="rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none transition focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
@@ -175,8 +176,8 @@ export function TenantBoundaryShell({ children }: { children: React.ReactNode })
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-50 text-amber-700"><Building2 className="h-5 w-5" /></div>
             <div>
-              <h1 className="text-lg font-semibold text-slate-950">Nenhuma empresa autorizada</h1>
-              <p className="text-sm text-slate-600">Seu usuário está autenticado, mas não possui empresa liberada para o escopo operacional do AXE Dispatch.</p>
+              <h1 className="text-lg font-semibold text-slate-950">{t("tenant.unauthorized.title")}</h1>
+              <p className="text-sm text-slate-600">{t("tenant.unauthorized.description")}</p>
             </div>
           </div>
         </div>
@@ -191,8 +192,8 @@ export function TenantBoundaryShell({ children }: { children: React.ReactNode })
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-50 text-sky-700"><Building2 className="h-5 w-5" /></div>
             <div>
-              <h1 className="text-lg font-semibold text-slate-950">Selecione a empresa ativa</h1>
-              <p className="text-sm text-slate-500">Os dados do AXE Dispatch serão isolados pela empresa selecionada.</p>
+              <h1 className="text-lg font-semibold text-slate-950">{t("tenant.select.title")}</h1>
+              <p className="text-sm text-slate-500">{t("tenant.select.description")}</p>
             </div>
           </div>
           <div className="mt-5 grid gap-2">
@@ -219,7 +220,7 @@ export function TenantBoundaryShell({ children }: { children: React.ReactNode })
       {data && data.organizations.length > 1 && data.activeOrganizationId ? (
         <div className="fixed right-4 top-16 z-[60] flex items-center gap-2 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-md backdrop-blur">
           <Building2 className="h-4 w-4 text-sky-700" aria-hidden="true" />
-          <label htmlFor="active-organization" className="text-xs font-medium text-slate-600">Empresa ativa</label>
+          <label htmlFor="active-organization" className="text-xs font-medium text-slate-600">{t("tenant.select.active")}</label>
           <select
             id="active-organization"
             className="max-w-56 rounded-md border border-slate-200 bg-white px-2 py-1 text-sm text-slate-900"

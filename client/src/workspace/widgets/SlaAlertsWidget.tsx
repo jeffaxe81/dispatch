@@ -1,3 +1,4 @@
+import { t, formatPtBR } from "@/lib/i18n/ptBR";
 import React from "react";
 import { trpc } from "@/lib/trpc";
 import { parseWorkspaceWidgetSettings, type WorkspaceWidgetInstance } from "@shared/workspaceLayout";
@@ -122,7 +123,7 @@ export function SlaSnapshotSummary({ snapshot }: { snapshot: SlaSnapshotCounters
 
 export function SlaAlertsWidgetView({ rows }: { rows: SlaAlertRow[] }) {
   if (rows.length === 0) {
-    return <p className="text-sm text-slate-500">Nenhum alerta SLA operacional pendente.</p>;
+    return <p className="text-sm text-slate-500">{t("sla.alerts.empty")}</p>;
   }
 
   return (
@@ -139,7 +140,7 @@ export function SlaAlertsWidgetView({ rows }: { rows: SlaAlertRow[] }) {
             <div className="flex items-start justify-between gap-3">
               <div>
                 <div className="text-xs font-semibold text-amber-800">
-                  Tarefa #{row.taskId} · {eventLabels[row.eventKind]}
+                  {formatPtBR.slaTask(row.taskId, eventLabels[row.eventKind])}
                 </div>
                 <div className="mt-1 text-sm font-semibold text-slate-950">
                   {deliveryLabels[row.deliveryStatus]}
@@ -150,7 +151,7 @@ export function SlaAlertsWidgetView({ rows }: { rows: SlaAlertRow[] }) {
               </span>
             </div>
             <p className="mt-2 text-xs text-slate-600">
-              {row.assigneeUserId ? `Responsável #${row.assigneeUserId}` : "Sem responsável"} · tentativas {row.attempts}
+              {formatPtBR.slaAttempts(row.assigneeUserId ? formatPtBR.slaAssignee(row.assigneeUserId) : t("sla.alerts.unassigned"), row.attempts)}
             </p>
           </article>
         );
@@ -171,8 +172,8 @@ export function SlaAlertsWidget({ widget }: { widget: WorkspaceWidgetInstance })
     { refetchInterval: refresh.interval || false },
   );
 
-  if (query.isLoading) return <WorkspaceWidgetFrame title="Alertas e SLA" state="loading" />;
-  if (query.error) return <WorkspaceWidgetFrame title="Alertas e SLA" state="error" error={query.error} />;
+  if (query.isLoading) return <WorkspaceWidgetFrame title={t("sla.alerts.title")} state="loading" />;
+  if (query.error) return <WorkspaceWidgetFrame title={t("sla.alerts.title")} state="error" error={query.error} />;
 
   const rows: SlaAlertRow[] = (query.data ?? []).map(row => ({
     intentId: row.intentId,
@@ -195,7 +196,7 @@ export function SlaAlertsWidget({ widget }: { widget: WorkspaceWidgetInstance })
   });
 
   return (
-    <WorkspaceWidgetFrame title="Alertas e SLA">
+    <WorkspaceWidgetFrame title={t("sla.alerts.title")}>
       <div className="mb-3">
         <RefreshControls
           compact
@@ -206,9 +207,9 @@ export function SlaAlertsWidget({ widget }: { widget: WorkspaceWidgetInstance })
         />
       </div>
       {snapshot.error ? (
-        <p role="alert" className="mb-3 text-xs text-rose-700">Indicadores SLA indisponíveis. Atualize para tentar novamente.</p>
+        <p role="alert" className="mb-3 text-xs text-rose-700">{t("sla.snapshot.error")}</p>
       ) : snapshot.isLoading ? (
-        <p role="status" className="mb-3 text-xs text-slate-500">Carregando indicadores SLA...</p>
+        <p role="status" className="mb-3 text-xs text-slate-500">{t("sla.snapshot.loading")}</p>
       ) : snapshot.data ? <SlaSnapshotSummary snapshot={snapshot.data} /> : null}
       <SlaAlertsWidgetView rows={filteredRows} />
     </WorkspaceWidgetFrame>

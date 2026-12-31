@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { t } from "../client/src/lib/i18n/ptBR";
 
 const root = path.resolve(import.meta.dirname, "..");
 const read = (file: string) => fs.existsSync(path.join(root, file)) ? fs.readFileSync(path.join(root, file), "utf8") : "";
@@ -75,10 +76,12 @@ describe("fronteira multi-tenant do núcleo operacional", () => {
     expect(routers).toContain("initializeOrganization");
     expect(routers).toContain("assertSuperAdministrator(ctx.user)");
     expect(routers).toContain('code: "CONFLICT"');
-    expect(tenantShell).toContain("Configuração inicial");
+    expect(tenantShell).toContain('t("tenant.bootstrap.kicker")');
+    expect(t("tenant.bootstrap.kicker")).toBe("Configuração inicial");
     expect(tenantShell).toContain("access.initializeOrganization");
     expect(tenantShell).toContain("bootstrapState.data?.canInitialize");
-    expect(tenantShell).toContain("Nenhuma empresa autorizada");
+    expect(tenantShell).toContain('t("tenant.unauthorized.title")');
+    expect(t("tenant.unauthorized.title")).toBe("Nenhuma empresa autorizada");
   });
 
   it("envia a empresa ativa em todas as chamadas e oferece seleção no portal", () => {
@@ -86,6 +89,9 @@ describe("fronteira multi-tenant do núcleo operacional", () => {
     expect(clientMain).toContain("dispatch.activeOrganizationId");
     expect(clientMain).toContain("TenantBoundaryShell");
     expect(tenantShell).toContain("dispatch.activeOrganizationId");
-    expect(tenantShell).toMatch(/Empresa ativa|Selecione a empresa ativa/i);
+    expect(tenantShell).toContain('t("tenant.select.title")');
+    expect(tenantShell).toContain('t("tenant.select.active")');
+    expect(t("tenant.select.title")).toBe("Selecione a empresa ativa");
+    expect(t("tenant.select.active")).toBe("Empresa ativa");
   });
 });
