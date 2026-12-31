@@ -1,3 +1,4 @@
+import { t, formatPtBR } from "@/lib/i18n/ptBR";
 import React, { useEffect, useState } from "react";
 import {
   loadAgentNoteDraft, loadAuthorizedAssignmentSnapshot,
@@ -101,22 +102,22 @@ export function AgentOfflinePanel({ scope, assignments, canSave, canReconcile, o
   return <Card className="border-sky-200 bg-sky-50/40">
     <CardContent className="space-y-3 p-4">
       <div>
-        <h2 className="text-sm font-semibold text-slate-900">Consulta temporária de campo</h2>
-        <p className="mt-1 text-xs text-slate-600">Cópia mínima com expiração de 15 minutos, isolada por usuário, empresa e equipe. Não substitui autenticação nem permite envio automático.</p>
+        <h2 className="text-sm font-semibold text-slate-900">{t("field.offline.title")}</h2>
+        <p className="mt-1 text-xs text-slate-600">{t("field.offline.explain")}</p>
       </div>
       <div className="flex flex-wrap gap-2">
-        <Button type="button" size="sm" variant="outline" onClick={saveList} disabled={!canSave}>Guardar resumo autorizado</Button>
-        <Button type="button" size="sm" variant="outline" onClick={openList}>Consultar resumo temporário</Button>
-        <Button type="button" size="sm" variant="outline" onClick={() => void compareWithServer()} disabled={!canReconcile || checking}>{checking ? "Conferindo..." : "Comparar resumo com servidor"}</Button>
+        <Button type="button" size="sm" variant="outline" onClick={saveList} disabled={!canSave}>{t("field.offline.saveSummary")}</Button>
+        <Button type="button" size="sm" variant="outline" onClick={openList}>{t("field.offline.openSummary")}</Button>
+        <Button type="button" size="sm" variant="outline" onClick={() => void compareWithServer()} disabled={!canReconcile || checking}>{checking ? t("field.offline.checking") : t("field.offline.compare")}</Button>
         {activeIncidentId ? <>
-          <Button type="button" size="sm" variant="outline" onClick={saveDraft} disabled={note.trim().length < 3 || note.length > 1000}>Guardar rascunho</Button>
-          <Button type="button" size="sm" variant="outline" onClick={restoreDraft}>Restaurar rascunho</Button>
+          <Button type="button" size="sm" variant="outline" onClick={saveDraft} disabled={note.trim().length < 3 || note.length > 1000}>{t("field.offline.saveDraft")}</Button>
+          <Button type="button" size="sm" variant="outline" onClick={restoreDraft}>{t("field.offline.restoreDraft")}</Button>
         </> : null}
       </div>
       {message && <p role="status" className="text-xs text-sky-800">{message}</p>}
-      {reconciliation && <section aria-label="Diferenças do resumo offline" className="rounded-lg border border-sky-200 bg-white p-3 text-xs text-slate-700">
-        <p className="font-semibold">Comparação: {reconciliation.changed} alteração(ões) ou revisão não confirmada, {reconciliation.added} nova(s) atribuição(ões), {reconciliation.removed} removida(s), {reconciliation.unchanged} inalterada(s).</p>
-        <p className="mt-1">Conferência somente leitura. Nenhuma operação pendente será enviada; o servidor continuará validando a atribuição e a revisão.</p>
+      {reconciliation && <section aria-label={t("field.offline.diffAria")} className="rounded-lg border border-sky-200 bg-white p-3 text-xs text-slate-700">
+        <p className="font-semibold">{formatPtBR.offlineComparison(reconciliation.changed, reconciliation.added, reconciliation.removed, reconciliation.unchanged)}</p>
+        <p className="mt-1">{t("field.offline.readOnly")}</p>
         {reconciliation.differences.map(change => <p key={change.id} className="mt-2">
           <strong>{change.code}</strong> — {change.kind === "changed" ? (
             change.reason === "unknown_revision" ? `status: ${change.previousStatus} → ${change.currentStatus}; resumo antigo sem revisão, igualdade não confirmada` :
@@ -125,9 +126,9 @@ export function AgentOfflinePanel({ scope, assignments, canSave, canReconcile, o
           ) : change.kind === "added" ? "nova atribuição no servidor" : "não aparece mais nas atribuições atuais"}
         </p>)}
       </section>}
-      {snapshot && Date.now() < snapshot.expiresAt && <div className="space-y-1" aria-label="Resumo temporário autorizado">
+      {snapshot && Date.now() < snapshot.expiresAt && <div className="space-y-1" aria-label={t("field.offline.snapshotAria")}>
         {snapshot.rows.map(item => <p key={item.id} className="text-xs text-slate-700">{item.code} — {item.category} — {item.status}</p>)}
-        {!snapshot.rows.length && <p className="text-xs text-slate-500">Nenhuma ocorrência armazenada ou cache expirado.</p>}
+        {!snapshot.rows.length && <p className="text-xs text-slate-500">{t("field.offline.empty")}</p>}
       </div>}
     </CardContent>
   </Card>;

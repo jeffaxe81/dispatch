@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n/ptBR";
 import React, { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -239,12 +240,12 @@ export function AgentPendingTransitions({ scope, version, incidents, canSend, on
     <CardContent className="space-y-3 p-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h2 className="text-sm font-semibold text-slate-900">Pendências não enviadas</h2>
-          <p className="mt-1 text-xs text-slate-600">Ficam só nesta sessão por até 15 minutos.</p>
+          <h2 className="text-sm font-semibold text-slate-900">{t("field.pending.title")}</h2>
+          <p className="mt-1 text-xs text-slate-600">{t("field.pending.ttl")}</p>
         </div>
         {onReconcile && items.length > 0 && (
           <Button type="button" size="sm" variant="outline" disabled={!canSend || busy} onClick={() => void reconcileNow()}>
-            {reconciling ? "Reconciliando..." : "Reconciliar fila"}
+            {reconciling ? t("field.pending.reconciling") : t("field.pending.reconcile")}
           </Button>
         )}
       </div>
@@ -261,8 +262,8 @@ export function AgentPendingTransitions({ scope, version, incidents, canSend, on
           {canSend && <p>{statusMessage}</p>}
           {!canSend && item.conflict && <p>{CONFLICT_REASON_TEXT[item.conflict.reason]}</p>}
           <div className="flex gap-2">
-            <Button type="button" size="sm" disabled={!canSend || evaluation.state !== "ready" || busy} onClick={() => void send(item)}>Enviar pendência</Button>
-            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => discard(item)}>Descartar</Button>
+            <Button type="button" size="sm" disabled={!canSend || evaluation.state !== "ready" || busy} onClick={() => void send(item)}>{t("field.pending.send")}</Button>
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => discard(item)}>{t("field.pending.discard")}</Button>
           </div>
         </div>;
       })}

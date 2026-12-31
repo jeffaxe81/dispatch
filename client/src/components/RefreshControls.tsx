@@ -1,3 +1,4 @@
+import { t } from "@/lib/i18n/ptBR";
 import React from "react";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -41,7 +42,7 @@ export function RefreshControls({ interval, onIntervalChange, onRefresh, refresh
       <RefreshCw className={`mr-2 h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />{refreshing ? "Atualizando" : "Atualizar agora"}
     </Button>
     {interval > 0 && <span className="text-xs text-slate-500">Próxima atualização em até {formatRefreshInterval(interval)}.</span>}
-    {lastUpdated && <span className="text-xs text-slate-500">Atualizado agora</span>}
+    {lastUpdated && <span className="text-xs text-slate-500">{t("common.refreshed")}</span>}
     {refreshError && <span role="alert" className="text-xs text-rose-700">Não foi possível atualizar. Verifique a conexão e tente novamente.</span>}
   </div>;
 }
