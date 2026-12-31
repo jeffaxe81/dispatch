@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.19.0] — 2026-12-31
+
+### AXE Despacho V1.0 — Consolidação Técnica (GO para Operação Assistida)
+
+Consolidação na `main` dos Lotes 1, 2, 3 e 4, finalização da PR `#336` (F07/isolamento/CSV/i18n) e entrega da documentação definitiva de instalação, operação, atualização, backup, rollback e fechamento F07.
+
+### Incluído
+- consolidação completa dos Lotes 1–4 na `main` (PRs `#328`, `#329`, `#330`, `#331`, `#332`, `#333`, `#334`): posse individual de despacho (`0038`–`0042`), ingresso GPS sequenciado/idempotente com cotas (`0034`–`0037`), SLA e snapshot MySQL 8.4, reconciliação offline monotônica ABA (`#326`), Manual `#316`, refinamentos `#259` e API REST pública v1/v2/v3 HMAC opt-in (`#254`);
+- finalização da PR `#336` (`8f740ebf`): paginação sanitizada integral no wrapper F07 (`#335`), testes de isolamento tenant REST v1, neutralização de fórmulas em CSV (`#340`), catálogo pt-BR operacional (`#338`) e isolamento de estado do dock de formulários por ocorrência (`#341`);
+- validação ponta a ponta da pilha Docker + MySQL 8.4 (`8.4.13`, 43 migrations Drizzle, 77 tabelas, `/health/live`, imagem `runtime` não-root Node 24 e imagem `recovery` não-root read-only);
+- documentação definitiva da V1.0:
+  - `docs/releases/V1.0_INSTALLATION_AND_OPERATIONS_MANUAL.md`
+  - `docs/releases/V1.0_UPDATE_BACKUP_ROLLBACK_PROCEDURE.md`
+  - `docs/releases/V1.0_F07_SECURITY_REGISTER.md`
+  - `docs/releases/V1.0_RELEASE_NOTES_AND_INVENTORY.md`
+
+### Segurança (F07) e Governança
+- zero vulnerabilidades reais impeditivas em código de produção (scanners `gitleaks`, `semgrep` e `checkov` preservados integralmente sem supressões);
+- falsos positivos, fixtures históricas e apontamentos não críticos formalmente registrados em `V1.0_F07_SECURITY_REGISTER.md` e direcionados ao backlog V1.1 (`#337`, `#338`, `#339`);
+- funcionalidades sem pré-requisitos externos de segurança operacional permanecem bloqueadas (`NATIVE_AUTH_PENDING`, integrações externas opt-in);
+- validações prolongadas de campo, carga, usabilidade física e integrações externas transferidas para **Operação Assistida**.
+
 ## [2.19.0-rc.1] — 2026-09-12
 
 ### Release candidate — Inventário / Motor de Ativos integrado
