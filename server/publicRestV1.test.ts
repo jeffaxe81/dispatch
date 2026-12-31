@@ -215,6 +215,23 @@ describe("Issue #254 — API REST pública v1 (somente leitura, opt-in) e OpenAP
   it("isola ocorrência por tenant (404), rejeita acesso sem permissão (403) e aplica rate limit (429)", async () => {
     let clock = Date.parse("2026-12-31T09:00:00.000Z");
     const assertViewPermission = vi.fn(async () => undefined);
+    // O registro 999 existe, mas pertence exclusivamente a outro tenant.
+    const getIncident = vi.fn(async (tenantId: number, id: number) => {
+      if (tenantId !== 20 || id !== 999) return undefined;
+      return {
+        incident: {
+          id,
+          code: "OCO-999",
+          category: "Fixture",
+          status: "triagem",
+          priority: "alta",
+          statusRevision: 1,
+          assignedTeamId: null,
+          createdAt: new Date("2026-12-31T08:00:00.000Z"),
+        },
+        teamCode: null,
+      };
+    });
     const srv = await startTestApp({
       enabled: true,
       rateLimitMax: 2,
@@ -223,24 +240,31 @@ describe("Issue #254 — API REST pública v1 (somente leitura, opt-in) e OpenAP
       authenticate: async () => activeOperator,
       requireTenant: async () => 10,
       assertViewPermission,
-      getIncident: async (_tenantId, id) => (id === 999 ? undefined : undefined),
+      getIncident,
     });
     closers.push(srv.close);
 
     const notFound = await fetch(`${srv.baseUrl}/api/v1/incidents/999`);
     expect(notFound.status).toBe(404);
+    expect(getIncident).toHaveBeenCalledTimes(1);
+    expect(getIncident).toHaveBeenCalledWith(10, 999);
+    expect(await notFound.json()).toMatchObject({ error: "NOT_FOUND" });
 
     assertViewPermission.mockRejectedValueOnce(new TRPCError({ code: "FORBIDDEN", message: "Sem permissão." }));
     const forbidden = await fetch(`${srv.baseUrl}/api/v1/incidents/100`);
     expect(forbidden.status).toBe(403);
+    expect(getIncident).toHaveBeenCalledTimes(1);
 
     const limited = await fetch(`${srv.baseUrl}/api/v1/incidents/100`);
     expect(limited.status).toBe(429);
+    expect(getIncident).toHaveBeenCalledTimes(1);
     expect(Number(limited.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
 
     clock += 61_000;
     const afterWindow = await fetch(`${srv.baseUrl}/api/v1/incidents/999`);
     expect(afterWindow.status).toBe(404);
+    expect(getIncident).toHaveBeenCalledTimes(2);
+    expect(getIncident).toHaveBeenLastCalledWith(10, 999);
   });
 
   it("retorna atribuições de campo v1 somente para agente autenticado com equipe e rejeita não-agente (403)", async () => {
