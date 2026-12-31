@@ -86,16 +86,16 @@ const tenantOverrides = router({
   reports: router({
     overview: operationalProcedure.input(reportFiltersInput).query(async ({ ctx, input }) => {
       const tenantId = await tenantFor(ctx);
-      const teamId = await resolveAuthorizedTeamFilter(ctx.user, input.teamId, "reports.view");
+      const teamId = await resolveAuthorizedTeamFilter(ctx.user, input.teamId, "reports.view", tenantId);
       if (teamId) await assertTeamTenant(tenantId, teamId);
       return getOperationalReportForTenant(tenantId, { ...input, teamId });
     }),
     export: operationalProcedure.input(reportFiltersInput.extend({ format: z.enum(["csv", "pdf"]) })).mutation(async ({ ctx, input }) => {
       const tenantId = await tenantFor(ctx);
-      const teamId = await resolveAuthorizedTeamFilter(ctx.user, input.teamId, "reports.export");
+      const teamId = await resolveAuthorizedTeamFilter(ctx.user, input.teamId, "reports.export", tenantId);
       if (teamId) await assertTeamTenant(tenantId, teamId);
       const report = await getOperationalReportForTenant(tenantId, { startDate: input.startDate, endDate: input.endDate, teamId });
-      await auditOperationalReportExport({ actorUserId: ctx.user.id, format: input.format, report });
+      await auditOperationalReportExport({ actorUserId: ctx.user.id, format: input.format, tenantId, report });
       return { success: true, generatedAt: report.generatedAt };
     }),
     savedFilters: router({
@@ -319,7 +319,7 @@ const tenantOverrides = router({
       .input(z.object({ search: z.string().trim().max(120).optional(), status: statusEnum.optional(), priority: priorityEnum.optional(), teamId: z.number().int().positive().optional() }))
       .query(async ({ ctx, input }) => {
         const tenantId = await tenantFor(ctx);
-        const teamId = await resolveAuthorizedTeamFilter(ctx.user, input.teamId, "reports.export");
+        const teamId = await resolveAuthorizedTeamFilter(ctx.user, input.teamId, "reports.export", tenantId);
         if (teamId) await assertTeamTenant(tenantId, teamId);
         const result = await listIncidentsForTenant(tenantId, { ...input, teamId, page: 1, pageSize: 100 });
         return result.rows.map(({ incident, teamCode }) => ({ codigo: incident.code, situacao: incident.status, prioridade: incident.priority, tipificacao: incident.category, endereco: incident.address, equipe: teamCode ?? "", criadoEm: incident.createdAt.toISOString() }));
@@ -375,6 +375,10 @@ const tenantOverrides = router({
     create: operationalProcedure.input(z.object({ prefix: z.string().trim().min(2).max(32), licensePlate: z.string().trim().min(5).max(16), model: z.string().trim().max(120).optional(), type: z.string().trim().min(2).max(80), teamId: z.number().int().positive().optional() })).mutation(async ({ ctx, input }) => {
       await assertPermission(ctx.user, "vehicles.manage");
       const tenantId = await tenantFor(ctx);
+      if (input.teamId !== undefined) {
+        await assertTeamTenant(tenantId, input.teamId);
+        await assertTeamScope(ctx.user, input.teamId, "vehicles.manage", tenantId);
+      }
       return createVehicleForTenant(tenantId, { ...input, actorUserId: ctx.user.id, expectedActor: { role: ctx.user.role, operationalRole: ctx.user.operationalRole, teamId: ctx.user.teamId }, session: await requireOperationalSessionIdentity(ctx.req, ctx.user.id) });
     }),
     updateStatus: operationalProcedure.input(z.object({ vehicleId: z.number().int().positive(), status: z.enum(["operacional", "manutencao", "indisponivel"]) })).mutation(async ({ ctx, input }) => {

@@ -347,15 +347,15 @@ export async function assertTeamScope(user: CurrentUser, teamId: number, permiss
  * Dynamically scoped users must select one authorized team; otherwise an
  * omitted filter would silently widen the query to every organization.
  */
-export async function resolveAuthorizedTeamFilter(user: CurrentUser, requestedTeamId: number | undefined, permission: PermissionCode) {
+export async function resolveAuthorizedTeamFilter(user: CurrentUser, requestedTeamId: number | undefined, permission: PermissionCode, activeOrganizationId?: number | null) {
   await assertPermission(user, permission);
   if (user.operationalRole === "agente") {
     if (!user.teamId) throw new TRPCError({ code: "FORBIDDEN", message: "Agente sem equipe vinculada." });
-    await assertTeamScope(user, user.teamId, permission);
+    await assertTeamScope(user, user.teamId, permission, activeOrganizationId);
     return user.teamId;
   }
   if (requestedTeamId !== undefined) {
-    await assertTeamScope(user, requestedTeamId, permission);
+    await assertTeamScope(user, requestedTeamId, permission, activeOrganizationId);
     return requestedTeamId;
   }
   const { usesDynamicRoles, grants } = await getPermissionScope(user, permission);

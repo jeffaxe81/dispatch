@@ -73,8 +73,9 @@ import { AdministrativeDelegationDenied } from "./administrativeDelegationMode";
 import { managedProfileUnavailable } from "./managedProfilePolicy";
 import {
   HOMOLOGATION_PROFILES, currentHomologationRuntimeEnabled,
-  isReservedHomologationCode, validateHomologationRoleAssignment,
+  isBlockedAdminForHomologation, isReservedHomologationCode, validateHomologationRoleAssignment,
 } from "../shared/homologationProfiles";
+import { buildRbacGrantAuditPayload, buildRbacRevocationAuditPayload } from "./rbacGrantAudit";
 import { parseOpenapiDocument } from "./openapi";
 import { storageGet, storagePutReservedProfilePhoto, storagePutReservedIncidentEvidence } from "./storage";
 import { assertCanAddIncidentEvidence, assertCanEditIncident, assertCanReadIncident, assertCanTransitionIncident, assertIncidentClaimOwner, assertOwnTeam } from "./authorization";
@@ -2726,9 +2727,9 @@ export async function listAlrtIngressTestLog(limit = 25) {
   return db.select({ id: integrationLogs.id, level: integrationLogs.level, source: integrationLogs.source, message: integrationLogs.message, requestData: integrationLogs.requestData, responseData: integrationLogs.responseData, httpStatus: integrationLogs.httpStatus, errorCode: integrationLogs.errorCode, createdAt: integrationLogs.createdAt }).from(integrationLogs).where(eq(integrationLogs.source, "alrt.ingress.teste")).orderBy(desc(integrationLogs.createdAt)).limit(safeLimit);
 }
 
-export async function auditOperationalReportExport(input: { actorUserId: number; format: "csv" | "pdf"; report: Awaited<ReturnType<typeof getOperationalReport>> }) {
+export async function auditOperationalReportExport(input: { actorUserId: number; format: "csv" | "pdf"; tenantId?: number | null; report: Awaited<ReturnType<typeof getOperationalReport>> }) {
   const db = await requireDb();
-  await db.insert(auditLogs).values({ resourceType: "operational_report", resourceId: 0, action: "export", actorUserId: input.actorUserId, beforeData: null, afterData: { format: input.format, filters: { startDate: input.report.filters.startDate?.toISOString() ?? null, endDate: input.report.filters.endDate?.toISOString() ?? null, teamId: input.report.filters.teamId }, metrics: input.report.metrics, records: input.report.records.length } });
+  await db.insert(auditLogs).values({ resourceType: "operational_report", resourceId: 0, action: "export", actorUserId: input.actorUserId, beforeData: null, afterData: { format: input.format, tenantId: input.tenantId ?? null, filters: { startDate: input.report.filters.startDate?.toISOString() ?? null, endDate: input.report.filters.endDate?.toISOString() ?? null, teamId: input.report.filters.teamId }, metrics: input.report.metrics, records: input.report.records.length } });
 }
 
 export async function getIncidentTimeline(incidentId: number) {
@@ -3080,6 +3081,9 @@ export async function createAccessPermission(input: RoleCatalogCreationAuthoriza
   const code = input.code.trim().toLowerCase();
   const resource = input.resource.trim().toLowerCase();
   const action = input.action.trim().toLowerCase();
+  if (isReservedHomologationCode(code) || isReservedHomologationCode(resource)) {
+    throw new Error("Código reservado: permissões com prefixo homolog_ não podem ser criadas manualmente.");
+  }
   if (code !== `${resource}.${action}`) throw new Error("O código da permissão deve corresponder a recurso.ação.");
   return db.transaction(async tx => {
     const check = await lockRoleCatalogCreation(tx, input);
@@ -3495,18 +3499,19 @@ async function lockRoleCatalogCreation(tx: MutationTx, input: RoleCatalogCreatio
 }
 
 export async function createAccessRole(input: RoleCatalogCreationAuthorization & { code: string; name: string; description?: string; defaultScope: typeof accessRoles.$inferInsert.defaultScope; permissionIds: number[] }) {
-  if (isReservedHomologationCode(input.code)) {
+  const normalizedCode = input.code.trim().toLowerCase();
+  if (isReservedHomologationCode(normalizedCode)) {
     throw new Error("Código reservado: utilize o catálogo protegido de homologação.");
   }
   const db = await requireDb();
   return db.transaction(async tx => {
     const check = await lockRoleCatalogCreation(tx, input);
-    const duplicate = (await tx.select({ id: accessRoles.id }).from(accessRoles).where(eq(accessRoles.code, input.code)).limit(1))[0];
+    const duplicate = (await tx.select({ id: accessRoles.id }).from(accessRoles).where(eq(accessRoles.code, normalizedCode)).limit(1))[0];
     if (duplicate) throw new Error("Já existe um perfil local com este código.");
     await check();
-    const [created] = await tx.insert(accessRoles).values({ code: input.code, name: input.name, description: input.description ?? null, defaultScope: input.defaultScope, isSystem: false }).$returningId();
+    const [created] = await tx.insert(accessRoles).values({ code: normalizedCode, name: input.name, description: input.description ?? null, defaultScope: input.defaultScope, isSystem: false }).$returningId();
     if (input.permissionIds.length) await tx.insert(rolePermissions).values(input.permissionIds.map(permissionId => ({ roleId: created.id, permissionId })));
-    await tx.insert(auditLogs).values({ resourceType: "access_role", resourceId: created.id, action: "create", actorUserId: input.actorUserId, beforeData: null, afterData: { code: input.code, name: input.name, defaultScope: input.defaultScope, permissionIds: input.permissionIds } });
+    await tx.insert(auditLogs).values({ resourceType: "access_role", resourceId: created.id, action: "create", actorUserId: input.actorUserId, beforeData: null, afterData: { code: normalizedCode, name: input.name, defaultScope: input.defaultScope, permissionIds: input.permissionIds } });
     return created;
   });
 }
@@ -3620,15 +3625,30 @@ async function assignUserRoleInternal(input: AssignUserRoleInput, session?: Loca
     if (!lockedUser) throw new Error("Usuário não encontrado.");
     const role = (await tx.select().from(accessRoles).where(eq(accessRoles.id, input.roleId)).limit(1).for("share"))[0];
     if (!role || !role.active) throw new Error("Perfil não encontrado ou inativo.");
+    const previous = await tx.select({
+      id: userRoleAssignments.id,
+      roleId: userRoleAssignments.roleId,
+      roleCode: accessRoles.code,
+    }).from(userRoleAssignments)
+      .innerJoin(accessRoles, eq(userRoleAssignments.roleId, accessRoles.id))
+      .where(and(eq(userRoleAssignments.userId, input.userId), eq(userRoleAssignments.active, true)))
+      .for("update");
     if (isReservedHomologationCode(role.code)) {
-      if (lockedUser.operationalRole === "administrador" ||
+      const blockedAdmin = isBlockedAdminForHomologation({
+        role: lockedUser.role,
+        openId: lockedUser.openId,
+        ownerOpenId: ENV.ownerOpenId,
+        operationalRole: lockedUser.operationalRole,
+        activeRoleCodes: previous.map(item => item.roleCode),
+      });
+      if (blockedAdmin ||
           (role.code === "homolog_agente_campo" && lockedUser.operationalRole !== "agente")) {
-        throw new Error("A função operacional do usuário é incompatível com o perfil de homologação.");
+        throw new Error("A função operacional ou privilégio administrativo do usuário é incompatível com o perfil de homologação.");
       }
       if (!validateHomologationRoleAssignment({
         code: role.code, stage: process.env.AXE_DEPLOYMENT_STAGE,
         enabled: process.env.AXE_HOMOLOGATION_ENABLED,
-        userIsBaseAdmin: lockedUser.role === "admin" || lockedUser.openId === ENV.ownerOpenId,
+        userIsBaseAdmin: blockedAdmin,
         organizationId: input.organizationId, teamId: input.teamId, expiresAt: input.expiresAt,
       })) throw new Error("Perfil de homologação exige ambiente isolado, empresa, usuário comum e validade máxima de 14 dias.");
       if (input.teamId) {
@@ -3641,7 +3661,6 @@ async function assignUserRoleInternal(input: AssignUserRoleInput, session?: Loca
     }
     if (!isRoleScopeAssignmentValid({ defaultScope: role.defaultScope, organizationId: input.organizationId, organizationalUnitId: input.organizationalUnitId, teamId: input.teamId })) throw new Error("O escopo informado não atende ao nível exigido pelo perfil.");
     await assertAssignmentRelationships(tx, { ...input, defaultScope: role.defaultScope });
-    const previous = await tx.select({ id: userRoleAssignments.id, roleId: userRoleAssignments.roleId }).from(userRoleAssignments).where(and(eq(userRoleAssignments.userId, input.userId), eq(userRoleAssignments.active, true))).for("update");
     if (check) await check();
     if (session && session.expiresAt.getTime() <= Date.now()) throw new AdministrativeDelegationDenied();
     if (previous.length) await tx.update(userRoleAssignments).set({ active: false, activeUserId: null }).where(and(eq(userRoleAssignments.userId, input.userId), eq(userRoleAssignments.active, true)));
@@ -3651,7 +3670,20 @@ async function assignUserRoleInternal(input: AssignUserRoleInput, session?: Loca
     await tx.update(localAuthSessions).set({ revokedAt: new Date() }).where(
       and(eq(localAuthSessions.userId, input.userId), isNull(localAuthSessions.revokedAt)),
     );
-    await tx.insert(auditLogs).values({ resourceType: "user_role_assignment", resourceId: created.id, action: "profile_replaced", actorUserId: input.actorUserId, beforeData: { replacedAssignmentIds: previous.map(assignment => assignment.id), replacedRoleIds: previous.map(assignment => assignment.roleId) }, afterData: { userId: input.userId, roleId: input.roleId, organizationId: input.organizationId ?? null, organizationalUnitId: input.organizationalUnitId ?? null, teamId: input.teamId ?? null, expiresAt: input.expiresAt?.toISOString() ?? null, singleActiveProfile: true } });
+    const auditPayload = buildRbacGrantAuditPayload({
+      actorUserId: input.actorUserId,
+      targetUserId: input.userId,
+      roleId: input.roleId,
+      roleCode: role.code,
+      organizationId: input.organizationId,
+      organizationalUnitId: input.organizationalUnitId,
+      teamId: input.teamId,
+      expiresAt: input.expiresAt,
+      replacedAssignmentIds: previous.map(assignment => assignment.id),
+      replacedRoleIds: previous.map(assignment => assignment.roleId),
+      sessionsRevokedAt: new Date(),
+    });
+    await tx.insert(auditLogs).values({ resourceType: "user_role_assignment", resourceId: created.id, action: "profile_replaced", actorUserId: input.actorUserId, beforeData: auditPayload.beforeData, afterData: auditPayload.afterData });
     return created;
   });
 }
@@ -3710,19 +3742,33 @@ async function setUserRoleAssignmentActiveInternal(
     const check = authorization && await lockGlobalUserAdministration(tx, input.actorUserId, authorization, ["roles.assign"], hint.userId);
     // Prevent issuance from crossing a role reassignment without observing
     // its revocation; use the same users-row lock as JWT registration.
-    const lockedUser = (await tx.select({ id: users.id, role: users.role, openId: users.openId }).from(users)
+    const lockedUser = (await tx.select({ id: users.id, role: users.role, openId: users.openId, operationalRole: users.operationalRole }).from(users)
       .where(eq(users.id, hint.userId)).limit(1).for("update"))[0];
     if (!lockedUser) throw new Error("Usuário do vínculo não encontrado.");
     const before=(await tx.select().from(userRoleAssignments).where(eq(userRoleAssignments.id,input.assignmentId)).limit(1).for("update"))[0];
     if(!before||before.userId!==hint.userId)throw new TRPCError({code:"CONFLICT",message:"Vínculo de perfil alterado."});
-    if (input.active) {
-      const role = (await tx.select({
-        code: accessRoles.code, active: accessRoles.active, defaultScope: accessRoles.defaultScope,
-      }).from(accessRoles).where(eq(accessRoles.id, before.roleId)).limit(1).for("share"))[0];
-      if (!role) throw new Error("Perfil do vínculo não encontrado.");
+    const role = (await tx.select({
+      code: accessRoles.code, active: accessRoles.active, defaultScope: accessRoles.defaultScope,
+    }).from(accessRoles).where(eq(accessRoles.id, before.roleId)).limit(1).for("share"))[0];
+    if (input.active && !role) throw new Error("Perfil do vínculo não encontrado.");
+    const replaced = input.active
+      ? await tx.select({ id: userRoleAssignments.id, roleCode: accessRoles.code })
+          .from(userRoleAssignments)
+          .innerJoin(accessRoles, eq(userRoleAssignments.roleId, accessRoles.id))
+          .where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId)))
+          .for("update")
+      : [];
+    if (input.active && role) {
       const team = before.teamId && isReservedHomologationCode(role.code)
         ? (await tx.select({organizationId:teams.organizationId}).from(teams)
           .where(eq(teams.id,before.teamId)).limit(1))[0] : null;
+      const blockedAdmin = isBlockedAdminForHomologation({
+        role: lockedUser.role,
+        openId: lockedUser.openId,
+        ownerOpenId: ENV.ownerOpenId,
+        operationalRole: lockedUser.operationalRole,
+        activeRoleCodes: replaced.map(item => item.roleCode),
+      });
       // Validate inside the same transaction and user row lock, BEFORE
       // replacing roles or revoking existing sessions.
       assertRoleReactivationAllowed({
@@ -3730,12 +3776,11 @@ async function setUserRoleAssignmentActiveInternal(
         defaultScope:role.defaultScope,organizationId:before.organizationId,
         organizationalUnitId:before.organizationalUnitId,teamId:before.teamId,
         teamOrganizationId:team?.organizationId ?? null,expiresAt:before.expiresAt,
-        userIsBaseAdmin:lockedUser.role === "admin" || lockedUser.openId === ENV.ownerOpenId,
+        userIsBaseAdmin:blockedAdmin,
         stage:process.env.AXE_DEPLOYMENT_STAGE,qaEnabled:process.env.AXE_HOMOLOGATION_ENABLED,
       });
       await assertAssignmentRelationships(tx, { ...before, defaultScope: role.defaultScope });
     }
-    const replaced = input.active ? await tx.select({ id: userRoleAssignments.id }).from(userRoleAssignments).where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId))).for("update") : [];
     if (check) await check();
     if (delegation && delegation.session.expiresAt.getTime() <= Date.now()) throw new AdministrativeDelegationDenied();
     if (replaced.length) await tx.update(userRoleAssignments).set({ active: false, activeUserId: null }).where(and(eq(userRoleAssignments.userId, before.userId), eq(userRoleAssignments.active, true), ne(userRoleAssignments.id, input.assignmentId)));
@@ -3744,7 +3789,22 @@ async function setUserRoleAssignmentActiveInternal(
     await tx.update(localAuthSessions).set({ revokedAt: new Date() }).where(
       and(eq(localAuthSessions.userId, before.userId), isNull(localAuthSessions.revokedAt)),
     );
-    await tx.insert(auditLogs).values({ resourceType: "user_role_assignment", resourceId: input.assignmentId, action: input.active ? "activate_profile_exclusive" : "deactivate", actorUserId: input.actorUserId, beforeData: { active: before.active, replacedAssignmentIds: replaced.map(assignment => assignment.id) }, afterData: { active: input.active, singleActiveProfile: true } });
+    const auditPayload = buildRbacRevocationAuditPayload({
+      actorUserId: input.actorUserId,
+      targetUserId: before.userId,
+      assignmentId: input.assignmentId,
+      roleId: before.roleId,
+      roleCode: role?.code ?? "unknown",
+      organizationId: before.organizationId,
+      organizationalUnitId: before.organizationalUnitId,
+      teamId: before.teamId,
+      expiresAt: before.expiresAt,
+      previousActive: before.active,
+      nextActive: input.active,
+      replacedAssignmentIds: replaced.map(assignment => assignment.id),
+      sessionsRevokedAt: new Date(),
+    });
+    await tx.insert(auditLogs).values({ resourceType: "user_role_assignment", resourceId: input.assignmentId, action: input.active ? "activate_profile_exclusive" : "deactivate", actorUserId: input.actorUserId, beforeData: auditPayload.beforeData, afterData: auditPayload.afterData });
   });
 }
 

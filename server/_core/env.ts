@@ -28,6 +28,7 @@ export const ENV = {
   alrtIngressTimestampToleranceSeconds:
     process.env.ALRT_TIMESTAMP_TOLERANCE_SECONDS ?? "300",
   alrtIngressRateLimit: process.env.ALRT_RATE_LIMIT ?? "60",
+  publicRestV1Enabled: process.env.AXE_PUBLIC_REST_V1_ENABLED === "true",
   trustProxy: process.env.TRUST_PROXY === "true",
 };
 
@@ -63,6 +64,7 @@ export function validateRuntimeEnv(env: RuntimeEnv = ENV) {
     if (Buffer.byteLength(env.localAdminPassword, "utf8") < 12) errors.push("LOCAL_AUTH_BOOTSTRAP_PASSWORD deve ter ao menos 12 caracteres.");
     if (env.assetInventoryOutboxEnabled) errors.push("ASSET_INVENTORY_OUTBOX_ENABLED não pode ser true em produção.");
     if (env.assetInventoryHomologationEnabled) errors.push("ASSET_INVENTORY_HOMOLOGATION_ENABLED não pode ser true em produção.");
+    if (env.publicRestV1Enabled) errors.push("AXE_PUBLIC_REST_V1_ENABLED não pode ser true em produção sem homologação e GO formal.");
   }
 
   if (env.assetInventoryHomologationEnabled && Buffer.byteLength(env.assetInventoryHomologationApiKey, "utf8") < 24) {

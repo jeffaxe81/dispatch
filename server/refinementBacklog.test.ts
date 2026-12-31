@@ -21,9 +21,10 @@ describe("100 refinements: unique, traceable and not falsely marked complete",()
       expect(cells[3].length).toBeGreaterThan(30);
       expect(["PENDENTE","CODIFICADO / CI PENDENTE","INTEGRADO / CI VALIDADA"]).toContain(cells[4]);
     }
-    expect(rows.filter(x=>x.includes("CODIFICADO / CI PENDENTE"))).toHaveLength(0);
+    const coded = rows.filter(x=>x.includes("CODIFICADO / CI PENDENTE")).map(line=>line.match(/R\d{3}/)![0]);
+    expect(coded).toEqual(["R005","R006","R007","R008","R010","R015","R016","R017","R018"]);
     expect(rows.filter(x=>x.includes("INTEGRADO / CI VALIDADA"))).toHaveLength(25);
-    expect(rows.filter(x=>x.includes("| PENDENTE |"))).toHaveLength(75);
+    expect(rows.filter(x=>x.includes("| PENDENTE |"))).toHaveLength(66);
     const integrated = rows.filter(x=>x.includes("INTEGRADO / CI VALIDADA")).map(line=>line.match(/R\d{3}/)![0]);
     expect(integrated).toEqual(["R001","R002","R003","R004","R009","R011","R012","R013","R014","R021","R023","R024","R031","R032","R033","R041","R042","R052","R053","R055","R056","R071","R081","R091","R093"]);
   });

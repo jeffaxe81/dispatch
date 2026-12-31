@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const defaultRows = [{ incident: { id: 12, code: "OCO-12", category: "Atendimento", priority: "alta", status: "em_atendimento", address: "Rua Central, 10", description: "Verificar situação." } }];
-const mocks = vi.hoisted(() => ({ isOnline: true, upload: vi.fn(), invalidate: vi.fn(), refetch: vi.fn(), uploadError: null as Error | null, currentUser: { id: 8, teamId: 4 as number | null, operationalRole: "agente", active: true }, permissions: ["occurrences.view", "occurrences.transition"], rows: [] as any[] }));
+const mocks = vi.hoisted(() => ({ interval: 0, isOnline: true, upload: vi.fn(), transition: vi.fn(), transitionAsync: vi.fn(), ownership: vi.fn(), invalidate: vi.fn(), refetch: vi.fn(), uploadError: null as Error | null, currentUser: { id: 8, teamId: 4 as number | null, operationalRole: "agente", active: true }, permissions: ["occurrences.view", "occurrences.transition"], rows: [] as any[] }));
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 vi.mock("@/components/QueryState", () => ({ QueryState: () => null }));
@@ -12,7 +12,7 @@ vi.mock("@/components/RefreshControls", () => ({ RefreshControls: () => <button>
 vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({ user: mocks.currentUser }) }));
 vi.mock("@/hooks/useNetworkConnectivity", () => ({ useNetworkConnectivity: () => mocks.isOnline }));
 vi.mock("@/hooks/useAgentLocation", () => ({ useAgentLocation: () => ({ state: "idle", message: "" }) }));
-vi.mock("@/hooks/useRefreshSettings", () => ({ useRefreshSettings: () => ({ interval: false, setInterval: vi.fn() }) }));
+vi.mock("@/hooks/useRefreshSettings", () => ({ useRefreshSettings: () => ({ interval: mocks.interval, setInterval: vi.fn() }) }));
 vi.mock("@/lib/trpc", () => ({
   trpc: {
     useUtils: () => ({ incidents: { list: { invalidate: mocks.invalidate }, timeline: { invalidate: mocks.invalidate }, evidence: { list: { invalidate: mocks.invalidate } } }, dashboard: { summary: { invalidate: mocks.invalidate } } }),
@@ -21,8 +21,8 @@ vi.mock("@/lib/trpc", () => ({
     incidents: {
       list: { useQuery: () => ({ data: { rows: mocks.rows.length ? mocks.rows : defaultRows }, isLoading: false, isFetching: false, error: null, refetch: mocks.refetch }) },
       respondToAssignment: { useMutation: () => ({ mutate: vi.fn(), isPending: false }) },
-      transition: { useMutation: () => ({ mutate: vi.fn(), isPending: false, error: null }) },
-      changeOwnership: { useMutation: () => ({ mutate: vi.fn(), isPending: false, error: null }) },
+      changeOwnership: { useMutation: () => ({ mutate: mocks.ownership, isPending: false, error: null }) },
+      transition: { useMutation: () => ({ mutate: mocks.transition, mutateAsync: mocks.transitionAsync, isPending: false, error: null }) },
       evidence: {
         list: { useQuery: () => ({ data: [], isLoading: false, error: null }) },
         upload: { useMutation: () => ({ mutateAsync: mocks.upload, isPending: false, error: mocks.uploadError }) },
@@ -33,7 +33,7 @@ vi.mock("@/lib/trpc", () => ({
 
 import AgentPage from "./AgentPage";
 
-afterEach(() => { cleanup(); vi.clearAllMocks(); mocks.isOnline = true; mocks.uploadError = null; mocks.currentUser = { id: 8, teamId: 4, operationalRole: "agente", active: true }; mocks.permissions = ["occurrences.view", "occurrences.transition"]; mocks.rows = []; });
+afterEach(() => { cleanup(); vi.clearAllMocks(); mocks.isOnline = true; mocks.interval = 0; mocks.uploadError = null; mocks.currentUser = { id: 8, teamId: 4, operationalRole: "agente", active: true }; mocks.permissions = ["occurrences.view", "occurrences.transition"]; mocks.rows = []; window.sessionStorage.clear(); });
 
 describe("AgentPage evidências", () => {
   it("aceita múltiplos anexos e prepara um envio individual para cada arquivo do lote", async () => {
@@ -112,7 +112,10 @@ describe("AXED-F046 — falha de rede sem replay automático", () => {
     render(<AgentPage />);
     expect(screen.getByRole("alert").textContent).toMatch(/Sem conexão/);
     fireEvent.change(screen.getByPlaceholderText(/Atualização operacional/i), {target: {value: "Atendimento confirmado em campo"}});
-    expect(screen.getByRole("button", {name:/Concluir/i}).hasAttribute("disabled")).toBe(true);
+    // #320: offline o botão apenas guarda a pendência; nada chama o servidor.
+    fireEvent.click(screen.getByRole("button", {name:/Guardar: concluir/i}));
+    expect(mocks.transition).not.toHaveBeenCalled();
+    expect(mocks.transitionAsync).not.toHaveBeenCalled();
     expect(screen.getByRole("button", {name:/Selecionar arquivos/i}).hasAttribute("disabled")).toBe(false);
     expect(screen.getByRole("button", {name:/Guardar rascunho/i})).toBeTruthy();
     expect(mocks.upload).not.toHaveBeenCalled();
@@ -176,5 +179,90 @@ describe("AXED-F046 — respostas atrasadas e oscilação da conexão", () => {
     expect(screen.getByRole("button",{name:/Concluir/i}).hasAttribute("disabled")).toBe(true);
     second({data:{rows:defaultRows},error:null});
     await waitFor(()=>expect(screen.queryByText(/Conexão restabelecida/)).toBeNull());
+  });
+});
+
+
+describe("posse explícita no aplicativo agente", () => {
+  it("bloqueia transições e evidências após devolução, solicita posse com revisão", () => {
+    mocks.rows = [{incident:{...defaultRows[0].incident,statusRevision:9,responsibleAgentId:null,ownershipClaimRequired:true}}];
+    render(<AgentPage />);
+    expect(screen.queryByRole("button",{name:/Concluir/i})).toBeNull();
+    expect(screen.queryByText("Evidências e anexos")).toBeNull();
+    fireEvent.click(screen.getByRole("button",{name:"Assumir atendimento"}));
+    expect(mocks.ownership).toHaveBeenCalledWith({action:"claim",incidentId:12,expectedStatusRevision:9,reason:"Atendimento assumido pelo agente."});
+  });
+  it("exige motivo de devolução e usa a revisão observada", () => {
+    mocks.rows = [{incident:{...defaultRows[0].incident,statusRevision:10,responsibleAgentId:8}}];
+    render(<AgentPage />);
+    const button=screen.getByRole("button",{name:"Devolver atendimento"});
+    expect(button.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(screen.getByLabelText("Motivo da devolução"),{target:{value:"Troca de plantão"}});
+    fireEvent.click(button);
+    expect(mocks.ownership).toHaveBeenCalledWith({action:"release",incidentId:12,expectedStatusRevision:10,reason:"Troca de plantão"});
+  });
+});
+
+describe("modo de atualização do agente", () => {
+  it("no modo manual avisa e permite consultar novos despachos", () => {
+    render(<AgentPage />);
+    expect(screen.getByText(/novos despachos só aparecem ao atualizar/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Atualizar despachos" }));
+    expect(mocks.refetch).toHaveBeenCalledTimes(1);
+  });
+  it("no modo automático não mostra o aviso manual", () => {
+    mocks.interval = 10_000;
+    render(<AgentPage />);
+    expect(screen.queryByRole("button", { name: "Atualizar despachos" })).toBeNull();
+  });
+});
+
+describe("AgentPage fila offline (#320)", () => {
+  const rows = [{ incident: { ...defaultRows[0].incident, statusRevision: 3, responsibleAgentId: 8 } }];
+
+  it("guarda offline e só envia após revalidar e confirmar", async () => {
+    const user = userEvent.setup();
+    mocks.rows = rows;
+    mocks.isOnline = false;
+    mocks.refetch.mockResolvedValue({ data: { rows }, error: null });
+    mocks.transitionAsync.mockResolvedValue({});
+    const view = render(<AgentPage />);
+    await user.type(screen.getByPlaceholderText(/atualização operacional/i), "Aguardando apoio");
+    await user.click(screen.getByRole("button", { name: /guardar: pausar/i }));
+    expect(screen.getByText("Pendências não enviadas")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Enviar pendência" }) as HTMLButtonElement).disabled).toBe(true);
+
+    mocks.isOnline = true;
+    view.rerender(<AgentPage />);
+    await waitFor(() => expect((screen.getByRole("button", { name: "Enviar pendência" }) as HTMLButtonElement).disabled).toBe(false));
+    expect(mocks.transitionAsync).not.toHaveBeenCalled();
+    expect(mocks.transition).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Enviar pendência" }));
+    await waitFor(() => expect(screen.queryByText("Pendências não enviadas")).toBeNull());
+    expect(mocks.transitionAsync).toHaveBeenCalledTimes(1);
+    expect(mocks.transitionAsync).toHaveBeenCalledWith({ incidentId: 12, nextStatus: "pausada", expectedStatus: "em_atendimento", expectedStatusRevision: 3, note: "Aguardando apoio" });
+  });
+
+  it("#326 — impede envio da pendência quando ocorrência foi redistribuída ou sofreu revisão ABA antes do envio", async () => {
+    const user = userEvent.setup();
+    mocks.rows = rows;
+    mocks.isOnline = false;
+    const redistributedRows = [{ incident: { ...rows[0].incident, status: "em_atendimento", statusRevision: 5, responsibleAgentId: 99 } }];
+    mocks.refetch
+      .mockResolvedValueOnce({ data: { rows }, error: null })
+      .mockResolvedValueOnce({ data: { rows: redistributedRows }, error: null });
+    const view = render(<AgentPage />);
+    await user.type(screen.getByPlaceholderText(/atualização operacional/i), "Aguardando reforço");
+    await user.click(screen.getByRole("button", { name: /guardar: pausar/i }));
+
+    mocks.isOnline = true;
+    view.rerender(<AgentPage />);
+    await waitFor(() => expect((screen.getByRole("button", { name: "Enviar pendência" }) as HTMLButtonElement).disabled).toBe(false));
+
+    await user.click(screen.getByRole("button", { name: "Enviar pendência" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/redistribuída/i));
+    expect(mocks.transitionAsync).not.toHaveBeenCalled();
+    expect(screen.getByText(/Aguardando reforço/)).toBeTruthy();
   });
 });

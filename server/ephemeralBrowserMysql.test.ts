@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "vitest";
 
 const workflows = {
+  "manual316-captures": "AXD_316_CAPTURE_BATCH2_PASS",
   "incident-cursor-pwa-https": "AXD_265_CURSOR_HTTPS_PASS",
   "tenant-pwa-https": "AXD_253_TENANT_HTTPS_PASS",
   "gps-pwa-https": "AXD_PWA_GPS_HTTPS_SEQUENCE_REPLAY_PASS",
